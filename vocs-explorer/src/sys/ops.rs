@@ -65,14 +65,18 @@ pub struct Undo {
 /// made. On USB sticks a new file can get the number of an old one, but not its time as well.
 pub type Mark = (u32, u64, i64);
 
-fn mark(path: &Path) -> Option<Mark> {
+pub fn mark(path: &Path) -> Option<Mark> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
     let file =
         std::fs::OpenOptions::new().access_mode(0).custom_flags(flags.0).open(long(path)).ok()?;
+    mark_of(HANDLE(file.as_raw_handle()))
+}
+
+pub fn mark_of(file: HANDLE) -> Option<Mark> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    unsafe { GetFileInformationByHandle(file, &mut info) }.ok()?;
     let number = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Some((info.dwVolumeSerialNumber, number, super::time::ticks(info.ftCreationTime)))
 }

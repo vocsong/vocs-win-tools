@@ -226,9 +226,9 @@ impl Tab {
         };
         self.changed = Arc::default();
         let (out, listed) = channel();
-        let (changed, ctx) = (self.changed.clone(), ctx.clone());
+        let (changed, done) = (self.changed.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let wake = ctx.clone();
+            let wake = done.clone();
             // Before reading, so that nothing that happens in between is missed.
             let watch = Watch::new(&folder, move || {
                 changed.store(true, Relaxed);
@@ -236,18 +236,18 @@ impl Tab {
             });
             let entries = list::read(&folder).map_err(|e| reason(&e));
             let _ = out.send(Listed { entries, watch });
-            ctx.request_repaint();
+            done.request_repaint();
         });
         // Most folders are read faster than the screen can show a new picture. Waiting for them
         // means that no empty list ever flashes up.
         if first && let Ok(done) = listed.recv_timeout(Duration::from_millis(25)) {
-            self.take(done);
+            self.take(ctx, done);
             return;
         }
         self.listing = Some(listed);
     }
 
-    fn take(&mut self, listed: Listed) {
+    fn take(&mut self, ctx: &Context, listed: Listed) {
         self.watch = listed.watch;
         match listed.entries {
             Ok(entries) => {
@@ -264,7 +264,7 @@ impl Tab {
         self.selected.retain(|k| there.contains(k));
         self.focus = self.focus.take().filter(|k| there.contains(k));
         self.select_wanted();
-        self.ask_git();
+        self.ask_git(ctx);
     }
 
     fn select_wanted(&mut self) {
@@ -292,11 +292,13 @@ impl Tab {
         }
     }
 
-    fn ask_git(&mut self) {
+    fn ask_git(&mut self, ctx: &Context) {
         let Some(folder) = self.folder.clone() else { return };
         let (out, answer) = channel();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = out.send(git::status(&folder));
+            ctx.request_repaint();
         });
         self.asking_git = Some(answer);
     }
@@ -309,7 +311,7 @@ impl Tab {
     pub fn poll(&mut self, ctx: &Context) {
         if let Some(done) = self.listing.as_ref().and_then(|l| l.try_recv().ok()) {
             self.listing = None;
-            self.take(done);
+            self.take(ctx, done);
         }
         if self.listing.is_none() && self.changed.swap(false, Relaxed) {
             self.refresh(ctx);
@@ -317,8 +319,6 @@ impl Tab {
         if let Some(answer) = self.asking_git.as_ref().and_then(|a| a.try_recv().ok()) {
             self.git = answer;
             self.asking_git = None;
-        } else if self.asking_git.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some(at) = self.seek_at {
             let now = Instant::now();

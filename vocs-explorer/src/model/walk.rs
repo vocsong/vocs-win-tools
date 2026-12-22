@@ -27,7 +27,7 @@ impl Cancel {
 
 /// Waiting for the disk needs no processor, so a few more threads than usual help. They have a
 /// pool of their own to never hold up sorting or drawing.
-static POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
+pub static POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(4, 24);
     ThreadPoolBuilder::new()
         .num_threads(threads)

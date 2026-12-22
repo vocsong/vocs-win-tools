@@ -69,6 +69,7 @@ impl Stage {
         self.wait_for("nothing is going on", |app| {
             let tab = &app.tabs[app.active];
             app.s.jobs.is_idle()
+                && app.opening.is_none()
                 && !tab.is_loading()
                 && !tab.is_searching()
                 && app.look.is_settled()
@@ -82,6 +83,16 @@ impl Stage {
         let begin = Instant::now();
         while !done(self.app()) {
             assert!(begin.elapsed() < Duration::from_secs(20), "waited for too long: {what}");
+            std::thread::sleep(Duration::from_millis(4));
+            self.step();
+        }
+    }
+
+    #[track_caller]
+    fn wait_until_it_says(&mut self, text: &str) {
+        let begin = Instant::now();
+        while !self.says(text) {
+            assert!(begin.elapsed() < Duration::from_secs(20), "never said {text:?}");
             std::thread::sleep(Duration::from_millis(4));
             self.step();
         }
@@ -257,6 +268,15 @@ fn look_at() {
                     _ => (Modifiers::NONE, rest),
                 };
                 s.press(m, Key::from_name(k).expect("a key"));
+            }
+            // A made-up bin with this many files in it.
+            "bin" => {
+                let bin = crate::sys::bin::tests::pretend(&scratch);
+                let names: Vec<String> =
+                    (0..numbers[0] as usize).map(|i| format!("{i}.js")).collect();
+                let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 2000)).collect();
+                crate::sys::bin::tests::throw_away(&bin, "AAA", &files);
+                s.app().s.find_bins = Arc::new(move || vec![bin.clone()]);
             }
             "wait" => {
                 let until = Instant::now() + Duration::from_secs_f32(numbers[0]);

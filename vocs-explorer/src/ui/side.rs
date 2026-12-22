@@ -18,17 +18,25 @@ pub struct Side {
     pub drives: Vec<Drive>,
     asked: Option<Receiver<Vec<Drive>>>,
     at: Option<Instant>,
+    /// Made up, so the real drives never take its place.
+    fixed: bool,
 }
 
 impl Side {
     pub fn new() -> Self {
-        Self { known: places::known_folders(), drives: Vec::new(), asked: None, at: None }
+        Self {
+            known: places::known_folders(),
+            drives: Vec::new(),
+            asked: None,
+            at: None,
+            fixed: false,
+        }
     }
 
     /// Made up, for pictures and tests.
     #[cfg(test)]
     pub fn given(known: Vec<(Known, PathBuf)>, drives: Vec<Drive>) -> Self {
-        Self { known, drives, asked: None, at: Some(Instant::now() + Duration::from_secs(100_000)) }
+        Self { known, drives, asked: None, at: Some(Instant::now()), fixed: true }
     }
 
     /// Something was copied or deleted, or the user is back from elsewhere.
@@ -39,6 +47,9 @@ impl Side {
     /// Drives come and go, and fill up.
     pub fn poll(&mut self, ctx: &Context) {
         const EVERY: Duration = Duration::from_secs(60);
+        if self.fixed {
+            return;
+        }
         if let Some(drives) = self.asked.as_ref().and_then(|a| a.try_recv().ok()) {
             self.drives = drives;
             self.asked = None;
@@ -87,6 +98,26 @@ impl Side {
                 for d in &self.drives {
                     // Only the drive itself, not every folder on it.
                     place(ui, p, glyph::DRIVE, &d.name(), &d.root, now, Some(d), false, s);
+                }
+                ui.add_space(12.0);
+                let size = vec2(ui.available_width(), 30.0);
+                let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+                let r = named(r, Role::Button, "Recycle bin");
+                if r.hovered() || r.has_focus() {
+                    ui.painter().rect_filled(rect, 8.0, p.text.gamma_multiply(0.05));
+                }
+                let middle = rect.center().y;
+                glyph_at(
+                    ui.painter(),
+                    pos2(rect.left() + 18.0, middle),
+                    glyph::DELETE,
+                    14.0,
+                    p.dim,
+                );
+                let text = rect.with_min_x(rect.left() + 36.0);
+                line(ui.painter(), text, "Recycle bin", theme::body(), p.dim, false);
+                if r.on_hover_text("See how much is in it, and empty it").clicked() {
+                    s.todo.push(Do::Bin);
                 }
             });
         });

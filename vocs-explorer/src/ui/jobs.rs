@@ -2,7 +2,7 @@
 
 use super::theme::{Palette, glyph};
 use super::widgets::{icon, icon_button};
-use crate::sys::ops::{Done, Op, Owner, Undo};
+use crate::sys::ops::{Done, How, Op, Owner, Undo};
 use eframe::egui::{
     self, Align, Align2, Area, Color32, CornerRadius, Frame, Id, Label, Layout, Margin, Order,
     RichText, Shadow, Stroke, vec2,
@@ -32,6 +32,8 @@ pub struct Jobs {
     count: u64,
     /// The newest is last.
     undo: Vec<(u64, Undo)>,
+    /// What cannot be taken back while the recycle bin is being emptied.
+    parked: Vec<(u64, Undo)>,
     pub owner: Owner,
 }
 
@@ -52,6 +54,7 @@ impl Jobs {
             toasts: Vec::new(),
             count: 0,
             undo: Vec::new(),
+            parked: Vec::new(),
             owner: Owner::default(),
         }
     }
@@ -71,10 +74,37 @@ impl Jobs {
 
     /// Takes back what was done last.
     pub fn undo(&mut self) {
+        let newest = |list: &[(u64, Undo)]| list.last().map(|(id, _)| *id);
+        if newest(&self.parked) > newest(&self.undo) {
+            // What was done last cannot be taken back now, and nobody means the one before it.
+            return self.say(false, "Wait until the recycle bin is empty.", None);
+        }
         match self.undo.last() {
             Some((id, _)) => self.undo_this(*id),
             None => self.say(true, "There is nothing to undo.", None),
         }
+    }
+
+    /// While the recycle bin is being emptied, nothing can come back from it.
+    pub fn close_bin(&mut self) {
+        let from_bin = |u: &Undo| matches!(u.how, How::Restore(_));
+        let (parked, rest) =
+            std::mem::take(&mut self.undo).into_iter().partition(|(_, u)| from_bin(u));
+        self.undo = rest;
+        self.parked = parked;
+        let known: Vec<u64> = self.undo.iter().map(|(id, _)| *id).collect();
+        self.toasts.retain(|t| t.undo.is_none_or(|id| known.contains(&id)));
+    }
+
+    /// What is still in it can come back again.
+    pub fn open_bin(&mut self) {
+        let there = |u: &Undo| match &u.how {
+            How::Restore(list) => list.iter().all(|(bin, _)| bin.symlink_metadata().is_ok()),
+            _ => true,
+        };
+        self.undo.extend(std::mem::take(&mut self.parked).into_iter().filter(|(_, u)| there(u)));
+        // The newest is last.
+        self.undo.sort_by_key(|(id, _)| *id);
     }
 
     fn undo_this(&mut self, id: u64) {

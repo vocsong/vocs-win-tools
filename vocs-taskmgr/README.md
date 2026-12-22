@@ -96,6 +96,8 @@ Quote anything with `<`, `>` or `|`, or your shell will take it for itself. `vtm
 
 A full refresh of 720 processes typically took **24 ms** on the developer's PC, and searching, sorting and building the tree took **0.4 ms**. Measuring runs on its own thread, so the window doesn't wait for it. Run `vtm bench` to get the numbers for yours.
 
+Open beside the Windows Task Manager, it needed **100 MB** of memory instead of 208 MB, and **3%** of one processor core instead of 23%. [How this was measured](../docs/performance.md).
+
 ## Good to know
 
 - **Administrator rights are optional.** Without them, Windows hides some details of services and other users' programs. **Settings → Run as administrator** shows the rest.

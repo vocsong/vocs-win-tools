@@ -24,6 +24,18 @@ That's it. There's no installer, no account and nothing else to set up.
 
 Each one stands alone. Take only what you want.
 
+## How fast?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/performance-dark.svg">
+  <img alt="vocs-explorer against Windows' own tools: empties a recycle bin 18 times faster, finds a word inside files 15 times, finds files by name 11 times, adds up folders 10 times, lists a folder 3.3 times and opens a window 1.9 times faster." src="docs/performance-light.svg">
+</picture>
+
+- **vocs-taskmgr** needed half the memory of the Windows Task Manager (100 MB against 208 MB) and a seventh of its processor time.
+- **vocs-spotlight** searched the names of 2 million files and folders in about 4 ms. It does need more memory than Windows Search while it waits: 257 MB against 145 MB.
+
+That was one busy PC, so yours will differ. [All numbers, how they were measured, and how to do it yourself](docs/performance.md).
+
 ## What they have in common
 
 - **Simple.** One window, few buttons. The details are there when you ask for them.

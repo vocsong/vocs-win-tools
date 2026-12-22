@@ -552,3 +552,24 @@ fn undo_waits_while_the_bin_is_emptied() {
     stage.press(CTRL, Key::Z);
     assert!(there("b2.txt") && there("renamed.txt"));
 }
+
+#[test]
+fn many_large_photos_do_not_fill_the_memory() {
+    let s = Scratch::new("heavy");
+    for i in 0..6 {
+        let photo = image::RgbImage::from_pixel(3000, 2400, image::Rgb([i * 40, 90, 120]));
+        photo.save(s.path().join(format!("{i}.bmp"))).unwrap();
+    }
+    let mut stage = Stage::new(SIZE, s.path(), |c| c.visual_view = View::List);
+    // Made as small as the graphics card here needs it.
+    let side = stage.0.ctx.input(|i| i.max_texture_side).min(3000);
+    let each = side * (side * 4 / 5) * 4;
+    for i in 0..6 {
+        stage.select(&format!("{i}.bmp"));
+        let (kept, shown) = stage.app().look.weights();
+        assert_eq!(shown / 100_000, each / 100_000, "once, and not on both sides");
+        assert!(kept <= 96 << 20, "{kept} after {i}");
+    }
+    // Going back to the last one still costs nothing.
+    assert!(stage.app().look.weights().0 >= each * 9 / 10);
+}

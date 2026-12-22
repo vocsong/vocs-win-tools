@@ -69,6 +69,8 @@ On the developer's PC, with 2.1 million files and folders on four drives:
 - Reading all drives took **20 seconds**. That happens in the background, and a saved list is used until it's done.
 - It used no measurable processor time while waiting, and about **250 MB** of memory, a good part of it for the list of files.
 
+Windows Search took about 100 ms for the same words, though from a list of only 228,000 files, and it needs less memory while it waits: 145 MB. [How this was measured](../docs/performance.md).
+
 `vsp --time` gives you the numbers for yours.
 
 ## Good to know

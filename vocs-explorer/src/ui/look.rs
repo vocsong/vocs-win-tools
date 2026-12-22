@@ -38,6 +38,26 @@ impl Shown {
         self.path == path && self.entry.modified == e.modified && self.entry.size == e.size
     }
 
+    /// About how much memory it takes up, in bytes.
+    fn weight(&self) -> usize {
+        let textures: usize = self.state.textures.values().map(|(t, ..)| t.byte_size()).sum();
+        let held = match &self.loaded.view {
+            View::Picture(p) => p.rgba.len(),
+            View::Rich(blocks) => blocks
+                .iter()
+                .map(|b| if let Block::Picture(p) = b { p.rgba.len() } else { 0 })
+                .sum(),
+            View::Text(t) => t.text.len() + t.tokens.len() * 8,
+            // Every cell is a text of its own.
+            View::Tables(sheets) => {
+                sheets.iter().map(|s| s.rows.len() * s.columns.len() * 32).sum()
+            }
+            View::Model(mesh) => mesh.points.len() * 12 + mesh.triangles.len() * 12,
+            _ => 0,
+        };
+        textures + held
+    }
+
     /// Films play on and PDFs keep their file open, so those are closed when one goes elsewhere.
     fn may_stay(&self) -> bool {
         let view = &self.loaded.view;
@@ -123,6 +143,8 @@ pub struct Look {
 }
 
 const KEEP: usize = 10;
+/// All of them together, in bytes. A single large photo can take up 50 MB.
+const KEEP_BYTES: usize = 96 << 20;
 
 impl Look {
     /// Says what should be shown. Cheap if it is the same as before.
@@ -172,6 +194,8 @@ impl Look {
         }
         let (path, entry) = (path.clone(), entry.clone());
         let (out, result) = channel();
+        let side = ctx.input(|i| i.max_texture_side) as u32;
+        let how = preview::How { volume, most: preview::SHARP.min(side) };
         let ctx = ctx.clone();
         self.loading =
             Some(Loading { path: path.clone(), entry: entry.clone(), since: now, result });
@@ -181,7 +205,7 @@ impl Look {
                 Arc::new(move || ctx.request_repaint())
             };
             // Whatever is wrong with the file, the window lives on.
-            let load = std::panic::AssertUnwindSafe(|| preview::load(&path, &entry, volume, &wake));
+            let load = std::panic::AssertUnwindSafe(|| preview::load(&path, &entry, how, &wake));
             let loaded = std::panic::catch_unwind(load).unwrap_or_else(|_| Loaded {
                 view: View::Card(None, "This file cannot be shown.".into()),
                 source: None,
@@ -196,6 +220,13 @@ impl Look {
         if let Some(old) = self.shown.take().filter(Shown::may_stay) {
             self.kept.push_front(old);
             self.kept.truncate(KEEP);
+            let mut all = 0;
+            let fit = self.kept.iter().take_while(|s| {
+                all += s.weight();
+                all <= KEEP_BYTES
+            });
+            let fit = fit.count();
+            self.kept.truncate(fit);
         }
     }
 
@@ -220,6 +251,13 @@ impl Look {
     pub fn is_measured(&self) -> bool {
         let measured = self.shown.as_ref().and_then(|s| s.state.measured.as_ref());
         measured.is_some_and(|m| m.lock().unwrap().done)
+    }
+
+    /// Bytes held for going back to what was seen before, and for what is shown.
+    #[cfg(test)]
+    pub fn weights(&self) -> (usize, usize) {
+        let kept = self.kept.iter().map(Shown::weight).sum();
+        (kept, self.shown.as_ref().map_or(0, Shown::weight))
     }
 
     #[cfg(test)]
@@ -400,6 +438,10 @@ fn draw(ui: &mut Ui, p: &Palette, rect: Rect, shown: &mut Shown, s: &mut Shared,
         View::Tables(sheets) => tables(ui, p, rect, sheets, state),
         View::Picture(pixels) => {
             let texture = keep(ui.ctx(), state, 0, pixels);
+            // The graphics card has it now. A second copy would only take up memory.
+            if !pixels.rgba.is_empty() {
+                *pixels = Arc::new(Pixels { size: pixels.size, rgba: Vec::new() });
+            }
             picture(ui, p, rect, &texture, state);
         }
         View::Moving(frames) => {

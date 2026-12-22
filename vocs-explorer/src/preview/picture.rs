@@ -1,6 +1,6 @@
 //! Pictures of every kind. Windows decodes what it can, which is fastest. The rest is done here.
 
-use super::{Loaded, SHARP, View};
+use super::{Loaded, View};
 use crate::sys::wic::{self, Decoded, Pixels};
 use crate::sys::{long, props};
 use image::AnimationDecoder;
@@ -9,14 +9,14 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-pub fn load(path: &Path, ending: &str) -> Option<Loaded> {
+pub fn load(path: &Path, ending: &str, most: u32) -> Option<Loaded> {
     if matches!(ending, "gif" | "webp" | "png" | "apng")
         && let Some((frames, full)) = moving(path, ending)
     {
         let facts = vec![size(full), ("Frames", frames.len().to_string())];
         return Some(Loaded::with(View::Moving(frames), facts));
     }
-    let d = decode(path, ending, SHARP)?;
+    let d = decode(path, ending, most)?;
     let mut facts = vec![size(d.full)];
     let millions = f64::from(d.full[0]) * f64::from(d.full[1]) / 1e6;
     if millions >= 1.0 {
@@ -347,7 +347,7 @@ mod tests {
         assert_eq!((frames[0].0.size, full), ([1280, 19], [2600, 40]));
         write(vec![frame(255)]);
         assert!(moving(&path, "gif").is_none());
-        assert!(matches!(load(&path, "gif").unwrap().view, View::Picture(_)));
+        assert!(matches!(load(&path, "gif", 4096).unwrap().view, View::Picture(_)));
     }
 
     #[test]

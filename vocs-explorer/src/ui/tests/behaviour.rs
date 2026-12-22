@@ -235,6 +235,55 @@ fn a_typed_path_is_completed() {
 }
 
 #[test]
+fn what_other_programs_ask_for_opens_as_a_tab() {
+    let s = small("arrive");
+    let mut stage = Stage::new((1100.0, 700.0), s.path(), |_| {});
+    let ctx = stage.0.ctx.clone();
+    let dir = s.path().join("dir");
+    stage.app().arrive(&ctx, Arrival::Show(dir.clone()));
+    stage.settle();
+    assert_eq!((stage.app().tabs.len(), stage.tab().folder.clone()), (2, Some(dir.clone())));
+
+    // The folder it is in is open already.
+    stage.app().arrive(&ctx, Arrival::Select(dir.clone()));
+    stage.settle();
+    assert_eq!((stage.app().tabs.len(), stage.app().active), (2, 0));
+    assert_eq!(stage.chosen(), ["dir"], "a folder can be selected too");
+    let shouted = PathBuf::from(dir.to_string_lossy().to_uppercase());
+    stage.app().arrive(&ctx, Arrival::Show(shouted));
+    stage.settle();
+    assert_eq!((stage.app().tabs.len(), stage.app().active), (2, 1), "whatever the case");
+
+    stage.app().arrive(&ctx, Arrival::Gone(r"C:\gone".into()));
+    stage.settle();
+    assert_eq!(stage.app().tabs.len(), 2);
+    assert!(stage.says(r"C:\gone is not there."));
+}
+
+#[test]
+fn the_active_tab_is_always_to_be_seen() {
+    let s = small("many tabs");
+    let mut stage = Stage::new((700.0, 500.0), s.path(), |_| {});
+    let ctx = stage.0.ctx.clone();
+    assert_eq!(stage.0.query_all_by_role(Role::Tab).count(), 1, "also when there is only one");
+    for _ in 0..14 {
+        stage.app().new_tab(&ctx, Some(s.path().join("dir")));
+    }
+    let close = stage.0.get_by_label("Close").rect();
+    for active in [14, 0, 7] {
+        stage.app().switch(active);
+        stage.settle();
+        let tabs: Vec<_> = stage.0.query_all_by_role(Role::Tab).collect();
+        assert!((3..15).contains(&tabs.len()), "{}", tabs.len());
+        assert!(tabs.iter().all(|t| t.rect().width() > 60.0 && t.rect().right() < close.left()));
+        let on = tabs
+            .iter()
+            .filter(|t| t.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True));
+        assert_eq!(on.count(), 1, "tab {active}");
+    }
+}
+
+#[test]
 fn tabs_come_and_go() {
     let s = small("tabs");
     let mut stage = Stage::new(SIZE, s.path(), |_| {});

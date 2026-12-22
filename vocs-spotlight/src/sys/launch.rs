@@ -73,8 +73,9 @@ pub fn find_explorer(known: impl IntoIterator<Item = String>) -> Option<String> 
     })
 }
 
-/// Opens a folder in vocs-explorer, or with a file, its folder with the file selected.
-pub fn explore(explorer: &str, path: &str) -> Done {
+/// Opens a folder in vocs-explorer, or with a file, its folder with the file selected. After
+/// `--select`, a folder is selected as well.
+pub fn explore(explorer: &str, what: &[String]) -> Done {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -83,7 +84,7 @@ pub fn explore(explorer: &str, path: &str) -> Done {
     if let Some(folder) = std::path::Path::new(explorer).parent() {
         command.current_dir(folder);
     }
-    command.arg(path).spawn().map(drop).map_err(|e| e.to_string())
+    command.args(what).spawn().map(drop).map_err(|e| e.to_string())
 }
 
 /// Runs a line in a terminal that stays open. Needs `Com`.

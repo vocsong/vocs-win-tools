@@ -578,7 +578,7 @@ fn folders_open_in_vocs_explorer_once_it_was_seen() {
     assert_eq!(open(&mut stage, "norway", none), with(norway.clone()));
     stage.app().engine.open_windows(Vec::new());
     assert_eq!(open(&mut stage, "norway", none), with(norway.clone()), "remembered");
-    assert_eq!(open(&mut stage, "norway", CTRL), with(format!(r"{home}\Pictures")));
+    assert_eq!(open(&mut stage, "norway", CTRL), with(format!("--select {norway}")));
     let lights = format!(r"{norway}\northern lights.jpg");
     assert_eq!(open(&mut stage, "northern lights", CTRL), with(lights));
     let file = open(&mut stage, "northern lights", none);

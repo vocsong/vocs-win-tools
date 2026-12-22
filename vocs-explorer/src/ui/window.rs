@@ -1,8 +1,10 @@
 //! The window itself: where it was, how its frame looks, and keys that egui keeps to itself.
 
 use super::theme::Palette;
-use eframe::egui::Color32;
+use crate::sys::arrive;
+use eframe::egui::{Color32, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -57,6 +59,13 @@ impl Window {
         unsafe {
             let _ = SetWindowSubclass(self.0, Some(notice_keys), 1, 0);
         }
+    }
+
+    /// The tabs go where the title was, and paths from other copies come here.
+    pub fn take_title_bar(self, ctx: &Context, config: Option<&Path>) {
+        super::frame::take_title_bar(self.0, ctx);
+        let ctx = ctx.clone();
+        arrive::listen(self.0, config, move || ctx.request_repaint());
     }
 
     /// The icon of the program file. It has a drawing for every size, which looks sharper than one

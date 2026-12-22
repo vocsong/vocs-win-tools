@@ -28,6 +28,16 @@ class Publish(unittest.TestCase):
         last["tools"][1]["files"].pop()
         self.assertEqual(publish.plan(CATALOG, last, {"a": "0.1.3", "b": "0.1.8"}), ["b"])
 
+    def test_an_older_state_is_never_published(self):
+        with self.assertRaises(SystemExit):
+            publish.plan(CATALOG, released(a="0.1.10", b="0.1.8"), {"a": "0.1.9", "b": "0.1.8"})
+
+    def test_a_new_description_is_published_without_a_build(self):
+        last = {"tools": [{**t, "version": "1.0.0", "commit": "x", "changes": []} for t in CATALOG]}
+        self.assertFalse(publish.told_anew(CATALOG, last))
+        self.assertTrue(publish.told_anew([{**CATALOG[0], "about": "New"}, CATALOG[1]], last))
+        self.assertTrue(publish.told_anew(CATALOG[:1], last), "one was removed")
+
     def test_only_the_version_of_the_tool_is_set(self):
         toml = '[package]\nname = "a"\nversion = "0.1.0"\n\n[dependencies]\nx = { version = "1.0" }\n'
         self.assertEqual(

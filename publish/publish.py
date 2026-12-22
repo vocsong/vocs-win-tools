@@ -85,6 +85,16 @@ def build(tool: dict, version: str, out: Path) -> None:
         shutil.copy2(target / "release" / name, out / name)
 
 
+def number(version: str) -> list[int]:
+    return [int(part) for part in version.split(".")]
+
+
+def told_anew(catalog: list[dict], previous: dict | None) -> bool:
+    """Whether what is said about the tools changed, or which there are."""
+    facts = lambda tools: [{**t, "files": 0, "version": 0, "commit": 0, "changes": 0} for t in tools]
+    return facts(catalog) != facts((previous or {}).get("tools", []))
+
+
 def plan(catalog: list[dict], previous: dict | None, versions: dict[str, str]) -> list[str]:
     """The tools to build. The others stay the very same files."""
     old = {t["name"]: t for t in (previous or {}).get("tools", [])}
@@ -93,6 +103,8 @@ def plan(catalog: list[dict], previous: dict | None, versions: dict[str, str]) -
         name = tool["name"]
         last = old.get(name)
         same = last and last["version"] == versions[name]
+        if last and number(last["version"]) > number(versions[name]):
+            raise SystemExit(f"{name} {last['version']} is published already. This is older.")
         if not same or [f["name"] for f in last["files"]] != tool["files"]:
             out.append(name)
     return out
@@ -131,11 +143,12 @@ def main() -> None:
         previous = json.loads(args.previous.read_text(encoding="utf-8"))
     versions = {t["name"]: version_of(t["name"]) for t in catalog}
     todo = plan(catalog, previous, versions)
+    changed = bool(todo) or told_anew(catalog, previous)
     print("To build:", ", ".join(f"{n} {versions[n]}" for n in todo) or "nothing", flush=True)
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8") as file:
-            file.write(f"changed={'true' if todo else 'false'}\n")
-    if args.what == "plan" or not todo:
+            file.write(f"changed={'true' if changed else 'false'}\n")
+    if args.what == "plan" or not changed:
         return
 
     old = {t["name"]: t for t in (previous or {}).get("tools", [])}
@@ -151,7 +164,8 @@ def main() -> None:
                 shutil.copy2(args.kept / file["name"], args.out / file["name"])
                 if facts(args.out / file["name"]) != file:
                     raise SystemExit(f"{file['name']} is not what was released")
-            tools.append({**old[name], **{k: v for k, v in tool.items() if k != "files"}})
+            kept = {k: old[name][k] for k in ("version", "commit", "changes", "files")}
+            tools.append({**tool, **kept})
             continue
         build(tool, versions[name], args.out)
         tools.append(

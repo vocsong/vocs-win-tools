@@ -41,6 +41,7 @@ fn made_up() -> State {
     });
     let here = |version: &str, running: &[&str]| Here {
         installed: Version::parse(version),
+        incomplete: false,
         running: running.iter().map(|path| Running { pid: 1, path: (*path).into() }).collect(),
         auto: Auto::Off,
     };
@@ -174,7 +175,7 @@ fn problems_and_other_copies_are_named() {
         let taskmgr = Here {
             running: vec![Running { pid: 1, path: built.into() }],
             auto: Auto::Elsewhere(built.into()),
-            installed: None,
+            ..Here::default()
         };
         s.here.insert("vocs-taskmgr".into(), taskmgr);
     });
@@ -207,6 +208,16 @@ fn settings_are_reached_and_left() {
 }
 
 #[test]
+fn the_background_can_be_switched_off_again() {
+    let mut stage = Stage::new(|s| s.here.get_mut(OWN).unwrap().auto = Auto::On);
+    stage.click("Settings");
+    stage.0.get_by_role_and_label(Role::Switch, "Tell me about updates").click();
+    stage.settle();
+    let asked = stage.app().manager.asked.lock().unwrap().clone();
+    assert!(asked.contains(&Job::Auto(OWN.into(), false)), "{asked:?}");
+}
+
+#[test]
 fn icons_are_not_read_out_as_codes() {
     let mut stage = Stage::new(|_| {});
     let icon = |c: char| ('\u{E000}'..='\u{F8FF}').contains(&c);
@@ -231,6 +242,7 @@ fn look() {
         s.work.insert("vocs-taskmgr".into(), work);
     });
     stage.0.set_pixels_per_point(1.5);
+    stage.0.set_size(Vec2::from((720.0, 520.0)));
     let shot = |stage: &mut Stage, name: &str| {
         stage.settle();
         let picture = stage.0.render().expect("can be drawn");

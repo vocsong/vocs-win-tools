@@ -19,6 +19,8 @@ pub enum Auto {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Here {
     pub installed: Option<Version>,
+    /// Some of its files are not there, such as one that is new in this version.
+    pub incomplete: bool,
     pub running: Vec<Running>,
     pub auto: Auto,
 }
@@ -40,7 +42,7 @@ impl Here {
         let to = tool.version();
         match self.installed {
             None => Status::New,
-            Some(from) if from < to => Status::Update { from, to },
+            Some(from) if from < to || self.incomplete => Status::Update { from, to: to.max(from) },
             Some(_) if self.running.iter().any(|r| is_old(r, folder)) => Status::Restart,
             Some(_) => Status::Fine,
         }
@@ -99,6 +101,8 @@ mod tests {
         assert_eq!(at("0.1.4").status(&t, home), Status::Update { from, to });
         assert_eq!(at("0.1.5").status(&t, home), Status::Fine);
         assert_eq!(at("0.1.6").status(&t, home), Status::Fine, "never back");
+        let half = Here { incomplete: true, ..at("0.1.5") };
+        assert_eq!(half.status(&t, home), Status::Update { from: to, to });
         let mut here = at("0.1.5");
         here.running = vec![run(1, r"c:\programs\VOCS\vocs-a.exe.old-1")];
         assert_eq!(here.status(&t, home), Status::Restart);

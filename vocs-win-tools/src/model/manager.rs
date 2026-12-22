@@ -3,7 +3,7 @@
 use super::config::write_whole;
 use super::listing::{LARGEST, Listing, Stop, Tool, Version};
 use super::place;
-use super::state::{Auto, Here, Status};
+use super::state::{Auto, Here, Status, is_ours};
 use crate::sys::{hash, http, programs, registry, shortcut};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -109,6 +109,7 @@ pub struct State {
     pub offline: Option<String>,
     /// This program was replaced, and has to start again.
     pub replaced: bool,
+    pub(crate) closing: bool,
     /// Everything on this PC was looked at once.
     pub looked: bool,
 }
@@ -152,7 +153,13 @@ impl Manager {
             let (to, jobs): (Sender<Job>, Receiver<Job>) = channel();
             let shared = shared.clone();
             let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
-                jobs.iter().for_each(|job| shared.run(job));
+                for job in jobs {
+                    // One that goes wrong must not take the others along.
+                    let run = std::panic::AssertUnwindSafe(|| shared.run(job.clone()));
+                    if std::panic::catch_unwind(run).is_err() {
+                        shared.failed(&job);
+                    }
+                }
             });
             to
         });
@@ -242,7 +249,30 @@ impl Shared {
         self.state.lock().unwrap()
     }
 
+    fn failed(&self, job: &Job) {
+        let mut state = self.state.lock().unwrap_or_else(|e| {
+            self.state.clear_poison();
+            e.into_inner()
+        });
+        state.checking = false;
+        if let Job::Install(name)
+        | Job::Uninstall(name)
+        | Job::Open(name)
+        | Job::Restart(name)
+        | Job::Auto(name, _) = job
+        {
+            state.work.remove(name);
+            state.problems.insert(name.clone(), "Something unexpected went wrong".into());
+        }
+        drop(state);
+        (self.wake)();
+    }
+
     fn run(&self, job: Job) {
+        // Nothing is begun any more while this program closes to start again.
+        if self.lock().closing {
+            return;
+        }
         let tool = |name: &str| self.lock().listing.as_ref().and_then(|l| l.tool(name)).cloned();
         let about = match &job {
             Job::Install(n) | Job::Uninstall(n) | Job::Open(n) | Job::Restart(n) => tool(n),
@@ -304,10 +334,11 @@ impl Shared {
         let running = programs::running(&names.iter().map(String::as_str).collect::<Vec<_>>());
         let me = std::process::id();
         let here = listing.tools.iter().map(|t| {
-            let start = format!("\\{}", t.program().to_lowercase());
+            // Only ASCII, as other letters may become longer, and then the places are off.
+            let start = format!("\\{}", t.program().to_ascii_lowercase());
             let is = |r: &&programs::Running| {
                 r.pid != me
-                    && r.path.to_lowercase().rfind(&start).is_some_and(|at| {
+                    && r.path.to_ascii_lowercase().rfind(&start).is_some_and(|at| {
                         // Nothing after it but what `place` adds.
                         let rest = &r.path[at + start.len()..];
                         rest.is_empty() || rest.starts_with(".old-")
@@ -315,6 +346,7 @@ impl Shared {
             };
             let here = Here {
                 installed: programs::version(&self.places.program(t)).map(Version),
+                incomplete: !t.files.iter().all(|f| self.places.folder.join(&f.name).exists()),
                 running: running.iter().filter(is).cloned().collect(),
                 auto: self.auto(t),
             };
@@ -362,30 +394,46 @@ impl Shared {
         self.progress(tool, "Installing", tool.size());
         self.put(tool, &files)?;
         if tool.stop == Stop::Own {
-            self.lock().replaced = true;
+            self.close();
         }
         Ok(())
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        (state.replaced, state.closing) = (true, true);
     }
 
     /// Everything after the download.
     fn put(&self, tool: &Tool, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
         let before = self.here(tool);
-        place::clean(&self.places.folder);
-        place::place(&self.places.folder, files).map_err(|e| format!("It cannot be saved: {e}"))?;
+        let folder = &self.places.folder;
+        place::clean(folder);
+        let placed = place::place(folder, files).map_err(|e| format!("It cannot be saved: {e}"))?;
         // The folder is part of its path, so this has to be asked for again after the renaming.
         let after = self.here(tool);
-        let old = after.to_replace(tool, &self.places.folder);
+        let old = after.to_replace(tool, folder);
         let shown = old.iter().any(|r| programs::has_window(r.pid));
+        let elsewhere = old.iter().find(|r| !is_ours(r, folder)).map(|r| PathBuf::from(&r.path));
         let ended = old.iter().filter(|r| programs::end(r)).count();
-        if matches!(before.auto, Auto::Elsewhere(_)) {
-            self.set_auto(tool, true)?;
-        }
         if ended > 0 {
             let quiet = tool.quiet.as_deref().filter(|_| !shown);
-            programs::start(&self.places.program(tool), &quiet.into_iter().collect::<Vec<_>>())?;
+            let quiet: Vec<&str> = quiet.into_iter().collect();
+            if let Err(why) = programs::start_well(&self.places.program(tool), &quiet) {
+                // Better an old one than none.
+                placed.undo();
+                let back = elsewhere.unwrap_or_else(|| self.places.program(tool));
+                let _ = programs::start(&back, &quiet);
+                return Err(format!("{why} The version from before is back."));
+            }
         }
-        place::clean(&self.places.folder);
-        shortcut::create(&self.places.link(tool), &self.places.program(tool), &tool.about)
+        let auto = match before.auto {
+            Auto::Elsewhere(_) => self.set_auto(tool, true),
+            _ => Ok(()),
+        };
+        place::clean(folder);
+        let link = self.places.link(tool);
+        auto.and(shortcut::create(&link, &self.places.program(tool), &tool.about))
     }
 
     fn settle(&self) -> Result<(), String> {
@@ -393,17 +441,19 @@ impl Shared {
         let data = std::fs::read(me).map_err(|e| e.to_string())?;
         let name = format!("{OWN}.exe");
         let folder = &self.places.folder;
-        place::place(folder, &[(&name, data)]).map_err(|e| format!("It cannot be saved: {e}"))?;
+        place::place(folder, &[(&name, data)])
+            .map(drop)
+            .map_err(|e| format!("It cannot be saved: {e}"))?;
         let link = self.places.menu.join(format!("{}.lnk", OWN.replace('-', " ")));
         shortcut::create(&link, &folder.join(name), "Installs the vocs tools")?;
-        self.lock().replaced = true;
+        self.close();
         Ok(())
     }
 
     fn uninstall(&self, tool: &Tool) -> Result<(), String> {
         let here = self.here(tool);
         let ours: Vec<_> =
-            here.running.iter().filter(|r| super::state::is_ours(r, &self.places.folder)).collect();
+            here.running.iter().filter(|r| is_ours(r, &self.places.folder)).collect();
         if tool.stop == Stop::Ask && !ours.is_empty() {
             return Err("Close it first".into());
         }
@@ -422,7 +472,7 @@ impl Shared {
     /// Closes the old version like a person would, and opens the new one.
     fn restart(&self, tool: &Tool) -> Result<(), String> {
         let here = self.here(tool);
-        let old = here.running.iter().filter(|r| super::state::is_ours(r, &self.places.folder));
+        let old = here.running.iter().filter(|r| is_ours(r, &self.places.folder));
         for program in old {
             programs::ask_to_close(program.pid);
             if !programs::wait(program.pid, 6000) {
@@ -455,12 +505,22 @@ impl Shared {
     }
 
     fn set_auto(&self, tool: &Tool, on: bool) -> Result<(), String> {
+        let own = tool.name == OWN;
         if !on {
+            if own {
+                // The one in the background is the only other copy without a window.
+                let here = self.here(tool);
+                let ours = here.running.iter().filter(|r| is_ours(r, &self.places.folder));
+                for program in ours.filter(|r| !programs::has_window(r.pid)) {
+                    programs::end(program);
+                }
+            }
             return registry::delete_value(HKEY_CURRENT_USER, &self.places.run, &tool.name);
         }
         let quiet = self.quiet(tool).ok_or("It cannot start without a window")?;
         let command = format!("\"{}\" {quiet}", self.places.program(tool).display());
-        registry::write_string(HKEY_CURRENT_USER, &self.places.run, &tool.name, &command)
+        registry::write_string(HKEY_CURRENT_USER, &self.places.run, &tool.name, &command)?;
+        if own { programs::start(&self.places.program(tool), &[quiet]) } else { Ok(()) }
     }
 }
 
@@ -513,6 +573,8 @@ pub mod tests {
                 sha256: hash::sha256(&data),
             }];
             change(&mut t, &mut data);
+            let (name, file): (String, &'static str) =
+                (t.name.clone(), t.files[0].name.clone().leak());
             let list = Listing {
                 schema: 1,
                 release: "r1".into(),
@@ -556,6 +618,54 @@ pub mod tests {
     }
 
     #[test]
+    fn a_new_version_that_does_not_run_gives_way_to_the_old_one() {
+        // It is a program by its first letters only.
+        let t = Trial::new("broken", |t, data| {
+            *data = [b"MZ".as_slice(), &[7; 4000]].concat();
+            t.files[0].size = data.len() as u64;
+            t.files[0].sha256 = hash::sha256(data);
+        });
+        let ping = std::fs::read(r"C:\Windows\System32\PING.EXE").unwrap();
+        std::fs::create_dir_all(t.program().parent().unwrap()).unwrap();
+        std::fs::write(t.program(), &ping).unwrap();
+        let mut child = std::process::Command::new(t.program())
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        t.manager.ask(Job::Look);
+        wait_for("it is seen", || t.here().running.len() == 1);
+        let problem = t.run(Job::Install).unwrap();
+        assert!(problem.contains("from before is back"), "{problem}");
+        assert_eq!(std::fs::read(t.program()).unwrap(), ping);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn the_background_copy_comes_and_goes_with_its_switch() {
+        // `cmd` without a console to read from would end at once, so this one waits for a while.
+        let t = Trial::new("watch", |t, data| {
+            t.name = OWN.into();
+            t.files[0].name = format!("{OWN}.exe");
+            t.stop = Stop::Own;
+            *data = std::fs::read(r"C:\Windows\System32\PING.EXE").unwrap();
+        });
+        std::fs::create_dir_all(t.program().parent().unwrap()).unwrap();
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", t.program()).unwrap();
+        let mut watcher = std::process::Command::new(t.program())
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        t.manager.ask(Job::Auto(OWN.into(), true));
+        wait_for("it is on", || t.here().auto == Auto::On);
+        t.manager.ask(Job::Auto(OWN.into(), false));
+        wait_for("it is off", || t.here().auto == Auto::Off);
+        assert!(watcher.try_wait().unwrap().is_some(), "and nothing stays in the background");
+    }
+
+    #[test]
     fn a_damaged_download_changes_nothing() {
         let t = Trial::new("damaged", |_, data| data[5000] ^= 1);
         assert!(t.run(Job::Install).unwrap().contains("damaged"));
@@ -574,7 +684,12 @@ pub mod tests {
 
     #[test]
     fn an_update_replaces_what_runs_and_what_starts_with_windows() {
-        let t = Trial::new("replace", |_, _| {});
+        // Unlike `ping`, this one does not mind an argument it does not know.
+        let t = Trial::new("replace", |t, data| {
+            *data = std::fs::read(r"C:\Windows\System32\cmd.exe").unwrap();
+            t.files[0].size = data.len() as u64;
+            t.files[0].sha256 = hash::sha256(data);
+        });
         // As if it had been built and started somewhere else.
         let elsewhere = t.scratch.0.join("dev");
         std::fs::create_dir_all(&elsewhere).unwrap();

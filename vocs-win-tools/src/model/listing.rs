@@ -1,6 +1,7 @@
 //! `tools.json`, which comes with every release and says what is in it.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 
 /// Three numbers. More than that, as Windows adds, are ignored.
@@ -87,6 +88,7 @@ pub struct Listing {
 /// More would be a mistake, or somebody filling the disk.
 pub const LARGEST: u64 = 300 << 20;
 const SCHEMA: u32 = 1;
+const OWN_FILE: &str = "vocs-win-tools.exe";
 
 impl Listing {
     /// Names from here become names of files and parts of addresses, so nothing odd is let in.
@@ -106,7 +108,17 @@ impl Listing {
         if !plain(&list.release) {
             return Err(odd("the release"));
         }
+        // They all go into one folder, where `A.exe` and `a.exe` are the same.
+        let mut seen = HashSet::new();
         for tool in &list.tools {
+            let own = tool.files.iter().any(|f| f.name.eq_ignore_ascii_case(OWN_FILE));
+            let new = |name: &str, seen: &mut HashSet<String>| seen.insert(name.to_lowercase());
+            if !new(&tool.name, &mut seen)
+                || !tool.files.iter().all(|f| new(&f.name, &mut seen))
+                || own != (tool.stop == Stop::Own)
+            {
+                return Err(odd(&format!("{} is there twice", tool.name)));
+            }
             let file = |f: &File| {
                 plain(&f.name)
                     && f.name.ends_with(".exe")
@@ -176,7 +188,7 @@ pub mod tests {
     fn nothing_odd_gets_in() {
         assert!(read(|_| {}).is_ok());
         type Change = fn(&mut Listing);
-        let odd: [Change; 11] = [
+        let odd: [Change; 14] = [
             |l| l.schema = 2,
             |l| l.release = "../x".into(),
             |l| l.release = "a/b".into(),
@@ -187,6 +199,12 @@ pub mod tests {
             |l| l.tools[0].files[0].sha256 = "short".into(),
             |l| l.tools[0].files.clear(),
             |l| l.tools[0].version = "new".into(),
+            |l| l.tools.push(tool("VOCS-A", "0.1.2")),
+            |l| {
+                l.tools.push(tool("vocs-b", "0.1.2"));
+                l.tools[1].files[0].name = "Vocs-A.exe".into();
+            },
+            |l| l.tools[0].files[0].name = "vocs-win-tools.exe".into(),
             |l| l.tools[0].quiet = Some("--x & calc".into()),
         ];
         for (i, change) in odd.into_iter().enumerate() {

@@ -448,6 +448,9 @@ fn title(ui: &mut Ui, p: &Palette, row: &Row) {
         ui.label(RichText::new(&row.tool.title).font(FontId::new(15.0, theme::bold())));
         let small = |text: String, color| RichText::new(text).font(theme::small()).color(color);
         match row.status {
+            Status::Update { from, to } if from == to => {
+                ui.label(small(format!("{from}, a part is missing"), p.warning));
+            }
             Status::Update { from, to } => {
                 ui.label(small(format!("{from} → {to}"), p.accent));
             }

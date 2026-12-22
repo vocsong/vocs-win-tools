@@ -4,7 +4,7 @@ use super::{Handle, Wide, from_wide};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
@@ -152,13 +152,32 @@ pub fn ask_to_close(pid: u32) {
     }
 }
 
+/// Starts it and stays to see that it does not fail right away.
+pub fn start_well(path: &Path, arguments: &[&str]) -> Result<(), String> {
+    let mut child = spawn(path, arguments)?;
+    for _ in 0..15 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        match child.try_wait() {
+            // One that ends well may have handed over to another copy.
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("The new version stopped at once ({status}).")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn start(path: &Path, arguments: &[&str]) -> Result<(), String> {
+    spawn(path, arguments).map(drop)
+}
+
+fn spawn(path: &Path, arguments: &[&str]) -> Result<Child, String> {
     let mut command = Command::new(path);
     command.args(arguments);
     if let Some(folder) = path.parent() {
         command.current_dir(folder);
     }
-    command.spawn().map(drop).map_err(|e| format!("It did not start: {e}"))
+    command.spawn().map_err(|e| format!("It did not start: {e}."))
 }
 
 pub fn show_in_folder(path: &Path) {

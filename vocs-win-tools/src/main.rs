@@ -4,7 +4,8 @@
 use eframe::egui::{IconData, ViewportBuilder};
 use std::time::Duration;
 use wintools::model::manager::{OWN, Places, WATCH_FLAG, look_for_updates};
-use wintools::model::place::is_aside;
+use wintools::model::place::{self, is_aside};
+use wintools::model::state::is_ours;
 use wintools::sys::{Only, notify, programs};
 use wintools::ui::{self, AFTER_FLAG, App, TITLE};
 
@@ -18,7 +19,7 @@ fn main() -> eframe::Result {
     if let [flag, pid] = &args[..]
         && flag == AFTER_FLAG
     {
-        take_over(pid);
+        take_over(pid, &places);
     } else if !places.is_home() && open_installed(&places) {
         return Ok(());
     }
@@ -26,6 +27,8 @@ fn main() -> eframe::Result {
         ui::show_other();
         return Ok(());
     };
+    // Also puts right what was interrupted. Nobody else changes files now.
+    place::clean(&places.folder);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(TITLE)
@@ -52,12 +55,15 @@ fn open_installed(places: &Places) -> bool {
 }
 
 /// After an update: waits for the old version, also the one in the background.
-fn take_over(pid: &str) {
+fn take_over(pid: &str, places: &Places) {
     if let Ok(pid) = pid.parse() {
         programs::wait(pid, 10_000);
     }
     let old = programs::running(&[&format!("{OWN}.exe")]);
-    let ended = old.iter().filter(|r| is_aside(&r.path) && programs::end(r)).count();
+    let ended = old
+        .iter()
+        .filter(|r| is_aside(&r.path) && is_ours(r, &places.folder) && programs::end(r))
+        .count();
     if ended > 0
         && let Ok(me) = std::env::current_exe()
     {

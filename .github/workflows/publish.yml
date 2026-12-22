@@ -83,6 +83,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Somebody may have started an old run again after a newer one was published.
+          last=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          where=$(gh api "repos/$GITHUB_REPOSITORY/compare/$last...$GITHUB_SHA" --jq .status)
+          if [ "$where" != ahead ]; then
+            echo "$last is not older than this, so this is not published."
+            exit 1
+          fi
           mv dist/notes.md notes.md
           gh release create "r$GITHUB_RUN_NUMBER" dist/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "vocs tools, $(date -u +'%-d %B %Y')" \

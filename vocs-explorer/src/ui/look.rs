@@ -6,7 +6,7 @@ use super::widgets::{glyph_at, icon, icon_button, line, named, primary, segmente
 use super::{Do, Shared};
 use crate::model::entry::Entry;
 use crate::model::format::{bytes, clock, count, many, moment};
-use crate::model::walk::{self, Cancel, Measured};
+use crate::model::walk::{self, Cancel, Measured, Weight};
 use crate::preview::code::Token;
 use crate::preview::rich::{Block, Span};
 use crate::preview::text::Text;
@@ -214,6 +214,12 @@ impl Look {
         let there =
             |(path, e): &(PathBuf, Entry)| self.shown.as_ref().is_some_and(|s| s.is(path, e));
         self.loading.is_none() && self.wanted.as_ref().is_none_or(there)
+    }
+
+    #[cfg(test)]
+    pub fn is_measured(&self) -> bool {
+        let measured = self.shown.as_ref().and_then(|s| s.state.measured.as_ref());
+        measured.is_some_and(|m| m.lock().unwrap().done)
     }
 
     #[cfg(test)]
@@ -1373,6 +1379,15 @@ fn card(
     }
 }
 
+/// What it takes up here, and what is left out of that because it was not downloaded.
+fn weight(w: Weight, here: &str) -> String {
+    let disk = bytes(w.disk);
+    match w.cloud {
+        0 => format!("{disk}{here}"),
+        cloud => format!("{disk}{here}, {} more in the cloud", bytes(cloud)),
+    }
+}
+
 fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, s: &mut Shared) {
     let measured = state.measured.get_or_insert_with(|| {
         let shared = Arc::new(Mutex::new(Measured::default()));
@@ -1388,15 +1403,19 @@ fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, 
     });
     let m = measured.lock().unwrap().clone();
     let inner = rect.shrink2(vec2(14.0, 4.0));
-    let sum = format!("{}{}", bytes(m.size), if m.done { "" } else { "…" });
-    line(
-        ui.painter(),
-        inner.with_max_y(inner.top() + 30.0),
-        &sum,
-        FontId::new(22.0, theme::bold()),
-        p.text,
-        false,
-    );
+    let sum = format!("{}{}", bytes(m.weight.disk), if m.done { "" } else { "…" });
+    let top = inner.with_max_y(inner.top() + 30.0);
+    let end = line(ui.painter(), top, &sum, FontId::new(22.0, theme::bold()), p.text, false);
+    // A little lower, to stand on the same line as the large number.
+    let beside = top.with_min_x(end + 8.0).translate(vec2(0.0, 4.0));
+    let rest = match bytes(m.weight.cloud) {
+        _ if m.weight.cloud == 0 => "on disk".into(),
+        cloud if beside.width() > 210.0 => format!("on disk, {cloud} more in the cloud"),
+        cloud => format!("on disk, {cloud} in cloud"),
+    };
+    line(ui.painter(), beside, &rest, theme::body(), p.dim, false);
+    let r = ui.interact(top, Id::unique("weight"), Sense::hover());
+    named(r, Role::Label, &weight(m.weight, " on disk"));
     let about =
         format!("{} in {}", many(m.files, "file", "files"), many(m.folders, "folder", "folders"));
     line(
@@ -1407,13 +1426,13 @@ fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, 
         p.dim,
         false,
     );
-    // What kinds of files take up the space, in one bar.
+    // What kinds of files take up the space on this PC, in one bar.
     let bar = Rect::from_min_size(inner.min + vec2(0.0, 58.0), vec2(inner.width(), 8.0));
     ui.painter().rect_filled(bar, 4.0, p.text.gamma_multiply(0.06));
     let mut x = bar.left();
     let mut legend = Vec::new();
     for (kind, size) in m.kinds.iter().filter(|(_, n)| *n > 0).take(6) {
-        let w = bar.width() * (*size as f32 / m.size.max(1) as f32);
+        let w = bar.width() * (*size as f32 / m.weight.disk.max(1) as f32);
         let color = icons::color_of(*kind, p);
         ui.painter().rect_filled(
             Rect::from_min_size(pos2(x, bar.top()), vec2((w - 1.0).max(1.0), 8.0)),
@@ -1437,7 +1456,7 @@ fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, 
     }
     let list = Rect::from_min_max(pos2(rect.left(), at.y + 26.0), rect.max);
     const HIGH: f32 = 28.0;
-    let largest = m.children.first().map_or(1, |(_, n)| *n).max(1);
+    let largest = m.children.first().map_or(1, |(_, w)| w.disk).max(1);
     ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
         ui.set_clip_rect(list);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1446,14 +1465,14 @@ fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, 
             HIGH,
             m.children.len(),
             |ui, rows| {
-                for (e, size) in &m.children[rows] {
+                for (e, w) in &m.children[rows] {
                     let (row, r) =
                         ui.allocate_exact_size(vec2(ui.available_width(), HIGH), Sense::click());
-                    let r = named(r, Role::Row, &format!("{} {}", e.name, bytes(*size)));
+                    let r = named(r, Role::Row, &format!("{} {}", e.name, weight(*w, "")));
                     let row = row.shrink2(vec2(10.0, 1.0));
-                    let w = row.width() * (*size as f32 / largest as f32);
+                    let share = row.width() * (w.disk as f32 / largest as f32);
                     ui.painter().rect_filled(
-                        row.with_max_x(row.left() + w),
+                        row.with_max_x(row.left() + share),
                         5.0,
                         p.accent.gamma_multiply(0.13),
                     );
@@ -1467,15 +1486,23 @@ fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, 
                         14.0,
                         icons::color_of(e.kind, p),
                     );
-                    let name = Rect::from_min_max(
+                    let mut name = Rect::from_min_max(
                         pos2(row.left() + 30.0, row.top()),
                         pos2(row.right() - 80.0, row.bottom()),
                     );
+                    // The name is worth more than this where there is little room.
+                    if w.cloud > 0 && row.width() > 260.0 {
+                        let cloud = name.with_min_x(name.right() - 60.0);
+                        line(ui.painter(), cloud, &bytes(w.cloud), theme::small(), p.faint, true);
+                        let sign = pos2(cloud.left() - 8.0, row.center().y);
+                        glyph_at(ui.painter(), sign, glyph::CLOUD, 12.0, p.faint);
+                        name.max.x = cloud.left() - 22.0;
+                    }
                     line(ui.painter(), name, &e.name, theme::body(), p.text, false);
                     line(
                         ui.painter(),
                         row.with_max_x(row.right() - 8.0),
-                        &bytes(*size),
+                        &bytes(w.disk),
                         theme::small(),
                         p.dim,
                         true,

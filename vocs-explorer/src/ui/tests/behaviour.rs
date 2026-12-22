@@ -427,3 +427,29 @@ fn opening_what_is_gone_says_so() {
     assert!(stage.says(&format!("{} is not there.", gone.display())));
     assert!(stage.app().opened.is_empty());
 }
+
+#[test]
+fn what_is_only_in_the_cloud_takes_up_no_space() {
+    let s = Scratch::new("cloud");
+    s.file(r"photos\here.jpg", &[7; 40_960]);
+    s.in_the_cloud(r"photos\trip\film.mov", 64 << 20);
+    s.in_the_cloud(r"photos\away.jpg", 5 << 20);
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.select("photos");
+    stage.wait_for("it is added up", |app| app.look.is_measured());
+    stage.settle();
+    for (name, says) in [
+        ("the whole", "40.0 KB on disk, 69.0 MB more in the cloud"),
+        ("a file that is here", "here.jpg 40.0 KB"),
+        ("a folder that is not", "trip 0 B, 64.0 MB more in the cloud"),
+        ("a file that is not", "away.jpg 0 B, 5.00 MB more in the cloud"),
+    ] {
+        assert!(stage.says(says), "{name} should say: {says}");
+    }
+    // What takes up space comes first, then what would if it were downloaded.
+    let top = |name: &str| stage.row(name).top();
+    assert!(top("here.jpg 40.0 KB") < top("trip 0 B, 64.0 MB more in the cloud"));
+    assert!(
+        top("trip 0 B, 64.0 MB more in the cloud") < top("away.jpg 0 B, 5.00 MB more in the cloud")
+    );
+}

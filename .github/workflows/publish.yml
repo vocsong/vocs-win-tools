@@ -84,11 +84,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Somebody may have started an old run again after a newer one was published.
-          last=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          where=$(gh api "repos/$GITHUB_REPOSITORY/compare/$last...$GITHUB_SHA" --jq .status)
-          if [ "$where" != ahead ]; then
-            echo "$last is not older than this, so this is not published."
-            exit 1
+          last=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[].tagName')
+          if [ -n "$last" ]; then
+            where=$(gh api "repos/$GITHUB_REPOSITORY/compare/$last...$GITHUB_SHA" --jq .status)
+            if [ "$where" != ahead ]; then
+              echo "$last is not older than this, so this is not published."
+              exit 1
+            fi
           fi
           mv dist/notes.md notes.md
           gh release create "r$GITHUB_RUN_NUMBER" dist/* --repo "$GITHUB_REPOSITORY" \

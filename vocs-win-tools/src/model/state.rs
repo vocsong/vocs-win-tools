@@ -42,7 +42,9 @@ impl Here {
         let to = tool.version();
         match self.installed {
             None => Status::New,
-            Some(from) if from < to || self.incomplete => Status::Update { from, to: to.max(from) },
+            Some(from) if from < to || (from == to && self.incomplete) => {
+                Status::Update { from, to }
+            }
             Some(_) if self.running.iter().any(|r| is_old(r, folder)) => Status::Restart,
             Some(_) => Status::Fine,
         }
@@ -103,6 +105,8 @@ mod tests {
         assert_eq!(at("0.1.6").status(&t, home), Status::Fine, "never back");
         let half = Here { incomplete: true, ..at("0.1.5") };
         assert_eq!(half.status(&t, home), Status::Update { from: to, to });
+        let newer = Here { incomplete: true, ..at("0.1.6") };
+        assert_eq!(newer.status(&t, home), Status::Fine, "never back, not even for that");
         let mut here = at("0.1.5");
         here.running = vec![run(1, r"c:\programs\VOCS\vocs-a.exe.old-1")];
         assert_eq!(here.status(&t, home), Status::Restart);

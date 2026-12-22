@@ -211,6 +211,13 @@ impl Manager {
         self.shared.state.lock().unwrap()
     }
 
+    /// The new version did not start, so this one goes on.
+    pub fn stay(&self, why: String) {
+        let mut state = self.state();
+        state.closing = false;
+        state.problems.insert(OWN.into(), why);
+    }
+
     pub fn places(&self) -> &Places {
         &self.shared.places
     }

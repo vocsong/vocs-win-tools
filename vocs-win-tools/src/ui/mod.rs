@@ -131,8 +131,9 @@ impl App {
         if replaced && self.window.is_some() {
             let program = self.manager.places().folder.join(format!("{OWN}.exe"));
             let me = std::process::id().to_string();
-            if programs::start(&program, &[AFTER_FLAG, &me]).is_ok() {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+            match programs::start(&program, &[AFTER_FLAG, &me]) {
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Err(why) => self.manager.stay(why),
             }
         }
     }

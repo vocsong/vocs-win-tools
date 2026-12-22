@@ -544,6 +544,54 @@ fn settings_are_reached_and_left_with_the_keyboard() {
 }
 
 #[test]
+fn folders_open_in_vocs_explorer_once_it_was_seen() {
+    let folder = std::env::temp_dir().join(format!("vsp-explorer-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let explorer = folder.join("vocs-explorer.exe");
+    std::fs::write(&explorer, "").unwrap();
+    let explorer = explorer.to_string_lossy().into_owned();
+    let mut stage = Stage::new(|_| {});
+    let open = |stage: &mut Stage, text: &str, modifiers| {
+        stage.app().problem = None;
+        stage.press(CTRL, Key::A);
+        stage.type_text(text);
+        stage.press(modifiers, Key::Enter);
+        let opened = stage.opened();
+        // It closed, as it would to make room for what opens.
+        let ctx = stage.0.ctx.clone();
+        stage.app().show(&ctx);
+        stage.settle();
+        opened
+    };
+    let none = Modifiers::NONE;
+    assert!(open(&mut stage, "norway", none).starts_with("Would open File"), "never seen");
+
+    let window = sys::winlist::WindowInfo {
+        hwnd: 1,
+        title: "Pictures".into(),
+        path: Some(explorer.clone()),
+    };
+    stage.app().engine.open_windows(vec![window]);
+    let home = std::env::var("USERPROFILE").unwrap();
+    let with = |path: String| format!("Would open {path} with {explorer}");
+    let norway = format!(r"{home}\Pictures\Norway");
+    assert_eq!(open(&mut stage, "norway", none), with(norway.clone()));
+    stage.app().engine.open_windows(Vec::new());
+    assert_eq!(open(&mut stage, "norway", none), with(norway.clone()), "remembered");
+    assert_eq!(open(&mut stage, "norway", CTRL), with(format!(r"{home}\Pictures")));
+    let lights = format!(r"{norway}\northern lights.jpg");
+    assert_eq!(open(&mut stage, "northern lights", CTRL), with(lights));
+    let file = open(&mut stage, "northern lights", none);
+    assert!(file.starts_with("Would open File"), "a file opens as always: {file}");
+
+    stage.app().config.use_explorer = false;
+    assert!(open(&mut stage, "norway", none).starts_with("Would open File"), "not wanted");
+    stage.app().config.use_explorer = true;
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(open(&mut stage, "norway", none).starts_with("Would open File"), "gone");
+}
+
+#[test]
 fn glass_can_be_switched_off() {
     let mut stage = Stage::new(|_| {});
     stage.press(CTRL, Key::Comma);

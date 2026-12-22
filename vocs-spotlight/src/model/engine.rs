@@ -136,6 +136,22 @@ impl Engine {
         self.shared.files.revision() + self.shared.seen.load(Relaxed)
     }
 
+    /// The program file with this name that has a window open.
+    pub fn running(&self, name: &str) -> Option<String> {
+        let is = |path: &&String| {
+            path.rsplit('\\').next().is_some_and(|file| file.eq_ignore_ascii_case(name))
+        };
+        let windows = self.shared.windows.read().unwrap();
+        windows.iter().filter_map(|w| w.path.as_ref()).find(is).cloned()
+    }
+
+    /// As if these windows were open, for tests.
+    #[cfg(test)]
+    pub fn open_windows(&self, windows: Vec<winlist::WindowInfo>) {
+        *self.shared.windows.write().unwrap() = windows;
+        self.shared.seen.fetch_add(1, Relaxed);
+    }
+
     pub fn is_empty_handed(&self) -> bool {
         self.shared.usage.lock().unwrap().is_empty()
     }

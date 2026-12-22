@@ -75,6 +75,7 @@ On the developer's PC, with 2.1 million files and folders on four drives:
 
 - **Win+Space** normally switches keyboard layouts. While this runs, use Alt+Shift for that, or choose Alt+Space or Ctrl+Space in Settings.
 - **It may not open while a window that runs as administrator is in front.** Windows hides the keys you press there from normal programs.
+- **Folders open in [vocs-explorer](../vocs-explorer/)** if you have it. Open it once and press Win+Space while it's there, or keep both files in the same folder. From then on spotlight knows where it is. You can switch this off in Settings.
 - **It searches names, not what's inside files.**
 - **Network and USB drives are left out.** So is what's in folders like `node_modules` and `.git`. You can change that list in Settings.
 - **What you type stays on your PC** unless you choose the web search or a web address, or type a network path such as `\\server\share\`, which asks that server what's there.

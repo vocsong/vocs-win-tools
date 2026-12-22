@@ -386,6 +386,10 @@ pub mod glyph {
     pub const OK: &str = "\u{E930}";
     pub const MORE: &str = "\u{E712}";
     pub const ADD: &str = "\u{E710}";
+    pub const MINIMIZE: &str = "\u{E921}";
+    pub const MAXIMIZE: &str = "\u{E922}";
+    pub const RESTORE: &str = "\u{E923}";
+    pub const CLOSE_WINDOW: &str = "\u{E8BB}";
     pub const LIST: &str = "\u{E8FD}";
     pub const TILES: &str = "\u{F0E2}";
     pub const PREVIEW: &str = "\u{E8A0}";

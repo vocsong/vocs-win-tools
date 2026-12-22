@@ -52,7 +52,7 @@ There's one box, and you don't need to click it. Words match names in any order.
 | `Space` | Look at a file in the whole window. Arrows go on to the next |
 | `Backspace`, `Alt+Left`, `Alt+Right` | Up, back, forward |
 | `Ctrl+L` | Type a path, or part of the name of a folder you were in |
-| `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab` | Open, close and switch tabs |
+| `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab` | Open, close and switch tabs. They are in the title bar |
 | `Ctrl+Z` | Undo copying, moving, renaming and deleting |
 | `F2` | Rename. With several files selected, all at once |
 | `Delete`, `Shift+Delete` | To the recycle bin, or gone for good after asking |
@@ -61,6 +61,16 @@ There's one box, and you don't need to click it. Words match names in any order.
 Press `F1` for the rest. Cut, copy, paste and dragging work with Explorer and other programs, and **More from Windows…** on a right click opens the full Windows menu.
 
 ![A 3D model in the light theme](docs/model.png)
+
+## From other programs
+
+```powershell
+vocs-explorer C:\work                 # as a tab in the window that is open
+vocs-explorer --select C:\work\a.txt  # with this file or folder selected
+vocs-explorer --new-window C:\work    # in a window of its own
+```
+
+A folder that is open already is not opened twice. [vocs-spotlight](../vocs-spotlight/) opens folders here by itself.
 
 ## Good to know
 

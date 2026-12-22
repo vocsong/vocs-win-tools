@@ -3,12 +3,14 @@
 mod bar;
 mod dialogs;
 mod files;
+mod frame;
 mod icons;
 mod jobs;
 mod look;
 mod menu;
 mod side;
 mod tab;
+mod tabs;
 mod theme;
 mod widgets;
 mod window;
@@ -22,13 +24,14 @@ use crate::model::format::{bytes, count, many};
 use crate::model::rename::{self, Rule};
 use crate::model::sort::{By, Sort};
 use crate::model::visits;
+use crate::sys::arrive::{self, Arrival};
 use crate::sys::ops::Op;
 use crate::sys::{clip, drag, open, time};
 use bar::Typing;
 use dialogs::{Dialog, Many};
 use eframe::egui::{
-    self, Context, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense, ThemePreference,
-    Ui, UiBuilder, WidgetInfo, accesskit::Role, pos2, vec2,
+    self, Context, CornerRadius, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
+    ThemePreference, Ui, UiBuilder, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use files::Renaming;
 use icons::Icons;
@@ -40,8 +43,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use tab::Tab;
-use theme::{Palette, glyph};
-use widgets::{glyph_at, icon_button, line, named};
+use theme::Palette;
+use widgets::line;
 use window::Window;
 
 /// Something to be done after everything is drawn.
@@ -150,6 +153,7 @@ impl App {
         if let Some(w) = window {
             w.use_program_icon();
             w.listen_for_keys();
+            w.take_title_bar(&cc.egui_ctx, path.as_deref());
             if let Some(at) = config.window {
                 w.place(at);
             }
@@ -234,6 +238,33 @@ impl App {
         self.visit();
     }
 
+    /// Something that another program wants to be shown. A tab that is there already is used again.
+    fn arrive(&mut self, ctx: &Context, what: Arrival) {
+        let (folder, select) = match what {
+            Arrival::Show(folder) => (Some(folder), None),
+            Arrival::Select(path) => (path.parent().map(Path::to_owned), Some(path)),
+            Arrival::Gone(path) => {
+                return self.s.jobs.problem(format!("{} is not there.", path.display()));
+            }
+        };
+        self.quick = false;
+        self.s.typing = None;
+        let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+        let there = self.tabs.iter().position(|t| {
+            let both = t.folder.as_deref().zip(folder.as_deref());
+            both.is_some_and(|(a, b)| same(a, b)) && t.search.is_empty()
+        });
+        match there {
+            Some(i) => self.switch(i),
+            None => self.new_tab(ctx, folder),
+        }
+        if let Some(path) = select {
+            let tab = &mut self.tabs[self.active];
+            tab.wanted = vec![path];
+            tab.refresh(ctx);
+        }
+    }
+
     fn close_tab(&mut self, i: usize) {
         if self.tabs.len() < 2 {
             return;
@@ -296,6 +327,10 @@ impl App {
             self.opening = None;
             self.enter(ctx, what);
         }
+        for what in arrive::take() {
+            self.arrive(ctx, what);
+            ctx.request_repaint();
+        }
         self.s.icons.poll(ctx);
         for finished in self.s.jobs.poll() {
             let Some(done) = finished.done else { continue };
@@ -344,29 +379,34 @@ impl App {
         let side = self.s.config.sidebar && all.width() > 620.0 && !self.quick;
         if side {
             left = all.left() + 204.0;
-            let at =
-                Rect::from_min_max(all.min + vec2(8.0, 10.0), pos2(left - 4.0, all.bottom() - 8.0));
+            let at = Rect::from_min_max(
+                pos2(all.left() + 8.0, all.top() + tabs::HEIGHT),
+                pos2(left - 4.0, all.bottom() - 8.0),
+            );
             let now = self.tabs[self.active].folder.clone();
             self.side.show(ui, p, at, now.as_deref(), &mut self.s);
         }
-        let mut top = all.top();
-        if self.tabs.len() > 1 && !self.quick {
-            let strip =
-                Rect::from_min_max(pos2(left, top + 6.0), pos2(all.right() - 8.0, top + 38.0));
-            self.strip(ui, p, strip);
-            top += 34.0;
-        }
+        // The active tab grows out of this.
+        let mut top = all.top() + tabs::HEIGHT;
+        let panel =
+            Rect::from_min_max(pos2(left, top), pos2(all.right() - 8.0, all.bottom() - 28.0));
+        let first = self.active == 0 && !self.quick;
+        let mut round = CornerRadius::same(12);
+        round.nw = if first { 0 } else { 12 };
+        ui.painter().rect_filled(panel, round, if self.quick { p.surface } else { tabs::fill(p) });
+        self.title_bar(ui, p, all, left);
         if !self.quick {
             let at =
                 Rect::from_min_max(pos2(left, top), pos2(all.right() - 8.0, top + bar::HEIGHT));
             bar::show(ui, p, at, &mut self.tabs[self.active], &mut self.s);
             top += bar::HEIGHT;
-        } else {
-            top += 8.0;
+            ui.painter().hline(at.x_range(), top, egui::Stroke::new(1.0, p.line));
         }
-        let sheet =
-            Rect::from_min_max(pos2(left, top), pos2(all.right() - 8.0, all.bottom() - 28.0));
-        ui.painter().rect_filled(sheet, 12.0, p.surface);
+        let sheet = panel.with_min_y(top);
+        if !self.quick {
+            let round = CornerRadius { nw: 0, ne: 0, ..CornerRadius::same(12) };
+            ui.painter().rect_filled(sheet, round, p.surface);
+        }
         self.status(
             ui,
             p,
@@ -425,77 +465,6 @@ impl App {
                 side::home(ui, p, &self.side, &mut self.s);
             }
         });
-    }
-
-    fn strip(&mut self, ui: &mut Ui, p: &Palette, rect: Rect) {
-        let width = ((rect.width() - 34.0) / self.tabs.len() as f32).min(210.0);
-        let (mut close, mut active) = (None, None);
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let at = Rect::from_min_size(
-                pos2(rect.left() + i as f32 * width, rect.top()),
-                vec2(width - 4.0, 28.0),
-            );
-            let r = ui.interact(at, Id::unique(("tab", tab.id)), Sense::click());
-            let (on, title) = (i == self.active, tab.title());
-            r.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, &title));
-            if on || r.hovered() {
-                ui.painter().rect_filled(
-                    at,
-                    8.0,
-                    p.text.gamma_multiply(if on { 0.09 } else { 0.05 }),
-                );
-            }
-            let text = Rect::from_min_max(at.min + vec2(12.0, 0.0), at.max - vec2(24.0, 0.0));
-            line(ui.painter(), text, &title, theme::body(), if on { p.text } else { p.dim }, false);
-            if on || r.hovered() {
-                let x = Rect::from_center_size(
-                    pos2(at.right() - 14.0, at.center().y),
-                    vec2(18.0, 18.0),
-                );
-                let c = named(
-                    ui.interact(x, Id::unique(("close", tab.id)), Sense::click()),
-                    Role::Button,
-                    "Close tab",
-                );
-                glyph_at(
-                    ui.painter(),
-                    x.center(),
-                    glyph::CLOSE,
-                    8.0,
-                    if c.hovered() { p.text } else { p.dim },
-                );
-                if c.clicked() {
-                    close = Some(i);
-                }
-            }
-            if let Some(folder) = &tab.folder {
-                self.s.drops.push((at, folder.clone()));
-            }
-            if r.clicked() {
-                active = Some(i);
-            }
-            if r.middle_clicked() {
-                close = Some(i);
-            }
-        }
-        let at = Rect::from_min_size(
-            pos2(rect.left() + self.tabs.len() as f32 * width, rect.top()),
-            vec2(28.0, 28.0),
-        );
-        let add = ui
-            .scope_builder(UiBuilder::new().max_rect(at), |ui| {
-                icon_button(ui, glyph::ADD, "New tab")
-            })
-            .inner;
-        if add.clicked() {
-            self.s.todo.push(Do::NewTab(self.tabs[self.active].folder.clone()));
-        }
-        if let Some(i) = active {
-            self.switch(i);
-        }
-        if let Some(i) = close {
-            self.close_tab(i);
-        }
     }
 
     fn status(&self, ui: &mut Ui, p: &Palette, rect: Rect) {

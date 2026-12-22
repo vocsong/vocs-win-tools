@@ -222,16 +222,13 @@ fn query_path(text: &str) -> bool {
 }
 
 /// What to give vocs-explorer, if this is something for it.
-fn for_explorer(target: &Target, how: How) -> Option<String> {
-    let path = target.path()?;
+fn for_explorer(target: &Target, how: How) -> Option<Vec<String>> {
+    let path = target.path()?.to_owned();
     match (target, how) {
-        (Target::File { dir: true, .. }, How::Open) => Some(path.to_owned()),
-        // It would go into a folder rather than select it, so this shows what is around it.
-        (Target::File { dir: true, .. }, How::Folder) => {
-            let around = std::path::Path::new(path).parent();
-            Some(around.map_or(path.to_owned(), |p| p.to_string_lossy().into_owned()))
-        }
-        (_, How::Folder) => Some(path.to_owned()),
+        (Target::File { dir: true, .. }, How::Open) => Some(vec![path]),
+        // Files are selected anyway. Without this it would go into the folder.
+        (Target::File { dir: true, .. }, How::Folder) => Some(vec!["--select".into(), path]),
+        (_, How::Folder) => Some(vec![path]),
         _ => None,
     }
 }
@@ -593,7 +590,7 @@ impl App {
             // Tests must not start anything.
             let explorer = folder.zip(launch::find_explorer(known));
             *failed.lock().unwrap() = Some(match explorer {
-                Some((path, explorer)) => format!("Would open {path} with {explorer}"),
+                Some((what, explorer)) => format!("Would open {} with {explorer}", what.join(" ")),
                 None => format!("Would open {target:?}"),
             });
             return;
@@ -601,8 +598,8 @@ impl App {
         let _ = std::thread::Builder::new().name("open".into()).spawn(move || {
             let _com = Com::new();
             // Windows itself does it if that does not start.
-            let explorer = folder.and_then(|path| Some((path, launch::find_explorer(known)?)));
-            if explorer.is_some_and(|(path, explorer)| launch::explore(&explorer, &path).is_ok()) {
+            let explorer = folder.and_then(|what| Some((what, launch::find_explorer(known)?)));
+            if explorer.is_some_and(|(what, explorer)| launch::explore(&explorer, &what).is_ok()) {
                 return;
             }
             let admin = how == How::Admin;

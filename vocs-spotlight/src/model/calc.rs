@@ -23,7 +23,10 @@ pub fn answer(text: &str) -> Option<f64> {
 fn is_date(text: &str) -> bool {
     let parts: Option<Vec<u32>> = text.split(['-', '/']).map(|t| t.parse().ok()).collect();
     let within = |year: u32, a: u32, b: u32| {
-        (1900..2100).contains(&year) && (1..=31).contains(&a) && (1..=31).contains(&b)
+        (1900..2100).contains(&year)
+            && (1..=31).contains(&a)
+            && (1..=31).contains(&b)
+            && a.min(b) <= 12
     };
     match parts.as_deref() {
         Some(&[a, b, c]) => within(a, b, c) || within(c, a, b),
@@ -304,6 +307,7 @@ mod tests {
         gives("7/2=", 3.5);
         gives("1000/10/2", 50.0);
         gives("1000-10-2", 988.0);
+        gives("2000/20/20", 5.0);
         gives("1,234,567 + 1", 1_234_568.0);
         gives("5!", 120.0);
         gives("17 mod 5", 2.0);

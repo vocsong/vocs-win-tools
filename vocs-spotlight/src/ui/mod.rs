@@ -449,6 +449,7 @@ impl App {
         let selected = self.hit().filter(|_| self.shown.to == answer.to).map(|h| h.target.clone());
         let still = selected.and_then(|t| answer.hits.iter().position(|h| h.target == t));
         self.shown = answer;
+        self.reveal |= still.is_some_and(|row| row != self.selected);
         self.selected = still.unwrap_or(self.selected).min(self.shown.hits.len().saturating_sub(1));
         if let Some(how) = self.waiting.take() {
             self.act(ctx, how);

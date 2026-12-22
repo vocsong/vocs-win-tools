@@ -380,6 +380,20 @@ fn a_new_file_appears_without_moving_what_is_selected() {
     assert_eq!(stage.app().shown.hits.len(), rows + 1);
     assert_eq!(stage.app().shown.hits[0].title, "budget", "a better one");
     assert_eq!(stage.selected(), selected);
+
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("no");
+    for _ in 1..size::ROWS {
+        stage.press(Modifiers::NONE, Key::ArrowDown);
+    }
+    let last = stage.selected();
+    stage.app().engine.plant(|index| {
+        plant(index, r"D:\no", 0);
+    });
+    stage.app().asked_at = None;
+    stage.settle();
+    assert_eq!(stage.selected(), last);
+    assert!(stage.rows().iter().any(|r| r.starts_with(&last)), "still to be seen");
 }
 
 #[test]

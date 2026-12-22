@@ -91,10 +91,18 @@ fn letters(name: &str) -> u64 {
     name.chars().fold(0, |all, c| all | bit(fold(c)))
 }
 
+/// Letter by letter, and only where it leads back to the same letter. Windows does not take `ı` for
+/// `i` either, and mistaking two folders for one is worse than the other way round.
+fn capital(c: char) -> char {
+    let only = |mut all: std::char::ToUppercase| all.next().filter(|_| all.next().is_none());
+    let back = |u: &char| u.to_lowercase().eq([c]);
+    only(c.to_uppercase()).filter(back).unwrap_or(c)
+}
+
 /// To Windows, `A` and `a` are the same folder, but `a` and `ä` are not.
 fn key(parent: u32, name: &str) -> (u32, u64) {
     let mut hasher = DefaultHasher::new();
-    name.to_lowercase().hash(&mut hasher);
+    name.chars().for_each(|c| capital(c).hash(&mut hasher));
     (parent, hasher.finish())
 }
 
@@ -740,6 +748,10 @@ pub mod tests {
         let index = garden(&[r"D:\resume\a.txt", r"D:\résumé\b.txt"]);
         let (plain, accented) = (index.folder(r"D:\Resume"), index.folder(r"D:\RÉSUMÉ"));
         assert!(plain.is_some() && accented.is_some() && plain != accented);
+        let turkish = garden(&["D:\\\u{130}\\a.txt", "D:\\i\u{307}\\b.txt", "D:\\ı\\c.txt"]);
+        let ids = ["D:\\\u{130}", "D:\\i\u{307}", "D:\\ı"].map(|p| turkish.folder(p).unwrap());
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+        assert_eq!(turkish.folder("D:\\i"), None);
     }
 
     #[test]

@@ -140,7 +140,11 @@ impl Column {
         Self::Package,
     ];
 
-    pub const DEFAULT: [Self; 13] = [
+    /// Few enough to take in at a glance. The others are a click away.
+    pub const DEFAULT: [Self; 6] =
+        [Self::Name, Self::Cpu, Self::Memory, Self::Disk, Self::Network, Self::Gpu];
+    /// What was shown before the look became simpler.
+    pub const FORMER_DEFAULT: [Self; 13] = [
         Self::Name,
         Self::Pid,
         Self::Cpu,
@@ -283,7 +287,7 @@ impl Column {
 
     pub fn default_width(self) -> f32 {
         match self {
-            Self::Name => 280.0,
+            Self::Name => 250.0,
             Self::CommandLine => 520.0,
             Self::Path | Self::Folder => 260.0,
             Self::Description | Self::Title | Self::Services | Self::Package => 220.0,
@@ -291,9 +295,10 @@ impl Column {
             Self::CpuGraph => 90.0,
             Self::Ports => 104.0,
             Self::GpuEngine | Self::Status | Self::User | Self::Priority => 104.0,
-            Self::Pid | Self::Cpu | Self::Gpu | Self::Session | Self::ParentPid => 64.0,
-            Self::Threads | Self::Handles | Self::Connections | Self::Arch => 72.0,
-            _ => 88.0,
+            Self::Cpu | Self::Gpu => 84.0,
+            Self::Pid | Self::Session | Self::ParentPid => 72.0,
+            Self::Threads | Self::Handles | Self::Connections | Self::Arch => 84.0,
+            _ => 104.0,
         }
     }
 }
@@ -634,7 +639,7 @@ fn representative(s: &Snapshot, members: &[usize]) -> usize {
 }
 
 fn tree(s: &Snapshot, view: &View<'_>, matching: &[usize], out: &mut Rows) {
-    let children = s.children();
+    let children = s.branches();
     let mut keep = vec![false; s.procs.len()];
     let mut matched = vec![false; s.procs.len()];
     for &i in matching {
@@ -645,13 +650,15 @@ fn tree(s: &Snapshot, view: &View<'_>, matching: &[usize], out: &mut Rows) {
             if std::mem::replace(&mut keep[j], true) {
                 break;
             }
-            at = s.procs[j].parent.and_then(|k| s.procs.binary_search_by_key(&k, |p| p.key).ok());
+            at = s
+                .starter(&s.procs[j])
+                .and_then(|k| s.procs.binary_search_by_key(&k, |p| p.key).ok());
         }
     }
     let empty = Vec::new();
     let mut totals = vec![None; s.procs.len()];
     let roots: Vec<usize> =
-        (0..s.procs.len()).filter(|&i| keep[i] && s.procs[i].parent.is_none()).collect();
+        (0..s.procs.len()).filter(|&i| keep[i] && s.starter(&s.procs[i]).is_none()).collect();
     let walker =
         Tree { s, view, keep: &keep, matched: &matched, children: &children, empty: &empty };
     for &r in &roots {
@@ -890,6 +897,18 @@ mod tests {
         let r = build(&s, &view(&q, GroupBy::Tree, Column::Cpu, &e));
         assert_eq!(show(&s, &r), ["1", "4", "5"]);
         assert_eq!((r.rows[0].usage.cpu, r.rows[0].children), (35.0, 2));
+    }
+
+    #[test]
+    fn programs_opened_from_the_desktop_stand_on_their_own() {
+        let s = snapshot(vec![
+            proc(1, 0, "explorer.exe"),
+            proc(2, 1, "terminal.exe"),
+            proc(3, 2, "node.exe"),
+        ]);
+        let (q, e) = (Query::default(), Expansion::default());
+        let r = build(&s, &view(&q, GroupBy::Tree, Column::Pid, &e));
+        assert_eq!(show(&s, &r), ["1", "2", ">3"]);
     }
 
     #[test]

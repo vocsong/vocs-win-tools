@@ -12,10 +12,12 @@ use eframe::egui::{
 use std::fmt::Debug;
 use std::hash::Hash;
 
-pub const ROW: f32 = 25.0;
-const HEADER: f32 = 30.0;
+pub const ROW: f32 = 34.0;
+const HEADER: f32 = 34.0;
 pub const PAD: f32 = 8.0;
 const MIN_WIDTH: f32 = 36.0;
+/// The first column starts a little further in, clear of the round corners of a marked row.
+const LEAD: f32 = 6.0;
 
 #[derive(Clone, Debug)]
 pub struct Col<C> {
@@ -90,10 +92,6 @@ impl Cell<'_> {
         let rest = inner.with_min_x(inner.left() + 20.0);
         line(&self.painter, rest, text, theme::body(), self.p.text, false);
     }
-
-    pub fn fill(&self, color: Color32) {
-        self.painter.rect_filled(self.rect.shrink2(vec2(1.0, 1.0)), 2.0, color);
-    }
 }
 
 pub struct Table<'a, C> {
@@ -104,6 +102,8 @@ pub struct Table<'a, C> {
     pub scroll_to: Option<usize>,
     /// Headers can be dragged to another place.
     pub movable: bool,
+    /// How wide the first column may grow to fill the page.
+    pub stretch: f32,
 }
 
 pub struct Output<C> {
@@ -136,7 +136,15 @@ impl<C> Default for Output<C> {
 
 impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
     pub fn new(id: &str, columns: &'a mut Vec<Col<C>>, rows: usize) -> Self {
-        Self { id: Id::unique(id), columns, sort: None, rows, scroll_to: None, movable: false }
+        Self {
+            id: Id::unique(id),
+            columns,
+            sort: None,
+            rows,
+            scroll_to: None,
+            movable: false,
+            stretch: 0.0,
+        }
     }
 
     pub fn sort(mut self, column: C, descending: bool) -> Self {
@@ -151,8 +159,10 @@ impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
         ui.allocate_rect(full, Sense::hover());
         let header = full.with_max_y(full.top() + HEADER);
         let body = full.with_min_y(header.bottom());
-        let pinned = pinned_width(self.columns, full.width());
-        let total = pinned + self.columns.iter().skip(1).map(|c| c.width).sum::<f32>();
+        let own = pinned_width(self.columns, full.width());
+        let others: f32 = self.columns.iter().skip(1).map(|c| c.width).sum();
+        let pinned = own.max((full.width() - others - 12.0).min(self.stretch));
+        let total = pinned + others;
         out.visible_rows = (body.height() / ROW).floor() as usize;
 
         let mut inside = ui.new_child(UiBuilder::new().max_rect(body));
@@ -181,9 +191,9 @@ impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
                     WidgetInfo::selected(Role::Row, true, selected, source.label(row))
                 });
                 if selected {
-                    ui.painter().rect_filled(rect, 0.0, p.selected);
+                    mark(ui, rect, p.selected);
                 } else if r.contains_pointer() {
-                    ui.painter().rect_filled(rect, 0.0, p.hover);
+                    mark(ui, rect, p.hover);
                 }
                 note(&r, row, &mut out);
                 draw_row(ui, columns, pinned, source, row, rect, origin.x, id, p);
@@ -192,7 +202,7 @@ impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
         let scrolled = shown.state.clamped_offset().x;
         // Below the last row there is still table to hover, but nothing to act on.
         out.hovering |= ui.rect_contains_pointer(shown.inner_rect);
-        self.header(ui, header, pinned, scrolled, p, &mut out);
+        self.header(ui, header, (pinned, pinned > own), scrolled, p, &mut out);
         out
     }
 
@@ -200,7 +210,7 @@ impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
         self,
         ui: &mut Ui,
         rect: Rect,
-        pinned: f32,
+        (pinned, stretched): (f32, bool),
         scrolled: f32,
         p: &Palette,
         out: &mut Output<C>,
@@ -245,7 +255,8 @@ impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
                 painter.rect_filled(visible, 0.0, p.hover);
             }
             let color = if sorted.is_some() { p.text } else { p.dim };
-            let inner = cell.shrink2(vec2(PAD, 0.0));
+            let lead = if i == 0 { LEAD } else { 0.0 };
+            let inner = cell.with_min_x(cell.left() + lead).shrink2(vec2(PAD, 0.0));
             let title = elide(&painter, c.title, theme::small(), color, inner.width());
             let size = title.size();
             // The arrow is on the open side, so numbers and their title still line up.
@@ -285,14 +296,18 @@ impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
                 r.on_hover_text(help);
             }
 
-            if right > clip.left() + 2.0 && right < rect.right() + 4.0 {
+            // A column that fills the page has no width of its own to drag.
+            let fixed = i == 0 && stretched;
+            if !fixed && right > clip.left() + 2.0 && right < rect.right() + 4.0 {
                 let grip = Rect::from_x_y_ranges(right - 4.0..=right + 4.0, rect.y_range());
                 let g = ui
                     .interact(grip, self.id.with(("grip", c.id)), Sense::click_and_drag())
                     .on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
                 let active = g.hovered() || g.dragged();
-                let stroke = Stroke::new(1.0, if active { p.accent } else { p.line });
-                ui.painter().vline(right - 0.5, rect.y_range().shrink(6.0), stroke);
+                if active {
+                    let stroke = Stroke::new(1.0, p.accent);
+                    ui.painter().vline(right - 0.5, rect.y_range().shrink(6.0), stroke);
+                }
                 if g.dragged()
                     && let Some(pointer) = g.interact_pointer_pos()
                 {
@@ -316,6 +331,11 @@ impl<'a, C: Copy + PartialEq + Hash + Debug> Table<'a, C> {
             out.changed = true;
         }
     }
+}
+
+/// Behind the row under the pointer and the selected ones.
+fn mark(ui: &Ui, row: Rect, color: Color32) {
+    ui.painter().rect_filled(row.shrink2(vec2(4.0, 1.0)), 7.0, color);
 }
 
 fn note<C>(r: &Response, row: usize, out: &mut Output<C>) {
@@ -353,10 +373,11 @@ fn draw_row<S: Source>(
         if !visible.is_positive() || !ui.is_rect_visible(visible) {
             continue;
         }
+        let lead = if i == 0 { LEAD } else { 0.0 };
         let cell = Cell {
             ui,
             painter: ui.painter_at(visible),
-            rect: cell,
+            rect: cell.with_min_x(cell.left() + lead),
             p,
             numeric: c.numeric,
             id: id.with(c.id),

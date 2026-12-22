@@ -76,7 +76,7 @@ fn note(p: &Proc) -> String {
 
 /// A process and everything below it, parents first.
 fn family(s: &Snapshot, root: ProcKey) -> Vec<ProcKey> {
-    let children = s.children();
+    let children = s.branches();
     let mut out = vec![root];
     let mut at = 0;
     while at < out.len() {
@@ -434,6 +434,13 @@ mod tests {
         ]);
         let pids: Vec<u32> = family(&s, s.procs[0].key).iter().map(|k| k.pid).collect();
         assert_eq!(pids, [1, 2, 3]);
+    }
+
+    /// Ending the desktop with everything opened from it would end the whole session.
+    #[test]
+    fn the_desktop_has_no_family() {
+        let s = snapshot(vec![proc(1, 0, "explorer.exe"), proc(2, 1, "code.exe")]);
+        assert_eq!(family(&s, s.procs[0].key).len(), 1);
     }
 
     #[test]

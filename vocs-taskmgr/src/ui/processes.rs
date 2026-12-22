@@ -7,7 +7,7 @@ use super::menu::{self, Target};
 use super::table::{self, Cell, Col, PAD, ROW, Source, Table};
 use super::theme::{self, Palette, glyph};
 use super::widgets::{self, check, glyph_at, icon_button, line, search_box, segmented, toolbar};
-use super::{Shell, chart, dialogs};
+use super::{Go, Shell, chart, dialogs};
 use crate::model::cells;
 use crate::model::config::{ColumnState, default_columns};
 use crate::model::files::Files;
@@ -20,8 +20,8 @@ use crate::model::rows::{
 use crate::model::snapshot::{Proc, Snapshot, Status, Usage};
 use crate::sys::process::ProcKey;
 use eframe::egui::{
-    self, Color32, Event, Id, Key, Modifiers, Panel, Popup, PopupCloseBehavior, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
+    self, Align, Color32, Event, Id, Key, Layout, Modifiers, Panel, Popup, PopupCloseBehavior,
+    Pos2, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -90,7 +90,7 @@ impl Processes {
             page: 20,
             menu: MenuAt::default(),
             target: Target::default(),
-            buttons: 430.0,
+            buttons: 360.0,
         }
     }
 
@@ -249,17 +249,16 @@ impl Processes {
             // What the buttons leave for the search box and the summary behind them.
             let room = ui.available_width() - self.buttons - 2.0 * ui.spacing().item_spacing.x;
             let (summary, space) = match room {
-                460.0.. => (Summary::Long, 215.0),
-                250.0.. => (Summary::Short, 80.0),
+                400.0.. => (Summary::Long, 215.0),
+                250.0.. => (Summary::Short, 100.0),
                 _ => (Summary::None, 0.0),
             };
-            let width = (room - space).clamp(140.0, 460.0);
-            let hint = "Search: name, port:3000, cpu>5, cwd:project…";
+            let width = (room - space).clamp(140.0, 340.0);
+            let hint = "Search";
             let search = search_box(ui, Id::unique(Self::SEARCH), &mut self.search, hint, width);
             if search.changed() {
                 self.built = None;
             }
-            examples(ui, &mut self.search, &mut self.built);
             let mut group = shell.config.group;
             if segmented(ui, &mut group, &GroupBy::ALL.map(|g| (g, g.label(), g.hint()))) {
                 shell.config.group = group;
@@ -267,21 +266,10 @@ impl Processes {
                 self.aiming = None;
                 self.reveal = self.focus.is_some();
             }
-            let choose = icon_button(ui, glyph::COLUMNS, "Choose columns");
-            if choose.clicked() {
-                open_column_chooser(ui, choose.rect.left_bottom() + vec2(0.0, 4.0));
-            }
-            let open = shell.config.details_open;
-            let name = if open { "Hide details" } else { "Show details" };
-            if icon_button(ui, glyph::DETAILS, name).clicked() {
-                shell.config.details_open = !open;
-            }
-            let add = icon_button(ui, glyph::ADD, "Run new task (Ctrl+N)");
-            if add.clicked() {
-                shell.dialog = Some(dialogs::Dialog::Start(Default::default()));
-            }
-            if add.rect.left() > search.rect.right() {
-                self.buttons = add.rect.right() - search.rect.right();
+            let more = icon_button(ui, glyph::MORE, "More");
+            Popup::menu(&more).width(theme::MENU_WIDTH).show(|ui| more_menu(ui, shell, more.rect));
+            if more.rect.left() > search.rect.right() {
+                self.buttons = more.rect.right() - search.rect.right();
             }
             if let Some(problem) = &self.query.problem {
                 widgets::status(ui, glyph::WARNING, problem, p.warning);
@@ -290,9 +278,8 @@ impl Processes {
             let total = shell.snapshot.alive().filter(|p| p.key.pid != 0).count();
             let u = &self.rows.total;
             let text = match (self.query.is_empty(), summary) {
-                (true, Summary::Long) => plural(total, "process", "processes"),
-                // The status bar says how many there are.
-                (true, _) | (_, Summary::None) => return,
+                (_, Summary::None) => return,
+                (true, _) => plural(total, "process", "processes"),
                 (false, Summary::Short) => format!("{} of {total}", self.rows.matched),
                 (false, Summary::Long) => {
                     let cpu = percent(u.cpu_smooth);
@@ -301,7 +288,10 @@ impl Processes {
                     format!("{} of {total} · {cpu}% CPU · {memory}", self.rows.matched)
                 }
             };
-            ui.label(RichText::new(text).color(p.dim));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new(text).color(p.dim));
+            });
         });
         self.column_chooser(ui, shell);
     }
@@ -490,6 +480,8 @@ impl Processes {
         let mut table =
             Table::new("processes", &mut self.columns, self.rows.rows.len()).sort(sort, descending);
         table.movable = true;
+        // Any wider, and it is hard to see which numbers belong to a name.
+        table.stretch = 760.0;
         table.scroll_to = at.filter(|_| std::mem::take(&mut self.reveal));
         let history = shell.engine.history();
         let mut source = ProcessRows {
@@ -582,33 +574,33 @@ fn toggle_column(chosen: &mut Vec<Column>, c: Column) {
     chosen.insert(at, c);
 }
 
-/// Searches to start from, which also teach what can be searched for.
-fn examples(ui: &mut Ui, search: &mut String, built: &mut Option<u64>) {
-    let button = icon_button(ui, glyph::FILTER, "Example searches");
-    Popup::menu(&button).width(520.0).show(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let p = Palette::of(ui.visuals());
-        for (text, meaning) in dialogs::SEARCHES {
-            let (rect, r) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::accesskit::Role::MenuItem, true, meaning)
-            });
-            if r.hovered() || r.has_focus() {
-                ui.painter().rect_filled(rect, 4.0, p.hover);
-            }
-            let inner = rect.shrink2(vec2(6.0, 0.0));
-            let mono = egui::FontId::monospace(theme::size::SMALL);
-            line(ui.painter(), inner, text, mono, p.text, false);
-            let rest = inner.with_min_x(inner.left() + 165.0);
-            line(ui.painter(), rest, meaning, theme::small(), p.dim, false);
-            if r.clicked() {
-                text.clone_into(search);
-                *built = None;
-                ui.close();
-            }
-        }
-    });
+/// What is not needed often enough for a button of its own.
+fn more_menu(ui: &mut Ui, shell: &mut Shell, button: Rect) {
+    if dialogs::entry(ui, glyph::ADD, "Run new task").clicked() {
+        shell.dialog = Some(dialogs::Dialog::Start(Default::default()));
+    }
+    if dialogs::entry(ui, glyph::COLUMNS, "Choose columns").clicked() {
+        open_column_chooser(ui, button.left_bottom() + vec2(0.0, 4.0));
+    }
+    let open = shell.config.details_open;
+    let name = if open { "Hide details" } else { "Show details" };
+    if dialogs::entry(ui, glyph::DETAILS, name).clicked() {
+        shell.config.details_open = !open;
+    }
+    if dialogs::entry(ui, glyph::SEARCH, "What can I search for?").clicked() {
+        shell.dialog = Some(dialogs::Dialog::Help);
+    }
+    ui.separator();
+    if !shell.engine.settings().paused
+        && dialogs::entry(ui, glyph::PAUSE, "Freeze the numbers").clicked()
+    {
+        shell.engine.change(|s| s.paused = true);
+    }
+    if !shell.engine.machine.elevated
+        && dialogs::entry(ui, glyph::SHIELD, "Run as administrator").clicked()
+    {
+        shell.go = Some(Go::Administrator);
+    }
 }
 
 struct ProcessRows<'a> {
@@ -626,7 +618,7 @@ struct ProcessRows<'a> {
     values: Vec<f32>,
 }
 
-/// How full a cell is tinted, or `None` for amounts not worth pointing out.
+/// How much of a lot this is, or `None` for amounts not worth pointing out.
 fn heat(column: Column, u: &Usage, s: &Snapshot) -> Option<f32> {
     // Each scale ends where one process is clearly a lot. Rates span many sizes, so those are
     // logarithmic.
@@ -659,10 +651,6 @@ impl ProcessRows<'_> {
         let middle = inner.center().y;
         let nested = !matches!(self.group, GroupBy::None);
         let mut x = inner.left() - 2.0;
-        for level in 0..row.depth.min(24) {
-            let guide = x + level as f32 * INDENT + 7.0;
-            cell.painter.vline(guide, cell.rect.y_range(), Stroke::new(1.0, palette.grid));
-        }
         x += row.depth.min(24) as f32 * INDENT;
         if row.children > 0 {
             let spot = Rect::from_center_size(pos2(x + 7.0, middle), vec2(18.0, ROW));
@@ -703,10 +691,15 @@ impl ProcessRows<'_> {
             RowKind::Process => &p.name,
         };
         let font = theme::body();
-        x = line(&cell.painter, rest(x), name, font.clone(), color, false) + 7.0;
+        // Nearly every name ends in this. The details say it in full.
+        let short = name.len().checked_sub(4).and_then(|at| name.split_at_checked(at));
+        let short =
+            short.filter(|(_, end)| end.eq_ignore_ascii_case(".exe")).map_or(&**name, |s| s.0);
+        let own = if row.depth == 0 { theme::strong() } else { font.clone() };
+        x = line(&cell.painter, rest(x), short, own, color, false) + 7.0;
         if heading {
             let number = count(row.children as u64);
-            x = pill(cell, x, &number, None) + 6.0;
+            x = line(&cell.painter, rest(x), &number, theme::small(), palette.dim, false) + 7.0;
         }
         x = tag(cell, x, row, p);
         let hint = match (&row.kind, self.group) {
@@ -737,19 +730,30 @@ impl ProcessRows<'_> {
     }
 }
 
-/// A small label with a background. Returns where it ended.
-fn pill(cell: &Cell<'_>, x: f32, text: &str, icon: Option<(&str, Color32)>) -> f32 {
+/// Quiet by default, so that whatever uses a lot stands out by itself.
+fn amount(cell: &Cell<'_>, column: Column, text: &str, share: Option<f32>, color: Color32) {
+    let bytes_per_second =
+        matches!(column, Column::Disk | Column::DiskRead | Column::DiskWrite | Column::Network);
+    // Rates are on a logarithmic scale, where small ones already take up some room.
+    let (noticeable, a_lot) = if bytes_per_second { (0.25, 0.53) } else { (0.12, 0.4) };
+    let share = share.unwrap_or(0.0);
+    let font = if share > a_lot { theme::strong() } else { theme::body() };
+    let color = if share > noticeable { color } else { cell.p.dim };
+    let unit =
+        if matches!(column, Column::Cpu | Column::Gpu) && !text.is_empty() { "%" } else { "" };
+    line(&cell.painter, cell.inner(), &format!("{text}{unit}"), font, color, true);
+}
+
+/// A small label with an icon and a background. Returns where it ended.
+fn pill(cell: &Cell<'_>, x: f32, text: &str, (glyph, color): (&str, Color32)) -> f32 {
     let p = cell.p;
     let font = egui::FontId::proportional(11.0);
     let galley = cell.painter.layout_no_wrap(text.to_owned(), font, p.text);
-    let lead = if icon.is_some() { 16.0 } else { 0.0 };
+    let lead = 16.0;
     let size = vec2(galley.size().x + 10.0 + lead, 16.0);
     let rect = Rect::from_min_size(pos2(x, cell.rect.center().y - 8.0), size);
-    let tint = icon.map_or(p.dim, |i| i.1);
-    cell.painter.rect_filled(rect, 4.0, tint.gamma_multiply(0.18));
-    if let Some((glyph, color)) = icon {
-        glyph_at(&cell.painter, pos2(rect.left() + 10.0, rect.center().y), glyph, 10.0, color);
-    }
+    cell.painter.rect_filled(rect, 5.0, color.gamma_multiply(0.18));
+    glyph_at(&cell.painter, pos2(rect.left() + 10.0, rect.center().y), glyph, 10.0, color);
     let at = pos2(rect.left() + 5.0 + lead, rect.center().y - galley.size().y / 2.0);
     cell.painter.galley(at, galley, p.text);
     rect.right()
@@ -766,11 +770,11 @@ fn tag(cell: &Cell<'_>, x: f32, row: &Row, p: &Proc) -> f32 {
         Status::Suspended => (glyph::PAUSE, c.warning),
         Status::Exited => (glyph::STOP, c.dim),
         Status::Running if p.fresh => {
-            return pill(cell, x, "New", Some((glyph::PLAY, c.good))) + 6.0;
+            return pill(cell, x, "New", (glyph::PLAY, c.good)) + 6.0;
         }
         Status::Running => return x,
     };
-    pill(cell, x, p.status.label(), Some((glyph, color))) + 6.0
+    pill(cell, x, p.status.label(), (glyph, color)) + 6.0
 }
 
 impl Source for ProcessRows<'_> {
@@ -806,20 +810,21 @@ impl Source for ProcessRows<'_> {
             Column::CpuGraph => return self.trend(cell, row),
             _ => {}
         }
-        if let Some(share) = heat(column, &row.usage, s) {
-            cell.fill(cell.p.heat(share));
-        }
         let faint = p.status == Status::Exited || row.dimmed;
         let color = if faint { cell.p.faint } else { cell.p.text };
         if matches!(row.kind, RowKind::Group { .. }) {
             if let Some(text) = cells::usage_text(&row.usage, column) {
-                cell.colored(&text, color);
+                amount(cell, column, &text, heat(column, &row.usage, s), color);
             } else if column == Column::Ports {
                 let ports = rows.members(row).iter().flat_map(|&i| s.procs[i].ports.iter());
                 let ports: BTreeSet<&u16> = ports.collect();
                 let ports: Vec<String> = ports.iter().take(6).map(|p| p.to_string()).collect();
                 cell.colored(&ports.join(" "), color);
             }
+            return;
+        }
+        if let Some(text) = cells::usage_text(&row.usage, column) {
+            amount(cell, column, &text, heat(column, &row.usage, s), color);
             return;
         }
         let text = cells::text(p, &row.usage, column, self.now);
@@ -859,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn only_real_amounts_are_tinted() {
+    fn only_real_amounts_stand_out() {
         let mut s = Snapshot::default();
         s.memory.total = 64 << 30;
         let idle = Usage { memory: 5 << 20, ..Default::default() };

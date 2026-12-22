@@ -96,7 +96,9 @@ impl Item<ThreadCol> for ThreadRow {
 
     fn paint(&self, cell: &Cell<'_>, c: ThreadCol, _: &mut Look<'_>) -> bool {
         if c == ThreadCol::Load && self.load.is_some_and(|l| l > 0.5) {
-            cell.fill(cell.p.heat(self.load.unwrap_or(0.0) / 100.0));
+            let load = (self.load.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+            let tint = cell.p.cpu.gamma_multiply(0.06 + 0.5 * load.sqrt());
+            cell.painter.rect_filled(cell.rect.shrink2(vec2(1.0, 4.0)), 5.0, tint);
         }
         cell.text(&self.text(c));
         false

@@ -5,7 +5,7 @@ mod demo;
 
 use super::*;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{OutputCommand, PointerButton, Pos2, UiBuilder, Vec2};
+use eframe::egui::{OutputCommand, PointerButton, Pos2, Rect, UiBuilder, Vec2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_system_font_provider::SystemFontProvider;

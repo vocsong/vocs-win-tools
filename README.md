@@ -19,7 +19,7 @@ That's it. There's no installer, no account and nothing else to set up.
 | Tool | What it's for | Status |
 | --- | --- | --- |
 | [**vocs-taskmgr**](vocs-taskmgr/) | A task manager that shows more and tells you what's wrong | Ready |
-| [**vocs-explorer**](vocs-explorer/) | A file explorer that aims to preview nearly everything | In progress |
+| [**vocs-explorer**](vocs-explorer/) | A file explorer that previews nearly everything | Ready, but [build it yourself](vocs-explorer/#build-from-source) for now |
 | [**vocs-spotlight**](vocs-spotlight/) | Press Win+Space to find apps, files and settings | Ready, but [build it yourself](vocs-spotlight/#build-from-source) for now |
 
 Each one stands alone. Take only what you want.

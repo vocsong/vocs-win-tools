@@ -421,13 +421,6 @@ impl Palette {
         let default = if visuals.dark_mode { DARK } else { LIGHT };
         ALL.iter().find(worn).unwrap_or(default)
     }
-
-    /// Cell background for a load of 0 to 1. Stays readable under text at full strength.
-    pub fn heat(&self, share: f32) -> Color32 {
-        let share = share.clamp(0.0, 1.0);
-        // The square root lifts small values, where most of the interesting differences are.
-        self.cpu.gamma_multiply(0.06 + 0.5 * share.sqrt())
-    }
 }
 
 pub const MENU_WIDTH: f32 = 250.0;
@@ -469,13 +462,9 @@ pub mod glyph {
     pub const SAVE: &str = "\u{E74E}";
     pub const DETAILS: &str = "\u{E946}";
     pub const CPU: &str = "\u{EEA1}";
-    pub const MEMORY: &str = "\u{EEA0}";
-    pub const DISK: &str = "\u{EDA2}";
-    pub const GPU: &str = "\u{E7F4}";
     pub const TREE: &str = "\u{E8FD}";
     pub const ADD: &str = "\u{E710}";
     pub const PROGRAM: &str = "\u{E737}";
-    pub const FILTER: &str = "\u{E71C}";
     pub const USER: &str = "\u{E77B}";
 }
 
@@ -563,10 +552,7 @@ fn style(p: &Palette, dark: bool) -> Style {
     s.spacing.menu_width = 260.0;
     s.spacing.tooltip_width = 420.0;
     s.spacing.icon_width = 16.0;
-    s.spacing.scroll = ScrollStyle::solid();
-    s.spacing.scroll.bar_width = 9.0;
-    s.spacing.scroll.bar_inner_margin = 2.0;
-    s.spacing.scroll.bar_outer_margin = 1.0;
+    s.spacing.scroll = ScrollStyle::floating();
     s.interaction.tooltip_delay = 0.35;
     s.animation_time = 0.08;
 
@@ -574,8 +560,8 @@ fn style(p: &Palette, dark: bool) -> Style {
     v.panel_fill = p.surface;
     v.window_fill = p.raised;
     v.window_stroke = Stroke::new(1.0, p.line);
-    v.window_corner_radius = CornerRadius::same(8);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(10);
     v.extreme_bg_color = p.page;
     v.text_edit_bg_color = Some(p.page);
     v.faint_bg_color = p.hover;
@@ -586,10 +572,10 @@ fn style(p: &Palette, dark: bool) -> Style {
     v.error_fg_color = p.critical;
     v.weak_text_color = Some(p.dim);
     v.indent_has_left_vline = false;
-    let radius = CornerRadius::same(5);
+    let radius = CornerRadius::same(7);
     let edges = [
         (&mut v.widgets.noninteractive, p.surface, p.line, p.text),
-        (&mut v.widgets.inactive, p.raised, p.line, p.text),
+        (&mut v.widgets.inactive, p.raised, Color32::TRANSPARENT, p.text),
         (&mut v.widgets.hovered, p.hover, p.axis, p.text),
         (&mut v.widgets.active, p.selected, p.accent, p.text),
         (&mut v.widgets.open, p.hover, p.axis, p.text),

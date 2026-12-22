@@ -2,8 +2,9 @@
 
 use super::theme::{self, Palette, glyph};
 use super::widgets::{self, icon_button, segmented, switch};
-use super::{Shell, performance};
+use super::{Go, Shell, performance};
 use crate::model::config::{Config, Theme};
+use crate::model::format::bytes;
 use crate::sys::actions::{self, Action};
 use eframe::egui::{
     Align, Color32, Frame, Label, Layout, Margin, Pos2, Rect, Response, RichText, ScrollArea,
@@ -248,6 +249,26 @@ fn about(ui: &mut Ui, shell: &mut Shell) {
                 shell.dialog = Some(super::dialogs::Dialog::Help);
             }
         });
+        if let Some(own) = shell.snapshot.by_pid(std::process::id()) {
+            let u = &own.usage;
+            let read = shell.snapshot.cost.total as f32 / 1000.0;
+            let text = format!(
+                "{:.1}% of the processor and {} of memory. Reading the PC took {read:.0} ms.",
+                u.cpu_smooth,
+                bytes(u.memory)
+            );
+            row(ui, "What watching costs", &text, |_| {});
+        }
+        if shell.engine.machine.elevated {
+            row(ui, "Runs as administrator", "Sees and controls everything.", |_| {});
+        } else {
+            let text = "To see and control services and other people's programs too.";
+            row(ui, "Administrator rights", text, |ui| {
+                if ui.button("Run as administrator").clicked() {
+                    shell.go = Some(Go::Administrator);
+                }
+            });
+        }
         let m = shell.engine.machine.clone();
         let text = format!("{} · {} · {}", m.cpu.name, m.hardware.system, m.os);
         row(ui, &m.host, &text, |ui| {

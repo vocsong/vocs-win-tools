@@ -16,7 +16,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_PARTIAL_COPY, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TokenPrimary,
 };
@@ -497,6 +499,7 @@ pub fn tuning(key: ProcKey) -> Option<Tuning> {
 }
 
 fn dump(key: ProcKey, full: bool, path: &Path) -> Done {
+    use std::io::Seek as _;
     use std::os::windows::io::AsRawHandle;
     let rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE;
     let h = open_checked(key, rights)?;
@@ -509,9 +512,21 @@ fn dump(key: ProcKey, full: bool, path: &Path) -> Done {
     } else {
         MiniDumpNormal | MiniDumpWithThreadInfo
     };
-    let written = unsafe {
+    let write = || unsafe {
         MiniDumpWriteDump(h.0, key.pid, HANDLE(file.as_raw_handle()), kind, None, None, None)
     };
+    let mut written = write();
+    // A process that frees memory while it is being copied makes the whole dump fail. That is
+    // common for one that is just starting or very busy, and gone at the next try.
+    for _ in 0..5 {
+        match &written {
+            Err(e) if e.code() == ERROR_PARTIAL_COPY.to_hresult() => {}
+            _ => break,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        (&file).rewind().and_then(|()| file.set_len(0)).map_err(|e| e.to_string())?;
+        written = write();
+    }
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     drop(file);
     if let Err(e) = written {

@@ -11,17 +11,20 @@ use crate::model::snapshot::{DiskState, GpuState, NetState, Snapshot};
 use crate::sys::memory::percent;
 use crate::sys::process::ProcKey;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Grid, Layout, Margin, RichText, ScrollArea,
-    Sense, Ui, WidgetInfo, accesskit::Role, vec2,
+    self, Align, Button, Color32, CornerRadius, FontId, Frame, Grid, Layout, Margin, RichText,
+    ScrollArea, Sense, Ui, WidgetInfo, accesskit::Role, vec2,
 };
+use std::collections::HashSet;
 use std::time::Duration;
 
 const SPANS: [(u64, &str, &str); 4] =
     [(60, "1 min", ""), (300, "5 min", ""), (900, "15 min", ""), (3600, "1 hour", "")];
 /// Below this a card's figures no longer fit next to each other.
 const CARD: f32 = 520.0;
+/// How high the one chart of a closed card is.
+const CHART: f32 = 150.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Card {
     Cpu,
     Memory,
@@ -50,6 +53,8 @@ pub struct Performance {
     /// Which column each card is in. Kept, so a card never jumps while its numbers change.
     placed: Vec<(Card, usize)>,
     columns: usize,
+    /// Cards that show all they know. The others keep to what matters most.
+    open: HashSet<Card>,
     /// Scroll to the first card about this.
     pub reveal: Option<Metric>,
 }
@@ -62,18 +67,22 @@ impl Default for Performance {
             cursor: Cursor::default(),
             placed: Vec::new(),
             columns: 0,
+            open: HashSet::new(),
             reveal: None,
         }
     }
 }
 
 /// Everything a card draws from.
+#[derive(Clone, Copy)]
 struct Scene<'a> {
     s: &'a Snapshot,
     history: &'a History,
     machine: &'a Machine,
     span: Duration,
     p: &'static Palette,
+    /// The card is closed.
+    brief: bool,
 }
 
 fn cards(s: &Snapshot) -> Vec<Card> {
@@ -97,11 +106,8 @@ impl Performance {
             |ui| {
                 ui.horizontal(|ui| {
                     segmented(ui, &mut self.span, &SPANS);
-                    let what = [&*machine.hardware.system, &*machine.os];
-                    let what: Vec<&str> = what.into_iter().filter(|t| !t.is_empty()).collect();
-                    ui.label(RichText::new(what.join(" · ")).color(p.dim));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let text = "Point at a chart to see who was busy then";
+                        let text = "Point at a chart to see who was busy";
                         ui.add(egui::Label::new(RichText::new(text).color(p.dim)).truncate());
                     });
                 });
@@ -116,6 +122,7 @@ impl Performance {
             machine: &machine,
             span: Duration::from_secs(self.span),
             p,
+            brief: true,
         };
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             Frame::new().inner_margin(Margin { left: 14, right: 8, top: 4, bottom: 14 }).show(
@@ -129,7 +136,7 @@ impl Performance {
                         self.columns = columns;
                         self.placed = cards.iter().map(|c| (*c, usize::MAX)).collect();
                     }
-                    ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+                    ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
                     ui.columns(columns, |columns| {
                         for i in 0..self.placed.len() {
                             let (card, mut column) = self.placed[i];
@@ -162,10 +169,11 @@ impl Performance {
     }
 
     fn card(&mut self, ui: &mut Ui, x: &Scene<'_>, card: Card) -> Option<ProcKey> {
+        let x = &Scene { brief: !self.open.contains(&card), ..*x };
         let r = widgets::card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            match card {
+            let clicked = match card {
                 Card::Cpu => self.cpu(ui, x),
                 Card::Memory => self.memory(ui, x),
                 Card::Gpu(i) => self.gpu(ui, x, i, x.s.gpus.get(i)?),
@@ -173,7 +181,11 @@ impl Performance {
                 Card::Net(luid) => {
                     self.net(ui, x, x.s.nets.iter().find(|n| n.sample.luid == luid)?)
                 }
+            };
+            if more(ui, x) && !self.open.remove(&card) {
+                self.open.insert(card);
             }
+            clicked
         });
         if self.reveal == Some(card.metric()) {
             self.reveal = None;
@@ -196,7 +208,20 @@ impl Performance {
 
     fn cpu(&mut self, ui: &mut Ui, x: &Scene<'_>) -> Option<ProcKey> {
         let (c, t, p) = (&x.s.cpu, &x.machine.cpu, x.p);
-        title(ui, glyph::CPU, "Processor", &t.name, &format!("{:.0}%", c.total), p);
+        title(ui, "Processor", &t.name, &format!("{:.0}%", c.total), p);
+        let m = &x.s.memory;
+        if x.brief {
+            let busy = vec![line("Busy", p.cpu, |x| x.cpu)];
+            let clicked = self.chart(ui, x, CHART, Unit::Percent, Some(Metric::Cpu), busy);
+            let all = [
+                ("Speed", ghz(c.mhz)),
+                ("Processes", count(m.processes as u64)),
+                ("Threads", count(m.threads as u64)),
+                ("Running for", duration(x.s.uptime)),
+            ];
+            figures(ui, "cpu", &all);
+            return clicked;
+        }
         let names = core_names(x.machine);
         ui.horizontal(|ui| {
             let options =
@@ -218,7 +243,6 @@ impl Performance {
             self.chart(ui, x, height, Unit::Percent, Some(Metric::Cpu), series)
         };
         cores(ui, x, &names);
-        let m = &x.s.memory;
         let cores = if t.hybrid() {
             format!("{} P + {} E", t.performance_cores, t.efficient_cores)
         } else {
@@ -254,7 +278,21 @@ impl Performance {
     fn memory(&mut self, ui: &mut Ui, x: &Scene<'_>) -> Option<ProcKey> {
         let (m, p) = (&x.s.memory, x.p);
         let used = format!("{} of {}", bytes(m.used), bytes(m.total));
-        title(ui, glyph::MEMORY, "Memory", &used, &format!("{:.0}%", m.used_percent()), p);
+        title(ui, "Memory", &used, &format!("{:.0}%", m.used_percent()), p);
+        let hw = &x.machine.hardware;
+        if x.brief {
+            let used = vec![line("In use", p.memory, |x| x.memory)];
+            let clicked = self.chart(ui, x, CHART, Unit::Percent, Some(Metric::Memory), used);
+            let kind = hw.modules.first().map(|m| format!("{} {}", m.kind, m.speed));
+            let all = [
+                ("Available", bytes(m.available)),
+                ("Cached", bytes(m.standby)),
+                ("Committed", bytes(m.commit)),
+                ("Kind", kind.unwrap_or_default()),
+            ];
+            figures(ui, "memory", &all);
+            return clicked;
+        }
         legend_row(ui, &[("In use", p.memory), ("Committed", p.outgoing)]);
         let series = vec![
             line("In use", p.memory, |x| x.memory),
@@ -287,7 +325,6 @@ impl Performance {
             ],
             m.total,
         );
-        let hw = &x.machine.hardware;
         let slots = format!("{} of {}", hw.modules.len(), hw.slots);
         let speed = hw.modules.first().map(|m| format!("{} {} MT/s", m.kind, m.speed));
         figures(
@@ -317,9 +354,25 @@ impl Performance {
 
     fn gpu(&mut self, ui: &mut Ui, x: &Scene<'_>, i: usize, g: &GpuState) -> Option<ProcKey> {
         let p = x.p;
-        title(ui, glyph::GPU, "Graphics", &g.info.name, &format!("{:.0}%", g.sample.usage), p);
-        legend_row(ui, &[("Busy", p.gpu), ("Memory", p.memory)]);
+        title(ui, "Graphics", &g.info.name, &format!("{:.0}%", g.sample.usage), p);
         let of = move |x: &Point| x.gpus.get(i).copied().unwrap_or_default();
+        let known = |v: Option<String>| v.unwrap_or_default();
+        let t = &g.sensors;
+        let temperature = known(t.temperature.map(|v| format!("{v:.0} °C")));
+        let fan = known(t.fan_rpm.map(|v| format!("{} rpm", count(v as u64))));
+        if x.brief {
+            let busy = vec![line("Busy", p.gpu, move |x| of(x).usage)];
+            let clicked = self.chart(ui, x, CHART, Unit::Percent, Some(Metric::Gpu), busy);
+            let all = [
+                ("Memory", bytes(g.sample.dedicated_used)),
+                ("Temperature", temperature),
+                ("Power", known(t.power_percent.map(|v| format!("{v:.0}%")))),
+                ("Fan", fan),
+            ];
+            figures(ui, &format!("gpu{i}"), &all);
+            return clicked;
+        }
+        legend_row(ui, &[("Busy", p.gpu), ("Memory", p.memory)]);
         let series = vec![
             line("Busy", p.gpu, move |x| of(x).usage),
             line("Memory", p.memory, move |x| of(x).memory),
@@ -339,8 +392,6 @@ impl Performance {
                 ui.label(RichText::new(format!("{load:.0}%")).font(theme::small()));
             });
         }
-        let known = |v: Option<String>| v.unwrap_or_default();
-        let t = &g.sensors;
         let sample = &g.sample;
         let part = |used: u64, total: u64| match total {
             0 => String::new(),
@@ -352,9 +403,9 @@ impl Performance {
             &[
                 ("Own memory", part(sample.dedicated_used, g.info.dedicated_total)),
                 ("Shared memory", part(sample.shared_used, g.info.shared_total)),
-                ("Temperature", known(t.temperature.map(|v| format!("{v:.0} °C")))),
+                ("Temperature", temperature),
                 ("Power", known(t.power_percent.map(|v| format!("{v:.0}% of limit")))),
-                ("Fan", known(t.fan_rpm.map(|v| format!("{} rpm", count(v as u64))))),
+                ("Fan", fan),
                 ("Core clock", known(t.core_mhz.filter(|v| *v > 0).map(|v| format!("{v} MHz")))),
                 (
                     "Memory clock",
@@ -372,8 +423,28 @@ impl Performance {
             "" => format!("Disk {}", d.info.index),
             letters => format!("Disk {} ({letters})", d.info.index),
         };
-        title(ui, glyph::DISK, &name, &d.info.model, &format!("{:.0}%", now.active), p);
+        title(ui, &name, &d.info.model, &format!("{:.0}%", now.active), p);
         let of = move |x: &Point| x.disks.get(i).copied().unwrap_or_default();
+        let known = |v: Option<String>| v.unwrap_or_default();
+        let volumes = || x.s.volumes.iter().filter(|v| d.info.letters.contains(v.letter.as_str()));
+        let read = format!("{}/s", bytes(now.read as u64));
+        let written = format!("{}/s", bytes(now.write as u64));
+        let temperature = known(h.temperature.map(|v| format!("{v} °C")));
+        if x.brief {
+            let busy = vec![line("Busy", p.disk, move |x| of(x).active)];
+            let clicked = self.chart(ui, x, CHART, Unit::Percent, Some(Metric::Disk), busy);
+            let errors = h.media_errors.filter(|v| *v > 0).map(|v| count(v as u64));
+            let all = [
+                ("Read", read),
+                ("Write", written),
+                ("Free", bytes(volumes().map(|v| v.free).sum())),
+                ("Temperature", temperature),
+                // Only a drive that starts to fail has any.
+                ("Read errors", known(errors)),
+            ];
+            figures(ui, &format!("disk{i}"), &all);
+            return clicked;
+        }
         legend_row(ui, &[("Busy", p.disk)]);
         let busy = vec![line("Busy", p.disk, move |x| of(x).active)];
         let first = self.chart(ui, x, 84.0, Unit::Percent, Some(Metric::Disk), busy);
@@ -383,7 +454,7 @@ impl Performance {
             line("Write", p.outgoing, move |x| of(x).write),
         ];
         let second = self.chart(ui, x, 96.0, Unit::Bytes, Some(Metric::Disk), moved);
-        for v in x.s.volumes.iter().filter(|v| d.info.letters.contains(v.letter.as_str())) {
+        for v in volumes() {
             let used = percent(v.total - v.free.min(v.total), v.total);
             let full = used > 90.0;
             ui.horizontal(|ui| {
@@ -407,19 +478,18 @@ impl Performance {
             Some(false) => format!("{} hard disk", d.info.bus),
             None => d.info.bus.to_owned(),
         };
-        let known = |v: Option<String>| v.unwrap_or_default();
         figures(
             ui,
             &format!("disk{i}"),
             &[
-                ("Read", format!("{}/s", bytes(now.read as u64))),
-                ("Write", format!("{}/s", bytes(now.write as u64))),
+                ("Read", read),
+                ("Write", written),
                 ("Response", format!("{:.1} ms", now.latency_ms)),
                 ("Waiting", now.queue.to_string()),
                 ("Operations", format!("{}/s", count((now.read_ops + now.write_ops) as u64))),
                 ("Kind", kind),
                 ("Size", bytes(d.info.bytes)),
-                ("Temperature", known(h.temperature.map(|v| format!("{v} °C")))),
+                ("Temperature", temperature),
                 ("Worn", known(h.wear_percent.map(|v| format!("{v}%")))),
                 ("Spare", known(h.spare_percent.map(|v| format!("{v}%")))),
                 ("Ever written", known(h.written.map(|v| bytes(v as u64)))),
@@ -433,11 +503,24 @@ impl Performance {
     fn net(&mut self, ui: &mut Ui, x: &Scene<'_>, n: &NetState) -> Option<ProcKey> {
         let (p, now, a) = (x.p, &n.sample, &n.addresses);
         let total = bits((now.received + now.sent) * 8.0);
-        title(ui, glyph::NETWORK, &now.name, &now.description, &total, p);
-        legend_row(ui, &[("Received", p.incoming), ("Sent", p.outgoing)]);
+        title(ui, &now.name, &now.description, &total, p);
         let luid = now.luid;
         let of =
             move |x: &Point| x.nets.iter().find(|n| n.luid == luid).copied().unwrap_or_default();
+        if x.brief {
+            let both = vec![line("Both ways", p.network, move |x| of(x).received + of(x).sent)];
+            let clicked = self.chart(ui, x, CHART, Unit::Bits, Some(Metric::Network), both);
+            let address = a.ips.iter().find(|ip| ip.is_ipv4()).map(|ip| ip.to_string());
+            let all = [
+                ("Receiving", bits(now.received * 8.0)),
+                ("Sending", bits(now.sent * 8.0)),
+                ("Link", bits(now.link_bps as f64)),
+                ("Address", address.unwrap_or_default()),
+            ];
+            figures(ui, &format!("net{luid}"), &all);
+            return clicked;
+        }
+        legend_row(ui, &[("Received", p.incoming), ("Sent", p.outgoing)]);
         let series = vec![
             line("Received", p.incoming, move |x| of(x).received),
             line("Sent", p.outgoing, move |x| of(x).sent),
@@ -481,6 +564,17 @@ fn line<'a>(name: &'a str, color: Color32, value: impl Fn(&Point) -> f32 + 'a) -
     Series { name, color, value }
 }
 
+/// The switch between what matters most and everything.
+fn more(ui: &mut Ui, x: &Scene<'_>) -> bool {
+    let (name, arrow) = if x.brief { ("Details", glyph::DOWN) } else { ("Less", glyph::UP) };
+    let text = RichText::new(name).font(theme::small()).color(x.p.dim);
+    let button = Button::new((text, icon(arrow).size(8.0).color(x.p.dim)));
+    let place = Layout::right_to_left(Align::Min);
+    let size = vec2(ui.available_width(), 24.0);
+    let add = |ui: &mut Ui| ui.add(button.frame_when_inactive(false));
+    widgets::named(ui.allocate_ui_with_layout(size, place, add).inner, Role::Button, name).clicked()
+}
+
 fn legend_row(ui: &mut Ui, series: &[(&str, Color32)]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -488,9 +582,8 @@ fn legend_row(ui: &mut Ui, series: &[(&str, Color32)]) {
     });
 }
 
-fn title(ui: &mut Ui, glyph: &str, name: &str, detail: &str, value: &str, p: &Palette) {
+fn title(ui: &mut Ui, name: &str, detail: &str, value: &str, p: &Palette) {
     ui.horizontal(|ui| {
-        ui.label(icon(glyph).size(16.0).color(p.dim));
         ui.label(RichText::new(name).font(FontId::new(theme::size::TITLE, theme::bold())));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(value).font(FontId::new(theme::size::HEADING, theme::bold())));

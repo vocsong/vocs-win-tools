@@ -74,6 +74,9 @@ impl Rule {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Which look the columns were chosen for. Missing in files from before there were two.
+    #[serde(default)]
+    pub look: u32,
     pub interval_ms: u64,
     pub theme: Theme,
     /// Names of the themes for dark and for light.
@@ -103,6 +106,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            look: LOOK,
             interval_ms: 1000,
             theme: Theme::System,
             dark_theme: String::new(),
@@ -125,6 +129,9 @@ impl Default for Config {
         }
     }
 }
+
+/// Goes up when the default columns change.
+const LOOK: u32 = 2;
 
 pub fn default_columns() -> Vec<ColumnState> {
     Column::DEFAULT
@@ -159,6 +166,12 @@ impl Config {
 
     /// Hand-edited or outdated values must not make the window unusable.
     fn repaired(mut self) -> Self {
+        // Whoever never chose columns gets the new ones. A choice of one's own stays.
+        let columns = self.columns.iter().map(|c| c.column);
+        if self.look < LOOK && columns.eq(Column::FORMER_DEFAULT) {
+            self.columns = default_columns();
+        }
+        self.look = LOOK;
         self.interval_ms = self.interval_ms.clamp(250, 60_000);
         self.zoom = if self.zoom.is_finite() { self.zoom.clamp(0.6, 2.5) } else { 1.0 };
         self.details_width = self.details_width.clamp(280.0, 1200.0);
@@ -227,8 +240,29 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!((c.interval_ms, c.zoom), (250, 2.5));
         let columns: Vec<_> = c.columns.iter().map(|c| (c.column, c.width)).collect();
-        assert_eq!(columns, [(Column::Name, 280.0), (Column::Cpu, 36.0)]);
+        assert_eq!(columns, [(Column::Name, 250.0), (Column::Cpu, 36.0)]);
         assert!(c.rules.is_empty() && c.confirm_end);
+    }
+
+    #[test]
+    fn columns_from_before_change_only_if_nobody_chose_them() {
+        let load = |columns: &[Column]| {
+            let config = Config {
+                look: 0,
+                columns: columns
+                    .iter()
+                    .map(|&column| ColumnState { column, width: 90.0 })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut old = serde_json::to_value(&config).unwrap();
+            old.as_object_mut().unwrap().remove("look");
+            let config = serde_json::from_value::<Config>(old).unwrap().repaired();
+            config.columns.iter().map(|c| c.column).collect::<Vec<_>>()
+        };
+        assert_eq!(load(&Column::FORMER_DEFAULT), Column::DEFAULT);
+        let own = [Column::Name, Column::Pid, Column::Cpu];
+        assert_eq!(load(&own), own);
     }
 
     #[test]

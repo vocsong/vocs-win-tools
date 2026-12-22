@@ -145,10 +145,9 @@ pub fn check(ui: &mut Ui, enabled: bool, on: &mut bool, text: &str) -> Response 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     let p = Palette::of(ui.visuals());
     Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(14))
+        .fill(p.raised.lerp_to_gamma(p.surface, 0.45))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(18))
         .show(ui, add)
 }
 
@@ -171,34 +170,28 @@ pub fn segmented<T: PartialEq + Copy>(
     let p = Palette::of(ui.visuals());
     let before = *value;
     wrap_before(ui, options.iter().map(|(_, label, _)| *label));
-    Frame::new()
-        .fill(p.page)
-        .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            // On the right side of a row, things are placed from right to left.
-            let backwards = ui.layout().prefer_right_to_left();
-            ui.horizontal(|ui| {
-                for i in 0..options.len() {
-                    let i = if backwards { options.len() - 1 - i } else { i };
-                    let (option, label, hint) = &options[i];
-                    let on = *value == *option;
-                    let text = RichText::new(*label).color(if on { p.text } else { p.dim });
-                    let button = Button::new(text)
-                        .fill(if on { p.raised } else { Color32::TRANSPARENT })
-                        .stroke(if on { Stroke::new(1.0, p.line) } else { Stroke::NONE })
-                        .corner_radius(CornerRadius::same(4));
-                    let r = ui.add(button);
-                    r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
-                    let r = if hint.is_empty() { r } else { r.on_hover_text(*hint) };
-                    if r.clicked() {
-                        *value = *option;
-                    }
+    Frame::new().inner_margin(Margin::same(2)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        // On the right side of a row, things are placed from right to left.
+        let backwards = ui.layout().prefer_right_to_left();
+        ui.horizontal(|ui| {
+            for i in 0..options.len() {
+                let i = if backwards { options.len() - 1 - i } else { i };
+                let (option, label, hint) = &options[i];
+                let on = *value == *option;
+                let text = RichText::new(*label).color(if on { p.text } else { p.dim });
+                let button = Button::new(text)
+                    .fill(if on { p.raised } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE);
+                let r = ui.add(button);
+                r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
+                let r = if hint.is_empty() { r } else { r.on_hover_text(*hint) };
+                if r.clicked() {
+                    *value = *option;
                 }
-            });
+            }
         });
+    });
     *value != before
 }
 
@@ -247,7 +240,7 @@ pub fn paint_switch(ui: &Ui, rect: Rect, id: egui::Id, on: bool, name: &str) -> 
 
 /// The controls at the top of a page. They take more rows in a narrow window.
 pub fn toolbar<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let margin = Margin { left: 8, right: 8, top: 8, bottom: 6 };
+    let margin = Margin { left: 12, right: 12, top: 10, bottom: 8 };
     let row = |ui: &mut Ui| {
         // A text that does not fit goes to the next row as a whole.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -269,7 +262,7 @@ pub fn search_box(
         .hint_text(RichText::new(hint).color(p.faint))
         .prefix(icon(glyph::SEARCH).color(p.dim))
         .desired_width(width)
-        .margin(Margin::symmetric(8, 5));
+        .margin(Margin::symmetric(10, 7));
     let mut r = ui.add(edit);
     ui.ctx().accesskit_node_builder(r.id, |node| node.set_label(hint));
     // Escape first empties the box, then leaves it.

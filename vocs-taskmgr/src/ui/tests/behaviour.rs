@@ -166,7 +166,7 @@ fn a_header_sorts_and_a_second_click_turns_it_around() {
 fn every_grouping_shows_its_own_rows() {
     let mut s = demo_pc();
     for (name, first) in [
-        ("Tree", "explorer.exe, PID 6200"),
+        ("Tree", "WindowsTerminal.exe, PID 9000"),
         ("Folders", r"C:\code\engine, 11 processes"),
         ("Users", r"DEMO-PC\sam"),
         ("List", "python.exe, PID 9110"),
@@ -179,7 +179,8 @@ fn every_grouping_shows_its_own_rows() {
 
 #[test]
 fn arrow_keys_walk_open_and_close() {
-    let mut s = demo_pc();
+    // Only rows in view can be counted.
+    let mut s = Stage::demo((1400.0, 1300.0), |_| {});
     let closed = s.rows().len();
     s.press(NONE, Key::ArrowDown);
     assert!(s.says("9 processes"), "the details follow");
@@ -243,8 +244,8 @@ fn copying_rows_gives_a_table() {
     let copied = s.copied(|s| s.0.event(Event::Copy));
     let lines: Vec<&str> = copied[0].lines().collect();
     assert_eq!(lines.len(), 2, "titles and one row");
-    assert!(lines[0].starts_with("Name\tPID\tCPU"), "{}", lines[0]);
-    assert!(lines[1].starts_with("EXCEL.EXE\t9950\t"), "{}", lines[1]);
+    assert!(lines[0].starts_with("Name\tCPU\tMemory"), "{}", lines[0]);
+    assert!(lines[1].starts_with("EXCEL.EXE\t3."), "{}", lines[1]);
 }
 
 #[test]
@@ -255,6 +256,7 @@ fn columns_come_and_go() {
             .any(|n| n.accesskit_node().label().as_deref() == Some(title))
     };
     assert!(!has(&s, "Threads"));
+    s.click("More");
     s.click("Choose columns");
     s.click_role(Role::CheckBox, "Threads");
     assert!(has(&s, "Threads"));
@@ -407,4 +409,54 @@ fn every_details_tab_loads_for_a_real_process() {
             wait(&mut s, 0.1);
         }
     }
+}
+
+#[test]
+fn a_closed_card_opens_to_everything_it_knows() {
+    let mut s = Stage::demo((1400.0, 1400.0), |_| {});
+    s.app().page = Page::Performance;
+    s.settle();
+    assert!(!s.says("Base speed"));
+    s.0.query_all_by_label("Details").next().expect("the first card").click();
+    s.settle();
+    assert!(s.says("Base speed") && s.says("Logical"));
+    s.click("Less");
+    assert!(!s.says("Base speed"));
+}
+
+#[test]
+fn the_numbers_on_top_lead_to_the_hardware() {
+    let mut s = demo_pc();
+    let number = |s: &Stage, name: &str| {
+        let is = |n: &egui_kittest::Node<'_>| {
+            n.accesskit_node().label().is_some_and(|l| l.starts_with(name))
+        };
+        s.0.query_all_by_role(Role::Button).find(is).map(|n| n.rect().center())
+    };
+    let at = number(&s, "Memory 70%").expect("the memory");
+    s.tap(at, LEFT);
+    assert_eq!(s.app().page, Page::Performance);
+}
+
+#[test]
+fn frozen_numbers_say_so_on_every_page() {
+    let mut s = demo_pc();
+    s.click("More");
+    s.click("Freeze the numbers");
+    assert!(s.app().shell.engine.settings().paused);
+    s.app().page = Page::Settings;
+    s.settle();
+    s.click("Frozen. Go on");
+    assert!(!s.app().shell.engine.settings().paused);
+    assert!(!s.says("Frozen. Go on"));
+}
+
+/// Everything opened from the Start menu would otherwise hang below explorer.exe.
+#[test]
+fn the_tree_starts_with_what_was_opened() {
+    let mut s = demo_pc();
+    s.click("Tree");
+    s.type_text("name:windowsterminal");
+    let rows = s.rows();
+    assert!(rows.len() == 1 && rows[0].starts_with("WindowsTerminal.exe"), "{rows:#?}");
 }

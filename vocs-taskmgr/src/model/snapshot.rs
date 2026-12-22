@@ -230,6 +230,25 @@ impl Snapshot {
         map
     }
 
+    /// Like [`Self::children`], for showing and ending trees. See [`Self::starter`].
+    pub fn branches(&self) -> HashMap<ProcKey, Vec<usize>> {
+        let mut map: HashMap<ProcKey, Vec<usize>> = HashMap::new();
+        for (i, p) in self.procs.iter().enumerate() {
+            if let Some(starter) = self.starter(p) {
+                map.entry(starter).or_default().push(i);
+            }
+        }
+        map
+    }
+
+    /// The process that started this one, unless that is the desktop. explorer.exe starts whatever
+    /// is opened from the Start menu or the taskbar, which does not make those a part of it.
+    pub fn starter(&self, p: &Proc) -> Option<ProcKey> {
+        p.parent.filter(|k| {
+            self.get(*k).is_none_or(|parent| !parent.name.eq_ignore_ascii_case("explorer.exe"))
+        })
+    }
+
     pub fn disk_totals(&self) -> (f64, f64) {
         self.disks.iter().fold((0.0, 0.0), |(r, w), d| (r + d.sample.read, w + d.sample.write))
     }
@@ -288,6 +307,18 @@ mod tests {
         assert_eq!(&*s.get(ProcKey { pid: 10, start: 1 }).unwrap().name, "old.exe");
         assert!(s.by_pid(11).is_none());
         assert!(s.get(ProcKey { pid: 10, start: 2 }).is_none());
+    }
+
+    #[test]
+    fn the_desktop_does_not_own_what_it_starts() {
+        let s = snapshot(vec![
+            proc(1, 0, "Explorer.EXE"),
+            proc(2, 1, "terminal.exe"),
+            proc(3, 2, "node.exe"),
+        ]);
+        let starters: Vec<_> = s.procs.iter().map(|p| s.starter(p).map(|k| k.pid)).collect();
+        assert_eq!(starters, [None, None, Some(2)]);
+        assert_eq!(s.procs[1].parent.map(|k| k.pid), Some(1), "still known for the details");
     }
 
     #[test]

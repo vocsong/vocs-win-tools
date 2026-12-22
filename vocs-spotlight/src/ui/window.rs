@@ -23,11 +23,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CreatePopupMenu, DestroyMenu, GWL_EXSTYLE, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TPM_NONOTIFY,
-    TPM_RETURNCMD, TrackPopupMenu, WM_NCCALCSIZE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    AppendMenuW, BringWindowToTop, CreatePopupMenu, DestroyMenu, GWL_EXSTYLE, GWL_STYLE,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindow, MF_SEPARATOR, MF_STRING, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TPM_NONOTIFY,
+    TPM_RETURNCMD, TrackPopupMenu, WINDOW_STYLE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT,
+    WM_STYLECHANGING, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[derive(Clone, Copy)]
@@ -68,10 +70,11 @@ impl Window {
         self.set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
         self.set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
         unsafe {
-            let style = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
-            let style = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
-            SetWindowLongPtrW(self.0, GWL_EXSTYLE, style);
             let _ = SetWindowSubclass(self.0, Some(without_frame), 1, 0);
+            // `without_frame` changes them on the way.
+            for which in [GWL_STYLE, GWL_EXSTYLE] {
+                SetWindowLongPtrW(self.0, which, GetWindowLongPtrW(self.0, which));
+            }
             // Asks the question that `without_frame` answers.
             let how = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
             let _ = SetWindowPos(self.0, None, 0, 0, 0, 0, how);
@@ -166,7 +169,13 @@ impl Window {
     }
 }
 
-/// All of the window is ours to draw. The window library leaves a line of frame at the top.
+/// What makes Windows draw a title bar with buttons. It does so for a moment whenever the window
+/// comes to the front, in the style of long ago, even if there is no room for it.
+const FRAME: WINDOW_STYLE = WINDOW_STYLE(
+    WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0,
+);
+
+/// All of the window is ours to draw. The window library asks for a frame and only hides it.
 unsafe extern "system" fn without_frame(
     window: HWND,
     message: u32,
@@ -175,10 +184,26 @@ unsafe extern "system" fn without_frame(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    if message == WM_NCCALCSIZE && w.0 != 0 {
-        return LRESULT(0);
+    // SAFETY: this message always comes with a structure of this kind, to be changed here.
+    unsafe {
+        match message {
+            WM_NCCALCSIZE if w.0 != 0 => return LRESULT(0),
+            WM_NCPAINT => return LRESULT(0),
+            // -1 means not to draw the frame again.
+            WM_NCACTIVATE => return DefSubclassProc(window, message, w, LPARAM(-1)),
+            WM_STYLECHANGING => {
+                let change = &mut *(l.0 as *mut STYLESTRUCT);
+                if w.0 as i32 == GWL_STYLE.0 {
+                    change.styleNew = (change.styleNew & !FRAME.0) | WS_POPUP.0;
+                } else {
+                    change.styleNew &= !(WS_EX_APPWINDOW.0 | WS_EX_WINDOWEDGE.0);
+                    change.styleNew |= WS_EX_TOOLWINDOW.0;
+                }
+            }
+            _ => {}
+        }
+        DefSubclassProc(window, message, w, l)
     }
-    unsafe { DefSubclassProc(window, message, w, l) }
 }
 
 impl Other {
@@ -296,6 +321,12 @@ mod tests {
             assert!(inside().1 < 200, "starts with a title bar");
             window.prepare();
             assert_eq!(inside(), (300, 200));
+            // The window library sets all of them again now and then.
+            SetWindowLongPtrW(window.0, GWL_STYLE, WS_OVERLAPPEDWINDOW.0 as isize);
+            SetWindowLongPtrW(window.0, GWL_EXSTYLE, WS_EX_APPWINDOW.0 as isize);
+            let style = |which| GetWindowLongPtrW(window.0, which) as u32;
+            assert_eq!(style(GWL_STYLE) & FRAME.0, 0, "nothing to draw a title bar for");
+            assert_eq!(style(GWL_EXSTYLE) & WS_EX_APPWINDOW.0, 0, "not in Alt+Tab");
             DestroyWindow(window.0).unwrap();
         }
     }

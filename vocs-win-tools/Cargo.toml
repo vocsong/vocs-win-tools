@@ -1,0 +1,65 @@
+[package]
+name = "vocs-win-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Installs the vocs tools and keeps them up to date"
+publish = false
+
+[lib]
+name = "wintools"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vocs-win-tools"
+path = "src/main.rs"
+
+[dependencies]
+# The same set-up as the other tools, where glow measured fastest and smallest.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "system_fonts",
+] }
+# For the icons of the tools. eframe brings it along anyway.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+raw-window-handle = "0.6.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Runs the real window's contents without a window, for tests.
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot"] }
+egui_system_font_provider = "0.38.1"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

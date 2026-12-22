@@ -1,0 +1,32 @@
+[
+  {
+    "name": "vocs-win-tools",
+    "title": "vocs win tools",
+    "about": "Installs the tools below and keeps them up to date",
+    "files": ["vocs-win-tools.exe"],
+    "stop": "self"
+  },
+  {
+    "name": "vocs-spotlight",
+    "title": "Spotlight",
+    "about": "Press Win+Space to find apps, files and settings",
+    "files": ["vocs-spotlight.exe", "vsp.exe"],
+    "quiet": "--quiet",
+    "stop": "end"
+  },
+  {
+    "name": "vocs-explorer",
+    "title": "Explorer",
+    "about": "A file explorer that previews nearly everything",
+    "files": ["vocs-explorer.exe"],
+    "stop": "ask"
+  },
+  {
+    "name": "vocs-taskmgr",
+    "title": "Task manager",
+    "about": "Shows more, and tells you what's wrong",
+    "files": ["vocs-taskmgr.exe", "vtm.exe"],
+    "quiet": "--tray",
+    "stop": "end"
+  }
+]

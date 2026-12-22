@@ -12,6 +12,7 @@ mod side;
 mod tab;
 mod tabs;
 mod theme;
+mod trash;
 mod widgets;
 mod window;
 
@@ -74,6 +75,11 @@ pub enum Do {
     Rename,
     RenameTo(PathBuf, String),
     Run(Op),
+    /// Shows how much is in the recycle bin, and asks.
+    Bin,
+    /// Empties what the open question is about.
+    EmptyBin,
+    ShowBin,
     NewFolder,
     NewFile,
     Compress,
@@ -104,6 +110,8 @@ pub struct Shared {
     /// Where dragged files can be dropped in this frame.
     pub drops: Vec<(Rect, PathBuf)>,
     pub now: i64,
+    pub find_bins: trash::Find,
+    pub emptying: Option<trash::Emptying>,
 }
 
 impl Shared {
@@ -183,6 +191,12 @@ impl App {
             cut: Vec::new(),
             drops: Vec::new(),
             now: time::now(),
+            // Tests say themselves which ones they mean, and never the real ones.
+            #[cfg(not(test))]
+            find_bins: Arc::new(crate::sys::bin::all),
+            #[cfg(test)]
+            find_bins: Arc::new(Vec::new),
+            emptying: None,
             config,
         };
         let mut app = Self {
@@ -354,6 +368,22 @@ impl App {
             tab.rename_wanted = false;
             self.s.todo.push(Do::Rename);
         }
+        if let Some(e) = &self.s.emptying {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            if let Some((good, text)) = e.finished() {
+                self.s.emptying = None;
+                if matches!(self.s.dialog, Some(Dialog::Bin(_))) {
+                    self.s.dialog = None;
+                }
+                self.s.jobs.open_bin();
+                if good {
+                    self.s.jobs.good(text)
+                } else {
+                    self.s.jobs.problem(text)
+                }
+                self.side.look_again();
+            }
+        }
         self.save_config(ctx);
     }
 
@@ -507,6 +537,7 @@ impl App {
         if let Some(busy) = self.s.jobs.busy() {
             parts.push(busy.into());
         }
+        parts.extend(self.s.emptying.as_ref().map(trash::Emptying::told));
         let text = parts.join("   ·   ");
         line(ui.painter(), rect, &text, theme::small(), p.dim, false);
         let r = ui.interact(rect, Id::unique("status"), Sense::hover());
@@ -709,6 +740,23 @@ impl App {
                 None => self.run(Op::Rename(vec![(path, name)])),
             },
             Do::Run(op) => self.run(op),
+            Do::Bin => {
+                // While it is being emptied, only how far that is gets shown.
+                let busy = self.s.emptying.is_some();
+                let find = if busy { Arc::new(Vec::new) } else { self.s.find_bins.clone() };
+                let look = trash::Look::new(ctx, find);
+                self.s.dialog = Some(Dialog::Bin(look));
+            }
+            Do::EmptyBin => {
+                if let Some(Dialog::Bin(look)) = &self.s.dialog
+                    && self.s.emptying.is_none()
+                    && let Some((contents, files)) = look.take()
+                {
+                    self.s.jobs.close_bin();
+                    self.s.emptying = Some(trash::Emptying::start(ctx, contents, files));
+                }
+            }
+            Do::ShowBin => open::recycle_bin(),
             Do::NewFolder | Do::NewFile => {
                 let Some(folder) = folder else { return };
                 let new = what == Do::NewFolder;

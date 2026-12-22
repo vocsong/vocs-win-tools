@@ -17,6 +17,8 @@ pub enum Dialog {
     /// Delete for good.
     Erase(Vec<PathBuf>),
     RenameMany(Many),
+    /// The recycle bin.
+    Bin(super::trash::Look),
     Settings,
     Help,
 }
@@ -33,7 +35,7 @@ pub struct Many {
 pub fn show(ctx: &Context, s: &mut Shared) {
     let Some(mut dialog) = s.dialog.take() else { return };
     let width: f32 = match dialog {
-        Dialog::Erase(_) => 400.0,
+        Dialog::Erase(_) | Dialog::Bin(_) => 400.0,
         Dialog::RenameMany(_) => 620.0,
         Dialog::Settings => 560.0,
         Dialog::Help => 640.0,
@@ -44,6 +46,7 @@ pub fn show(ctx: &Context, s: &mut Shared) {
         Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| match &mut dialog {
             Dialog::Erase(items) => erase(ui, items, s, &mut open),
             Dialog::RenameMany(many) => rename_many(ui, many, s, &mut open),
+            Dialog::Bin(look) => super::trash::show(ui, look, s, &mut open),
             Dialog::Settings => settings(ui, s, &mut open),
             Dialog::Help => help(ui, &mut open),
         });

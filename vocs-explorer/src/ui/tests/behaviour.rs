@@ -217,11 +217,7 @@ fn a_typed_path_is_completed() {
     stage.press(CTRL, Key::L);
     stage.type_text(&format!("{}\\di", s.path().display()));
     let expected = s.path().join("dir").to_string_lossy().into_owned();
-    let begin = Instant::now();
-    while !stage.says(&expected) && begin.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(5));
-        stage.step();
-    }
+    stage.wait_until_it_says(&expected);
     stage.key(Key::Enter);
     assert_eq!(stage.tab().title(), "dir");
     stage.press(CTRL, Key::L);
@@ -501,4 +497,58 @@ fn what_is_only_in_the_cloud_takes_up_no_space() {
     assert!(
         top("trip 0 B, 64.0 MB more in the cloud") < top("away.jpg 0 B, 5.00 MB more in the cloud")
     );
+}
+
+#[test]
+fn the_recycle_bin_is_emptied_after_asking() {
+    use crate::sys::bin::tests::{names, pretend, throw_away};
+    let s = small("bin-ui");
+    let place = Scratch::new("bin-place");
+    let bin = pretend(&place);
+    throw_away(&bin, "AAA", &[("one.txt", 1000), (r"deep\two.txt", 500)]);
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let bins = vec![bin.clone()];
+    stage.app().s.find_bins = Arc::new(move || bins.clone());
+    // This one is in the real bin, which has nothing to do with the made-up one.
+    stage.select("b2.txt");
+    stage.key(Key::Delete);
+    assert!(stage.says("Undo"));
+
+    stage.click("Recycle bin");
+    stage.click("Cancel");
+    assert_eq!(names(&bin).len(), 2, "asking changes nothing");
+    stage.click("Recycle bin");
+    stage.wait_until_it_says("Empty the recycle bin?");
+    assert!(stage.says("2 files, 1.46 KB"));
+    stage.click("Empty for good");
+    stage.wait_for("it is empty", |app| app.s.emptying.is_none());
+    stage.settle();
+    assert!(names(&bin).is_empty());
+    assert!(stage.says("Emptied the recycle bin: 2 files, 1.46 KB"));
+    assert!(!stage.says("Undo") && !stage.says("Empty for good"));
+    stage.press(CTRL, Key::Z);
+    assert!(s.path().join("b2.txt").exists(), "it is still in its bin, so it can come back");
+
+    stage.click("Recycle bin");
+    stage.wait_until_it_says("The recycle bin is empty");
+}
+
+#[test]
+fn undo_waits_while_the_bin_is_emptied() {
+    let s = small("bin-undo");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let there = |n: &str| s.path().join(n).exists();
+    stage.select("b10.txt");
+    stage.key(Key::F2);
+    stage.type_text("renamed");
+    stage.key(Key::Enter);
+    stage.select("b2.txt");
+    stage.key(Key::Delete);
+    stage.app().s.jobs.close_bin();
+    stage.press(CTRL, Key::Z);
+    assert!(!there("b2.txt") && there("renamed.txt"), "neither this nor the one before");
+    assert!(stage.says("Wait until the recycle bin is empty."));
+    stage.app().s.jobs.open_bin();
+    stage.press(CTRL, Key::Z);
+    assert!(there("b2.txt") && there("renamed.txt"));
 }

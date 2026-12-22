@@ -120,6 +120,14 @@ pub fn show_in_explorer(path: PathBuf) {
     });
 }
 
+/// In Explorer, which can put things back.
+pub fn recycle_bin() {
+    aside(|| {
+        let bin = "shell:RecycleBinFolder";
+        execute(0, Path::new("explorer.exe"), None, bin, Path::new("C:\\"));
+    });
+}
+
 /// Where a shortcut goes.
 pub fn target(link: &Path) -> Option<PathBuf> {
     let _com = Com::shell();

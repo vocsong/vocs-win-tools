@@ -1,6 +1,7 @@
 //! Everything that talks to Windows. No drawing in here.
 
 pub mod arrive;
+pub mod bin;
 pub mod clip;
 pub mod com;
 pub mod drag;

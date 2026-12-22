@@ -61,6 +61,31 @@ pub fn show_in_folder(path: &str) -> Done {
     Command::new("explorer.exe").raw_arg(select).spawn().map(drop).map_err(|e| e.to_string())
 }
 
+/// The program file of vocs-explorer.
+pub const EXPLORER: &str = "vocs-explorer.exe";
+
+/// The first of these that is there, or the one next to this program.
+pub fn find_explorer(known: impl IntoIterator<Item = String>) -> Option<String> {
+    let there = |path: &String| std::path::Path::new(path).is_file();
+    known.into_iter().find(there).or_else(|| {
+        let beside = std::env::current_exe().ok()?.with_file_name(EXPLORER);
+        Some(beside.to_string_lossy().into_owned()).filter(there)
+    })
+}
+
+/// Opens a folder in vocs-explorer, or with a file, its folder with the file selected.
+pub fn explore(explorer: &str, path: &str) -> Done {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let mut command = Command::new(explorer);
+    // Not from the folder it opens, or that could not be deleted while it runs.
+    if let Some(folder) = std::path::Path::new(explorer).parent() {
+        command.current_dir(folder);
+    }
+    command.arg(path).spawn().map(drop).map_err(|e| e.to_string())
+}
+
 /// Runs a line in a terminal that stays open. Needs `Com`.
 pub fn run(line: &str, as_admin: bool) -> Done {
     if as_admin {

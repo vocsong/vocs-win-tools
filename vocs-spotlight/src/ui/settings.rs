@@ -15,6 +15,8 @@ use eframe::egui::{
 pub struct Settings {
     /// Read from the registry when the page opens.
     starts: Option<bool>,
+    /// Where vocs-explorer is, if anywhere.
+    explorer: Option<Option<String>>,
     /// The folder names as they are being typed.
     skip: Option<String>,
     problem: Option<String>,
@@ -101,6 +103,13 @@ fn general(app: &mut App, ui: &mut Ui) {
             app.engine.configure(&app.config);
         }
     });
+    let known = app.known_explorers();
+    let find = || launch::find_explorer(known);
+    if let Some(path) = app.settings.explorer.get_or_insert_with(find) {
+        row(ui, "Open folders in vocs-explorer", path, |ui| {
+            switch(ui, &mut app.config.use_explorer, "Open folders in vocs-explorer");
+        });
+    }
     row(ui, "Preview", "Shows what is in a file. Also with → and ←.", |ui| {
         switch(ui, &mut app.config.preview, "Preview");
     });

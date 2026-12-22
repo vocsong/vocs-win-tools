@@ -82,6 +82,10 @@ pub struct Config {
     pub web: Web,
     /// The part on the right that shows what is in a file.
     pub preview: bool,
+    /// Opens folders in vocs-explorer, if there is one.
+    pub use_explorer: bool,
+    /// Where it was when it was last seen running.
+    pub explorer: Option<String>,
     /// Folders with these names are found, but not what is in them.
     pub skip: Vec<String>,
 }
@@ -97,6 +101,8 @@ impl Default for Config {
             zoom: 1.0,
             web: Web::Google,
             preview: false,
+            use_explorer: true,
+            explorer: None,
             skip: SKIP.iter().map(|s| (*s).to_owned()).collect(),
         }
     }

@@ -221,6 +221,21 @@ fn query_path(text: &str) -> bool {
     crate::model::query::as_path(text.trim_start(), "").is_some()
 }
 
+/// What to give vocs-explorer, if this is something for it.
+fn for_explorer(target: &Target, how: How) -> Option<String> {
+    let path = target.path()?;
+    match (target, how) {
+        (Target::File { dir: true, .. }, How::Open) => Some(path.to_owned()),
+        // It would go into a folder rather than select it, so this shows what is around it.
+        (Target::File { dir: true, .. }, How::Folder) => {
+            let around = std::path::Path::new(path).parent();
+            Some(around.map_or(path.to_owned(), |p| p.to_string_lossy().into_owned()))
+        }
+        (_, How::Folder) => Some(path.to_owned()),
+        _ => None,
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.step(ctx);
@@ -458,6 +473,10 @@ impl App {
         self.asked = Question { text: self.text.clone(), scope: self.scope };
         self.asked_at = Some(Instant::now());
         self.revision = self.engine.revision();
+        // Remembered for when it is closed.
+        if let Some(path) = self.engine.running(launch::EXPLORER) {
+            self.config.explorer = Some(path);
+        }
         self.engine.ask(self.asked.clone());
     }
 
@@ -559,16 +578,33 @@ impl App {
         }
     }
 
+    /// Where vocs-explorer may be, best first. The one in use is the one that is wanted.
+    fn known_explorers(&self) -> Vec<String> {
+        let running = self.engine.running(launch::EXPLORER);
+        running.into_iter().chain(self.config.explorer.clone()).collect()
+    }
+
     /// Beside the window. Some programs take seconds to answer.
     fn launch(&self, target: Target, how: How) {
         let (failed, wake) = (self.failed.clone(), self.wake.clone());
+        let folder = for_explorer(&target, how).filter(|_| self.config.use_explorer);
+        let known = self.known_explorers();
         if self.window.is_none() {
             // Tests must not start anything.
-            *failed.lock().unwrap() = Some(format!("Would open {target:?}"));
+            let explorer = folder.zip(launch::find_explorer(known));
+            *failed.lock().unwrap() = Some(match explorer {
+                Some((path, explorer)) => format!("Would open {path} with {explorer}"),
+                None => format!("Would open {target:?}"),
+            });
             return;
         }
         let _ = std::thread::Builder::new().name("open".into()).spawn(move || {
             let _com = Com::new();
+            // Windows itself does it if that does not start.
+            let explorer = folder.and_then(|path| Some((path, launch::find_explorer(known)?)));
+            if explorer.is_some_and(|(path, explorer)| launch::explore(&explorer, &path).is_ok()) {
+                return;
+            }
             let admin = how == How::Admin;
             let done = match (&target, target.path()) {
                 (_, Some(path)) if how == How::Folder => launch::show_in_folder(path),

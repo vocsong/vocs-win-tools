@@ -58,7 +58,7 @@ There's one box, and you don't need to click it. Words match names in any order.
 | `Delete`, `Shift+Delete` | To the recycle bin, or gone for good after asking |
 | `Ctrl+1`, `Ctrl+2` | List or tiles |
 
-**Recycle bin** in the sidebar shows how much is in it and empties it, after asking. It deletes many files at once, which took a seventeenth of the time Windows needed for 16,000 small files on the PC it was measured on.
+**Recycle bin** in the sidebar shows how much is in it and empties it, after asking. It deletes many files at once, which was 18 times faster than Windows for 6,000 small files.
 
 Press `F1` for the rest. Cut, copy, paste and dragging work with Explorer and other programs, and **More from Windows…** on a right click opens the full Windows menu.
 
@@ -73,6 +73,20 @@ vocs-explorer --new-window C:\work    # in a window of its own
 ```
 
 A folder that is open already is not opened twice. [vocs-spotlight](../vocs-spotlight/) opens folders here by itself.
+
+## How fast is it?
+
+On the developer's PC, next to Windows' own tools doing the same work:
+
+| | vocs-explorer | Windows |
+| --- | --- | --- |
+| Find a word in the code of a folder with 45,763 files | 0.3 s | 4.5 s |
+| Find files by name in that folder | 77 ms | 852 ms |
+| Add up its size | 54 ms | 555 ms |
+| Empty a recycle bin with 6,000 files | 0.3 s | 4.8 s |
+| Open a folder in a new window | 343 ms | 635 ms |
+
+Copying and moving take as long as in Explorer, because Windows does them. It starts with about 90 MB of memory and needs more while it shows large photos. [How this was measured](../docs/performance.md).
 
 ## Good to know
 

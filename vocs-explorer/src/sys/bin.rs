@@ -657,7 +657,6 @@ pub mod tests {
     use super::super::list;
     use super::super::testing::Scratch;
     use super::*;
-    use rayon::prelude::*;
 
     /// A folder that looks like a bin. No test may ever go near the real ones.
     pub fn pretend(s: &Scratch) -> Bin {
@@ -950,47 +949,6 @@ pub mod tests {
         for bin in all() {
             let text = bin.folder.to_string_lossy().into_owned();
             assert!(text[1..].starts_with(r":\$Recycle.Bin\S-1-") && text.ends_with(&user));
-        }
-    }
-
-    /// `cargo test --release --lib how_fast_a_bin -- --ignored --nocapture`
-    #[test]
-    #[ignore = "measures how fast this PC is"]
-    fn how_fast_a_bin() {
-        use std::time::Instant;
-        const FOLDERS: usize = 400;
-        const EACH: usize = 40;
-        let fill = |bin: &Bin| {
-            (0..FOLDERS).into_par_iter().for_each(|f| {
-                let folder =
-                    bin.folder.join("$RHHH").join(format!("{}", f % 20)).join(format!("{f}"));
-                std::fs::create_dir_all(&folder).unwrap();
-                (0..EACH).for_each(|i| {
-                    std::fs::write(folder.join(format!("{i}.js")), [b'x'; 3000]).unwrap()
-                });
-            });
-        };
-        for round in 1..=2 {
-            let s = Scratch::new("bin-fast");
-            let bin = pretend(&s);
-            fill(&bin);
-            std::fs::write(bin.folder.join("$IHHH"), b"note").unwrap();
-            let begin = Instant::now();
-            let tally = emptied(&bin);
-            let ours = begin.elapsed().as_secs_f64();
-            assert_eq!(tally.now().0 as usize, FOLDERS * EACH);
-            fill(&bin);
-            let begin = Instant::now();
-            let quiet = super::super::ops::Owner { window: 0, quiet: true };
-            super::super::ops::Op::Erase(vec![bin.folder.join("$RHHH")]).run(quiet).unwrap();
-            let theirs = begin.elapsed().as_secs_f64();
-            let n = (FOLDERS * EACH) as f64;
-            println!(
-                "round {round}, {n} files: here {ours:.2} s ({:.0} a second), Windows {theirs:.2} s ({:.0} a second), {:.1} times",
-                n / ours,
-                n / theirs,
-                theirs / ours
-            );
         }
     }
 }

@@ -65,8 +65,8 @@ pub struct Icons {
     asked: HashMap<Job, u64>,
 }
 
-/// Tiles that fit on a few screens.
-const MOST: usize = 900;
+/// Tiles that fit on a few screens, in bytes. Large ones take up much more than small ones.
+const MOST: usize = 128 << 20;
 
 impl Icons {
     pub fn new(ctx: &Context) -> Self {
@@ -88,11 +88,21 @@ impl Icons {
             let texture = pixels.map(|p| upload(ctx, &job.path.to_string_lossy(), &p));
             self.known.insert(job, Known { texture, used: now });
         }
-        if self.known.len() > MOST {
-            let mut ages: Vec<u64> = self.known.values().map(|k| k.used).collect();
-            ages.sort_unstable();
-            let middle = ages[ages.len() / 2];
-            self.known.retain(|_, k| k.used > middle || k.used == now);
+        // Those that have none take up a little too.
+        let weight = |k: &Known| 200 + k.texture.as_ref().map_or(0, TextureHandle::byte_size);
+        if self.known.values().map(weight).sum::<usize>() > MOST {
+            let mut ages: Vec<(u64, usize)> =
+                self.known.values().map(|k| (k.used, weight(k))).collect();
+            ages.sort_unstable_by_key(|(used, _)| std::cmp::Reverse(*used));
+            // Down to half, so that this is not done again for every single tile.
+            let mut all = 0;
+            let oldest = ages.iter().find(|(_, w)| {
+                all += w;
+                all > MOST / 2
+            });
+            let oldest = oldest.map_or(0, |(used, _)| *used);
+            // Never what is on the screen, or it would be loaded again and again.
+            self.known.retain(|_, k| k.used > oldest || k.used + 2 >= now);
         }
     }
 

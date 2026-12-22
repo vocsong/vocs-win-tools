@@ -73,8 +73,16 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// Large pictures are shown this wide or high at most. That is enough to zoom in twice.
 pub const SHARP: u32 = 4096;
 
+/// What a preview has to fit.
+#[derive(Clone, Copy, Debug)]
+pub struct How {
+    pub volume: f32,
+    /// As many pixels wide and high as the graphics card takes, and no more than `SHARP`.
+    pub most: u32,
+}
+
 /// Always comes back with something to show, whatever is in the file.
-pub fn load(path: &Path, entry: &Entry, volume: f32, wake: &Wake) -> Loaded {
+pub fn load(path: &Path, entry: &Entry, how: How, wake: &Wake) -> Loaded {
     if entry.is_folder() {
         return Loaded::new(View::Folder);
     }
@@ -84,19 +92,19 @@ pub fn load(path: &Path, entry: &Entry, volume: f32, wake: &Wake) -> Loaded {
         let known = thumbs::load(path, 512, Want::Known).map(Arc::new);
         return Loaded::new(View::Card(known, "Only in the cloud. Open it to download it.".into()));
     }
-    special(path, entry, volume, wake).unwrap_or_else(|| general(path, entry))
+    special(path, entry, how, wake).unwrap_or_else(|| general(path, entry))
 }
 
-fn special(path: &Path, entry: &Entry, volume: f32, wake: &Wake) -> Option<Loaded> {
+fn special(path: &Path, entry: &Entry, how: How, wake: &Wake) -> Option<Loaded> {
     let ending = entry.extension().to_ascii_lowercase();
     if entry.size == 0 {
         return Some(Loaded::new(View::Card(None, "This file is empty.".into())));
     }
     match entry.kind {
-        Kind::Picture => picture::load(path, &ending),
+        Kind::Picture => picture::load(path, &ending, how.most),
         Kind::Video | Kind::Audio => {
             let w = wake.clone();
-            let player = Player::open(path, volume, move || w()).ok()?;
+            let player = Player::open(path, how.volume, move || w()).ok()?;
             let begin = std::time::Instant::now();
             while !player.is_ready() && player.error().is_none() {
                 if begin.elapsed() > Duration::from_secs(15) {
@@ -174,7 +182,7 @@ fn special(path: &Path, entry: &Entry, volume: f32, wake: &Wake) -> Option<Loade
                 .then(|| crate::sys::list::one(&target))
                 .flatten()
                 .filter(|e| !e.is_folder() && e.kind != Kind::Shortcut)
-                .map(|e| load(&target, &e, volume, wake));
+                .map(|e| load(&target, &e, how, wake));
             Some(match behind {
                 Some(mut l) => {
                     l.facts.insert(0, goes);
@@ -403,7 +411,7 @@ mod tests {
 
     fn look(path: &Path) -> Loaded {
         let wake: Wake = Arc::new(|| {});
-        load(path, &list::one(path).unwrap(), 0.0, &wake)
+        load(path, &list::one(path).unwrap(), How { volume: 0.0, most: SHARP }, &wake)
     }
 
     fn fact(l: &Loaded, name: &str) -> String {

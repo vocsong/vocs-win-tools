@@ -1,5 +1,6 @@
 //! The window: one line to type in, and what was found below it.
 
+mod curve;
 mod icons;
 mod results;
 mod settings;
@@ -43,6 +44,11 @@ pub mod size {
     pub const FOOT: f32 = 34.0;
     pub const PAD: f32 = 8.0;
     pub const SETTINGS: f32 = 560.0;
+
+    /// The native window is larger than what looks like the window.
+    pub fn with_shadow(size: eframe::egui::Vec2) -> eframe::egui::Vec2 {
+        size + eframe::egui::Vec2::splat(2.0 * super::curve::MARGIN)
+    }
 }
 
 /// Typed text is kept for this long after closing, in case it was closed by accident.
@@ -221,8 +227,8 @@ impl eframe::App for App {
         self.engine.close();
     }
 
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        Palette::of(visuals).surface.to_normalized_gamma_f32()
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
     }
 }
 
@@ -350,9 +356,12 @@ impl App {
             }
             return;
         }
-        let size = self.wanted_size() * ctx.pixels_per_point();
-        let placed =
-            self.screen.is_none_or(|s| w.fit(s, size.x.round() as i32, size.y.round() as i32));
+        let scale = ctx.pixels_per_point();
+        let size = self.wanted_size() * scale;
+        let around = (curve::MARGIN * scale).round() as i32;
+        let placed = self
+            .screen
+            .is_none_or(|s| w.fit(s, size.x.round() as i32, size.y.round() as i32, around));
         self.opened.frames += 1;
         if !self.opened.uncloaked {
             // The first frame still has the old size.
@@ -393,9 +402,6 @@ impl App {
             Theme::Light => ThemePreference::Light,
         });
         ctx.set_zoom_factor(c.zoom);
-        if let Some(w) = self.window {
-            w.colour_frame(themes[usize::from(!dark)], dark);
-        }
         self.applied = Some(wanted);
     }
 
@@ -552,12 +558,26 @@ impl App {
 
     fn draw(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.visuals());
-        ui.painter().rect_filled(ui.max_rect(), 0.0, p.surface);
         // What was opened may take a second to appear. Until then the keyboard is still here, and
         // what is typed must not start anything else.
         if !self.open {
             return;
         }
+        let window = ui.max_rect().shrink(curve::MARGIN);
+        // The shadow is not part of the window, so that is a click somewhere else.
+        let beside = |i: &egui::InputState| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|at| !window.contains(at))
+        };
+        if ui.input(beside) {
+            return self.close(true);
+        }
+        curve::window(ui.painter(), window, p);
+        ui.scope_builder(UiBuilder::new().max_rect(window), |ui| self.page(ui, p));
+        curve::edge(ui.painter(), window, p);
+    }
+
+    fn page(&mut self, ui: &mut Ui, p: &Palette) {
         match self.page {
             Page::Search => {
                 let enter = self.keys(ui.ctx());

@@ -2,7 +2,7 @@
 
 use super::icons::contain;
 use super::theme::{self, Palette};
-use super::{App, How, size, widgets};
+use super::{App, How, curve, size, widgets};
 use crate::model::format;
 use crate::model::query::{Hit, Target};
 use crate::sys;
@@ -34,7 +34,7 @@ impl App {
             self.preview(ui, side.shrink2(vec2(18.0, 6.0)), p);
         }
         self.list(ui, list, p);
-        ui.painter().rect_filled(foot, 0.0, p.page);
+        curve::fill_below(ui.painter(), all, foot.top(), p.page);
         ui.painter().hline(all.x_range(), foot.top(), line);
         self.foot(ui, foot.shrink2(vec2(18.0, 0.0)), p);
     }
@@ -104,7 +104,7 @@ impl App {
     fn row(&mut self, painter: &Painter, rect: Rect, hit: &Hit, on: bool, p: &Palette) {
         let rect = rect.shrink2(vec2(size::PAD, 1.0));
         if on {
-            painter.rect_filled(rect, 9.0, p.selected);
+            curve::fill(painter, rect, curve::ROW, p.selected);
         }
         let middle = rect.center().y;
         let icon =

@@ -3,18 +3,15 @@
 //! It is never really hidden. eframe slows hidden windows down, and Windows would show the last
 //! picture for a moment when it comes back. Cloaked, it is ready at once.
 
-use super::theme::Palette;
 use crate::sys::{Handle, Wide, hook};
-use eframe::egui::Color32;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -58,20 +55,16 @@ impl Window {
         }
     }
 
-    /// Round, without animations, and not among the windows of Alt+Tab.
+    /// Without a frame, without animations, and not among the windows of Alt+Tab.
     pub fn prepare(self) {
-        self.set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+        self.set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
+        self.set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
         self.set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
         unsafe {
             let style = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
             let style = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
             SetWindowLongPtrW(self.0, GWL_EXSTYLE, style);
         }
-    }
-
-    pub fn colour_frame(self, p: &Palette, dark: bool) {
-        self.set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
-        self.set(DWMWA_BORDER_COLOR, bgr(p.axis.lerp_to_gamma(p.surface, 0.4)));
     }
 
     /// Invisible and out of the way of the mouse, but still drawn.
@@ -92,9 +85,10 @@ impl Window {
         area(unsafe { MonitorFromWindow(self.0, MONITOR_DEFAULTTONEAREST) })
     }
 
-    /// Puts it in the upper part of this screen. Whether it was there already.
-    pub fn fit(self, screen: Area, width: i32, height: i32) -> bool {
-        let [x, y, width, height] = place(screen, width, height);
+    /// Puts it in the upper part of this screen, with this much around it for the shadow. Whether it
+    /// was there already.
+    pub fn fit(self, screen: Area, width: i32, height: i32, around: i32) -> bool {
+        let [x, y, width, height] = place(screen, width, height, around);
         let mut now = RECT::default();
         unsafe {
             let _ = GetWindowRect(self.0, &mut now);
@@ -177,16 +171,13 @@ fn area(monitor: HMONITOR) -> Option<Area> {
     })
 }
 
-/// Centred, with its top a fifth down. Never larger than the screen.
-fn place(screen: Area, width: i32, height: i32) -> [i32; 4] {
+/// Centred, with its top a fifth down. Never larger than the screen, except for the shadow.
+fn place(screen: Area, width: i32, height: i32, around: i32) -> [i32; 4] {
     let width = width.min(screen.width);
     let top = screen.top + screen.height / 5;
     let height = height.min(screen.top + screen.height - top);
-    [screen.left + (screen.width - width) / 2, top, width, height]
-}
-
-fn bgr(c: Color32) -> u32 {
-    u32::from_le_bytes([c.r(), c.g(), c.b(), 0])
+    let left = screen.left + (screen.width - width) / 2;
+    [left - around, top - around, width + 2 * around, height + 2 * around]
 }
 
 /// Held while this is the only running copy with these settings.
@@ -252,7 +243,8 @@ mod tests {
     #[test]
     fn it_opens_in_the_upper_middle_of_the_screen() {
         let screen = Area { left: -1920, top: 0, width: 1920, height: 1000 };
-        assert_eq!(place(screen, 720, 60), [-1320, 200, 720, 60]);
-        assert_eq!(place(screen, 4000, 4000), [-1920, 200, 1920, 800]);
+        assert_eq!(place(screen, 720, 60, 0), [-1320, 200, 720, 60]);
+        assert_eq!(place(screen, 720, 60, 40), [-1360, 160, 800, 140], "the same with a shadow");
+        assert_eq!(place(screen, 4000, 4000, 0), [-1920, 200, 1920, 800]);
     }
 }

@@ -37,7 +37,8 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) -> bool {
         },
     );
     ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0, p.line));
-    let rest = ui.max_rect().with_min_y(head.bottom() + 1.0);
+    let rest =
+        ui.max_rect().with_min_y(head.bottom() + 1.0).with_max_y(ui.max_rect().bottom() - 10.0);
     ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rest), |ui| {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             Frame::new().inner_margin(Margin::symmetric(24, 14)).show(ui, |ui| {

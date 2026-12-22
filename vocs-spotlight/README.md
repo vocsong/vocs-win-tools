@@ -64,7 +64,7 @@ vsp --time report        # also how long it took
 
 On the developer's PC, with 2.1 million files and folders on four drives:
 
-- It usually opened within **15 ms** of pressing Win+Space.
+- It opened within **20 ms** of pressing Win+Space.
 - Searches took **2 to 18 ms**.
 - Reading all drives took **20 seconds**. That happens in the background, and a saved list is used until it's done.
 - It used no measurable processor time while waiting, and about **250 MB** of memory, a good part of it for the list of files.

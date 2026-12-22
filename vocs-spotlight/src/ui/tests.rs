@@ -79,11 +79,13 @@ impl Stage {
             let window = ctx.viewport_rect();
             ui.scope_builder(UiBuilder::new().max_rect(window), |ui| {
                 ui.set_clip_rect(window);
+                // Stands in for the desktop, which shows around the window.
+                ui.painter().rect_filled(window, 0.0, egui::Color32::from_rgb(0x8f, 0xa3, 0xbf));
                 app.draw(ui);
             });
         };
         let harness = Harness::builder()
-            .with_size(vec2(size::WIDTH, size::BAR))
+            .with_size(size::with_shadow(vec2(size::WIDTH, size::BAR)))
             .with_step_dt(1.0 / 60.0)
             .with_max_steps(60)
             .with_context_setup(|ctx| {
@@ -100,7 +102,7 @@ impl Stage {
     fn settle(&mut self) {
         for _ in 0..3 {
             self.0.run_ok();
-            let size: Vec2 = self.app().wanted_size();
+            let size: Vec2 = size::with_shadow(self.app().wanted_size());
             self.0.set_size(size);
         }
         self.0.run_ok();
@@ -188,6 +190,23 @@ fn the_best_one_is_never_scrolled_away() {
     stage.type_text("o");
     let first = stage.selected();
     assert!(stage.rows()[0].starts_with(&first), "back at the top");
+}
+
+#[test]
+fn a_click_on_the_shadow_closes_it() {
+    let mut stage = Stage::new(|_| {});
+    let click = |stage: &mut Stage, pos| {
+        stage.0.hover_at(pos);
+        for pressed in [true, false] {
+            let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+            stage.0.event(Event::PointerButton { pos, button, pressed, modifiers });
+        }
+        stage.settle();
+    };
+    click(&mut stage, pos2(curve::MARGIN + 200.0, curve::MARGIN + 20.0));
+    assert!(stage.app().open, "in the bar");
+    click(&mut stage, pos2(curve::MARGIN + 200.0, curve::MARGIN - 8.0));
+    assert!(!stage.app().open);
 }
 
 #[test]

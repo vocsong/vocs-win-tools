@@ -1,0 +1,429 @@
+use super::*;
+use crate::sys::testing::Scratch;
+
+const SIZE: (f32, f32) = (1200.0, 760.0);
+
+fn small(name: &str) -> Scratch {
+    let s = Scratch::new(name);
+    s.file("b10.txt", b"ten");
+    s.file("b2.txt", b"two");
+    s.file("Alpha.md", b"# Title\n\nBody");
+    s.file(r"dir\inner\deep.txt", b"deep down");
+    s.file(r"dir\b3.txt", b"three");
+    s
+}
+
+#[test]
+fn every_kind_of_file_is_drawn_at_every_size() {
+    let s = Scratch::new("kinds");
+    samples::fill(s.path());
+    // And some that are not what they say.
+    for lie in
+        ["lie.pdf", "lie.jpg", "lie.mp4", "lie.xlsx", "lie.stl", "lie.ttf", "lie.zip", "lie.db"]
+    {
+        s.file(lie, b"\0\x01\x02 not what it says \0\xff\xfe");
+    }
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut stage = Stage::new((1320.0, 820.0), s.path(), move |c| c.theme = theme);
+        let names = stage.names();
+        assert!(names.len() > 15 && !names.contains(&".hidden".to_owned()), "{names:?}");
+        for (i, name) in names.iter().enumerate() {
+            stage.tab().select_only(i);
+            stage.settle();
+            let shown = stage.app().look.shown_name();
+            assert_eq!(shown.as_deref(), Some(name.as_str()));
+            let codes = stage.icon_codes();
+            assert!(codes.is_empty(), "read out as codes with {name}: {codes:?}");
+        }
+        for size in [(420.0, 300.0), (700.0, 500.0), (3840.0, 1200.0)] {
+            stage.0.set_size(size.into());
+            for view in [View::List, View::Tiles] {
+                stage.app().set_view(view);
+                stage.settle();
+                // The one that is selected is in view, whole and inside of the window.
+                let last = names.last().unwrap();
+                stage.select(last);
+                stage.tab().reveal = true;
+                stage.settle();
+                let row = stage.row(last);
+                assert!(
+                    row.is_positive() && row.right() <= size.0 && row.bottom() <= size.1,
+                    "{row:?} at {size:?}"
+                );
+                assert!(stage.icon_codes().is_empty());
+            }
+            stage.app().quick = true;
+            stage.settle();
+            assert!(stage.says("Close") && stage.icon_codes().is_empty(), "at {size:?}");
+            stage.app().quick = false;
+            stage.settle();
+        }
+    }
+}
+
+#[test]
+fn typing_searches_here_and_below_and_enter_opens() {
+    let s = small("typing");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    assert_eq!(stage.names(), ["dir", "Alpha.md", "b2.txt", "b10.txt"]);
+    stage.type_text("b");
+    stage.type_text("3");
+    assert_eq!(stage.names(), ["b3.txt"], "found below, although nothing is here");
+    assert_eq!(stage.chosen(), ["b3.txt"]);
+    stage.key(Key::Escape);
+    assert_eq!(stage.names().len(), 4, "escape shows everything again");
+    stage.type_text("txt");
+    assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt", "deep.txt"], "those here come first");
+    stage.key(Key::ArrowDown);
+    assert_eq!(stage.chosen(), ["b10.txt"], "arrows work while typing");
+    stage.key(Key::Escape);
+    stage.type_text("dir");
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().title(), "dir");
+    assert_eq!(stage.names(), ["inner", "b3.txt"]);
+    stage.key(Key::Backspace);
+    assert_eq!(stage.chosen(), ["dir"], "going up selects where one came from");
+    stage.press(Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(stage.tab().title(), "dir");
+}
+
+#[test]
+fn the_keyboard_selects_like_everywhere() {
+    let s = small("select");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.key(Key::ArrowDown);
+    stage.press(SHIFT, Key::ArrowDown);
+    stage.press(SHIFT, Key::ArrowDown);
+    assert_eq!(stage.chosen(), ["dir", "Alpha.md", "b2.txt"]);
+    stage.press(SHIFT, Key::ArrowUp);
+    assert_eq!(stage.chosen(), ["dir", "Alpha.md"]);
+    stage.key(Key::End);
+    assert_eq!(stage.chosen(), ["b10.txt"]);
+    stage.press(CTRL, Key::A);
+    assert_eq!(stage.chosen().len(), 4);
+    let row = stage.row("b2.txt");
+    stage.tap(row.left_center() + vec2(60.0, 0.0), PointerButton::Primary);
+    assert_eq!(stage.chosen(), ["b2.txt"]);
+    stage.click("Size");
+    assert_eq!(stage.names(), ["dir", "Alpha.md", "b2.txt", "b10.txt"]);
+    stage.click("Name");
+    stage.click("Name");
+    assert_eq!(stage.names(), ["dir", "b10.txt", "b2.txt", "Alpha.md"]);
+    let folder = s.path().to_owned();
+    assert!(stage.app().s.config.sorts[&folder].descending, "remembered for this folder");
+}
+
+#[test]
+fn renaming_deleting_and_taking_it_back() {
+    let s = small("change");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let there = |n: &str| s.path().join(n).exists();
+    // All by keyboard: look for it, go to it, rename it.
+    stage.type_text("b2");
+    stage.key(Key::Tab);
+    stage.key(Key::F2);
+    // The name is selected without its ending.
+    stage.type_text("second");
+    stage.key(Key::Enter);
+    assert!(there("second.txt") && !there("b2.txt"));
+    assert!(stage.names().is_empty(), "its new name is not what was searched for");
+    stage.key(Key::Escape);
+    assert_eq!(stage.chosen(), ["second.txt"], "still selected under its new name");
+    stage.press(CTRL, Key::Z);
+    assert!(there("b2.txt") && !there("second.txt"));
+
+    let row = stage.names().iter().position(|n| n == "Alpha.md").unwrap();
+    stage.tab().select_only(row);
+    stage.settle();
+    stage.key(Key::Delete);
+    assert!(!there("Alpha.md"));
+    assert_eq!(stage.chosen(), ["b2.txt"], "the next one is selected");
+    assert!(stage.says("Undo"));
+    stage.click("Undo");
+    assert!(there("Alpha.md"));
+}
+
+#[test]
+fn deleting_for_good_asks_first() {
+    let s = small("erase");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let row = stage.names().iter().position(|n| n == "b10.txt").unwrap();
+    stage.tab().select_only(row);
+    stage.press(SHIFT, Key::Delete);
+    assert!(s.path().join("b10.txt").exists() && stage.says("Delete for good"));
+    stage.key(Key::Escape);
+    assert!(s.path().join("b10.txt").exists() && !stage.says("Delete for good"));
+    stage.press(SHIFT, Key::Delete);
+    stage.click("Delete for good");
+    assert!(!s.path().join("b10.txt").exists());
+}
+
+#[test]
+fn new_folders_are_named_at_once() {
+    let s = small("new");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.press(CTRL | SHIFT, Key::N);
+    stage.wait_for("the name can be typed", |app| app.s.renaming.is_some());
+    stage.settle();
+    stage.type_text("Plans");
+    stage.key(Key::Enter);
+    assert!(s.path().join("Plans").is_dir());
+    assert_eq!(stage.chosen(), ["Plans"]);
+}
+
+#[test]
+fn many_files_are_renamed_together() {
+    let s = small("many");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.type_text("txt");
+    stage.key(Key::Escape);
+    let rows: Vec<usize> = (0..4).filter(|&i| stage.tab().item(i).name.ends_with(".txt")).collect();
+    stage.tab().select_only(rows[0]);
+    stage.tab().select_to(rows[1]);
+    stage.key(Key::F2);
+    let Some(Dialog::RenameMany(many)) = &mut stage.app().s.dialog else { panic!("no dialog") };
+    many.rule.pattern = "Alpha".into();
+    stage.settle();
+    assert!(stage.says("There would be two files called Alpha.txt"));
+    let Some(Dialog::RenameMany(many)) = &mut stage.app().s.dialog else { panic!("no dialog") };
+    many.rule.pattern = "Note {n:2}".into();
+    stage.settle();
+    stage.click("Rename");
+    assert_eq!(stage.names(), ["dir", "Alpha.md", "Note 01.txt", "Note 02.txt"]);
+    stage.press(CTRL, Key::Z);
+    assert_eq!(stage.names(), ["dir", "Alpha.md", "b2.txt", "b10.txt"]);
+}
+
+#[test]
+fn space_shows_a_file_in_the_whole_window() {
+    let s = small("space");
+    let mut stage = Stage::new(SIZE, s.path(), |c| c.preview = false);
+    stage.key(Key::ArrowDown);
+    stage.key(Key::ArrowDown);
+    stage.key(Key::Space);
+    assert!(stage.app().quick);
+    assert_eq!(stage.app().look.shown_name().as_deref(), Some("Alpha.md"));
+    stage.key(Key::ArrowDown);
+    assert_eq!(stage.app().look.shown_name().as_deref(), Some("b2.txt"), "goes on to the next");
+    stage.key(Key::Escape);
+    assert!(!stage.app().quick);
+    assert_eq!(stage.tab().search, "");
+}
+
+#[test]
+fn a_typed_path_is_completed() {
+    let s = small("path");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.press(CTRL, Key::L);
+    stage.type_text(&format!("{}\\di", s.path().display()));
+    let expected = s.path().join("dir").to_string_lossy().into_owned();
+    let begin = Instant::now();
+    while !stage.says(&expected) && begin.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+        stage.step();
+    }
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().title(), "dir");
+    stage.press(CTRL, Key::L);
+    stage.type_text("..");
+    stage.key(Key::Enter);
+    let folder = s.path().to_owned();
+    assert_eq!(stage.tab().folder, Some(folder));
+    stage.press(CTRL, Key::L);
+    stage.key(Key::Escape);
+    assert!(stage.app().s.typing.is_none());
+}
+
+#[test]
+fn tabs_come_and_go() {
+    let s = small("tabs");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let row = stage.row("dir");
+    stage.tap(row.left_center() + vec2(60.0, 0.0), PointerButton::Middle);
+    assert_eq!((stage.app().tabs.len(), stage.tab().title().as_str()), (2, "dir"));
+    stage.press(CTRL, Key::Tab);
+    assert_ne!(stage.tab().title(), "dir");
+    stage.press(CTRL, Key::Tab);
+    stage.press(CTRL, Key::W);
+    assert_eq!(stage.app().tabs.len(), 1);
+    stage.press(CTRL | SHIFT, Key::T);
+    assert_eq!(stage.tab().title(), "dir", "a closed one comes back");
+}
+
+#[test]
+fn changes_from_outside_show_up_by_themselves() {
+    let s = small("outside");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let row = stage.names().iter().position(|n| n == "b2.txt").unwrap();
+    stage.tab().select_only(row);
+    s.file("another.txt", b"x");
+    stage.wait_for("the new file is seen", |app| app.tabs[0].len() == 5);
+    assert_eq!(stage.chosen(), ["b2.txt"], "the selection stays");
+    std::fs::remove_dir_all(s.path().join("dir")).unwrap();
+    stage.wait_for("the folder is gone", |app| app.tabs[0].len() == 4);
+}
+
+#[test]
+fn a_right_click_offers_what_fits() {
+    let s = small("menu");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let row = stage.row("dir");
+    stage.tap(row.left_center() + vec2(60.0, 0.0), PointerButton::Secondary);
+    assert_eq!(stage.chosen(), ["dir"]);
+    assert!(
+        stage.says("Open in new tab")
+            && stage.says("More from Windows…")
+            && !stage.says("Open with…")
+    );
+    stage.click("Pin to sidebar");
+    let dir = s.path().join("dir");
+    assert_eq!(stage.app().s.config.pinned, [dir]);
+}
+
+#[test]
+fn a_hundred_thousand_files_stay_quick() {
+    let s = Scratch::new("quick");
+    let mut stage = Stage::new((1320.0, 820.0), s.path(), |_| {});
+    let entries: Vec<Entry> =
+        (0..100_000).map(|i| Entry::new(&format!("file number {i}.txt"), 0)).collect();
+    let begin = Instant::now();
+    stage.tab().pretend(entries);
+    let sorted = begin.elapsed();
+    stage.settle();
+    let (typical, _) = frames(&mut stage, 100);
+    let begin = Instant::now();
+    stage.tab().search = "99".into();
+    stage.tab().search_changed();
+    let filtered = begin.elapsed();
+    println!(
+        "100,000 files: sorted in {sorted:.1?}, filtered in {filtered:.1?}, a frame takes {typical:.1?}"
+    );
+    // Far more than it takes, as test machines are busy. Only a real mistake is this slow.
+    assert!(sorted.as_millis() < 1500 && filtered.as_millis() < 700 && typical.as_millis() < 60);
+}
+
+#[test]
+fn an_idle_window_rests() {
+    let s = small("idle");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    for select in [false, true] {
+        if select {
+            stage.key(Key::ArrowDown);
+            stage.key(Key::ArrowDown);
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        for _ in 0..90 {
+            stage.step();
+        }
+        let output = &stage.0.output().viewport_output;
+        let delay = output.values().map(|v| v.repaint_delay).min().unwrap();
+        let why = stage.0.ctx.repaint_causes();
+        assert!(delay >= Duration::from_secs(1), "wants to be drawn again in {delay:?}: {why:?}");
+    }
+}
+
+#[test]
+fn what_was_found_can_be_used_by_keyboard() {
+    let s = small("found");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.type_text("b2");
+    stage.key(Key::Enter);
+    assert_eq!(stage.app().opened, [s.path().join("b2.txt")]);
+    stage.key(Key::Space);
+    assert!(stage.app().quick, "space looks at it");
+    stage.key(Key::Space);
+    stage.key(Key::Delete);
+    assert!(!s.path().join("b2.txt").exists());
+    stage.press(CTRL, Key::Z);
+    assert!(s.path().join("b2.txt").exists());
+    stage.key(Key::Backspace);
+    assert_eq!(stage.tab().search, "b", "back to the search, not one folder up");
+    stage.type_text("1");
+    assert_eq!(stage.names(), ["b10.txt"]);
+}
+
+#[test]
+fn a_new_name_goes_to_the_file_it_was_typed_for() {
+    let s = small("whose");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.select("b2.txt");
+    stage.key(Key::F2);
+    stage.type_text("mine");
+    // Something else gets selected in the meantime.
+    let row = stage.names().iter().position(|n| n == "b10.txt").unwrap();
+    stage.tab().select_only(row);
+    stage.key(Key::Enter);
+    assert!(s.path().join("mine.txt").exists() && s.path().join("b10.txt").exists());
+
+    stage.select("b10.txt");
+    stage.key(Key::F2);
+    stage.press(CTRL, Key::T);
+    stage.press(CTRL, Key::Tab);
+    assert!(stage.app().s.renaming.is_none(), "given up when going to another tab");
+}
+
+#[test]
+fn the_button_takes_back_what_its_message_says() {
+    let s = small("button");
+    let there = |n: &str| s.path().join(n).exists();
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.select("b2.txt");
+    stage.key(Key::Delete);
+    // Something without a message of its own comes after it.
+    stage.select("b10.txt");
+    stage.key(Key::F2);
+    stage.type_text("later");
+    stage.key(Key::Enter);
+    assert!(there("later.txt") && !there("b2.txt"));
+    stage.click("Undo");
+    assert!(there("b2.txt") && there("later.txt"), "the deleting, not the renaming");
+    stage.press(CTRL, Key::Z);
+    assert!(there("b10.txt") && !there("later.txt"));
+
+    stage.select("b2.txt");
+    stage.key(Key::Delete);
+    stage.press(CTRL, Key::Z);
+    assert!(there("b2.txt") && !stage.says("Undo"), "nothing is left for the button to do");
+}
+
+#[test]
+fn dropped_files_go_where_they_are_dropped() {
+    let s = small("drop");
+    let from = Scratch::new("drop-from");
+    let (one, two) = (from.file("one.txt", b"1"), from.file("two.txt", b"2"));
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let row = stage.row("dir");
+    stage.drop_files(row.center(), std::slice::from_ref(&one));
+    assert!(s.path().join(r"dir\one.txt").exists() && !one.exists(), "moved into the folder");
+    let below = pos2(row.center().x, 700.0);
+    stage.drop_files(below, std::slice::from_ref(&two));
+    assert!(s.path().join("two.txt").exists() && !two.exists());
+    assert_eq!(stage.chosen(), ["two.txt"]);
+}
+
+#[test]
+fn moving_or_copying_follows_the_drives() {
+    let is = |items: &[&str], to: &str, ctrl, shift| {
+        let items: Vec<PathBuf> = items.iter().map(PathBuf::from).collect();
+        moves(&items, Path::new(to), ctrl, shift)
+    };
+    assert_eq!(is(&[r"C:\a\x"], r"c:\b", false, false), Some(true));
+    assert_eq!(is(&[r"C:\a\x"], r"D:\b", false, false), Some(false));
+    assert_eq!(is(&[r"C:\a\x", r"D:\y"], r"C:\b", false, false), Some(false));
+    assert_eq!(is(&[r"C:\a\x"], r"C:\b", true, false), Some(false), "Ctrl copies");
+    assert_eq!(is(&[r"C:\a\x"], r"D:\b", false, true), Some(true), "Shift moves");
+    assert_eq!(is(&[r"C:\a\x"], r"C:\a", false, false), None, "it is there already");
+    assert_eq!(is(&[r"C:\a\x"], r"C:\a", true, false), Some(false), "a copy beside it");
+    assert_eq!(is(&[r"C:\a"], r"C:\a", false, false), None, "into itself");
+}
+
+#[test]
+fn opening_what_is_gone_says_so() {
+    let s = small("gone");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let gone = s.path().join("nothing here");
+    stage.app().s.todo.push(Do::Open(gone.clone()));
+    stage.settle();
+    assert!(stage.says(&format!("{} is not there.", gone.display())));
+    assert!(stage.app().opened.is_empty());
+}

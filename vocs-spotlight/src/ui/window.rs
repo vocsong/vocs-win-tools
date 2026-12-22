@@ -8,21 +8,26 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT, RECT};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreatePopupMenu, DestroyMenu, GWL_EXSTYLE, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TPM_NONOTIFY,
+    TPM_RETURNCMD, TrackPopupMenu, WM_NCCALCSIZE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Clone, Copy)]
@@ -59,11 +64,17 @@ impl Window {
     pub fn prepare(self) {
         self.set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
         self.set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+        // Or it draws a square shadow around the window, though that is round and has its own.
+        self.set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
         self.set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
         unsafe {
             let style = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
             let style = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
             SetWindowLongPtrW(self.0, GWL_EXSTYLE, style);
+            let _ = SetWindowSubclass(self.0, Some(without_frame), 1, 0);
+            // Asks the question that `without_frame` answers.
+            let how = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.0, None, 0, 0, 0, 0, how);
         }
     }
 
@@ -153,6 +164,21 @@ impl Window {
             usize::try_from(chosen.0).ok()?.checked_sub(1)
         }
     }
+}
+
+/// All of the window is ours to draw. The window library leaves a line of frame at the top.
+unsafe extern "system" fn without_frame(
+    window: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == WM_NCCALCSIZE && w.0 != 0 {
+        return LRESULT(0);
+    }
+    unsafe { DefSubclassProc(window, message, w, l) }
 }
 
 impl Other {
@@ -247,6 +273,31 @@ mod tests {
         let name = |p: &str| instance_name(Some(Path::new(p)));
         assert_eq!(name(r"C:\a\config.json"), name(r"c:\A\CONFIG.json"));
         assert_ne!(name(r"C:\a\config.json"), name(r"C:\b\config.json"));
+    }
+
+    #[test]
+    fn no_frame_is_left() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetClientRect, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+        let (class, name, far) = (w!("STATIC"), w!("vsp test"), -30_000);
+        let style = (WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW);
+        unsafe {
+            let made = CreateWindowExW(
+                style.0, class, name, style.1, far, far, 300, 200, None, None, None, None,
+            );
+            let window = Window(made.unwrap());
+            let inside = || {
+                let mut r = RECT::default();
+                GetClientRect(window.0, &mut r).unwrap();
+                (r.right, r.bottom)
+            };
+            assert!(inside().1 < 200, "starts with a title bar");
+            window.prepare();
+            assert_eq!(inside(), (300, 200));
+            DestroyWindow(window.0).unwrap();
+        }
     }
 
     #[test]

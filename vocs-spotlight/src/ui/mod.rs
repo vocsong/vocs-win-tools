@@ -1,6 +1,7 @@
 //! The window: one line to type in, and what was found below it.
 
 mod curve;
+mod glass;
 mod icons;
 mod results;
 mod settings;
@@ -18,11 +19,12 @@ use crate::model::engine::{Answer, Asked as Question, Engine, Wake};
 use crate::model::format::count;
 use crate::model::query::{Hit, Scope, Target};
 use crate::sys::hook::{self, Hook};
-use crate::sys::{Com, launch, winlist};
+use crate::sys::{Com, launch, screen, winlist};
 use eframe::egui::{
     self, FontId, Id, Key, Modifiers, Rect, RichText, TextEdit, ThemePreference, Ui, UiBuilder,
     ViewportCommand, pos2, vec2,
 };
+use glass::Glass;
 use icons::{Icons, Peeker};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -110,6 +112,8 @@ pub struct App {
     peeker: Peeker,
 
     window: Option<Window>,
+    /// What is behind the window, unless it is solid.
+    glass: Option<Arc<Glass>>,
     tray: Option<Tray>,
     hook: Option<Hook>,
     open: bool,
@@ -118,6 +122,8 @@ pub struct App {
     /// Since when it is open, to uncloak it once it is drawn.
     opened: Opened,
     screen: Option<Area>,
+    /// Whether there was to be glass, and the scale, when the picture was taken.
+    behind: (bool, f32),
     before: Option<Other>,
     closed: Option<Instant>,
     /// Problems from the threads that open things.
@@ -194,12 +200,14 @@ impl App {
             large: Icons::new(wake.clone()),
             peeker: Peeker::new(wake.clone()),
             window: None,
+            glass: None,
             tray: None,
             hook: None,
             open: false,
             quitting: false,
             opened: Opened::default(),
             screen: None,
+            behind: (false, 0.0),
             before: None,
             closed: None,
             failed: Arc::default(),
@@ -295,8 +303,26 @@ impl App {
         if let Some(w) = self.window {
             self.before = Other::in_front(w).or(self.before);
             self.screen = Window::screen_of_mouse().or_else(|| w.screen());
+            // It may have closed a moment ago, and must not see itself.
+            if self.closed.is_some_and(|at| at.elapsed() < Duration::from_millis(100)) {
+                screen::settle();
+            }
         }
+        self.look_behind(ctx);
         ctx.request_repaint();
+    }
+
+    /// Takes the picture for the glass. The window must not be seen while this happens.
+    fn look_behind(&mut self, ctx: &egui::Context) {
+        let Some(on) = self.screen.filter(|_| self.window.is_some()) else { return };
+        self.glass = None;
+        if self.config.glass {
+            let size = glass::largest() * ctx.pixels_per_point();
+            let area = window::place(on, size.x.ceil() as i32, size.y.ceil() as i32, 0);
+            let at = pos2(area[0] as f32, area[1] as f32);
+            self.glass = screen::capture(area).map(|i| Arc::new(Glass::new(ctx, &i, at)));
+        }
+        self.behind = (self.config.glass, ctx.pixels_per_point());
     }
 
     /// With `back`, the program that was used before gets the keyboard again.
@@ -309,6 +335,7 @@ impl App {
         self.scope = Scope::All;
         self.waiting = None;
         self.armed = None;
+        self.glass = None;
         self.save_config();
         if let Some(w) = self.window {
             w.cloak(true);
@@ -372,6 +399,13 @@ impl App {
             }
             ctx.request_repaint();
             return;
+        }
+        if self.behind != (self.config.glass, scale) {
+            w.cloak(true);
+            screen::settle();
+            self.look_behind(ctx);
+            w.cloak(false);
+            ctx.request_repaint();
         }
         if w.is_in_front() {
             self.opened.focused = true;
@@ -572,9 +606,18 @@ impl App {
         if ui.input(beside) {
             return self.close(true);
         }
-        curve::window(ui.painter(), window, p);
+        let Some(glass) = self.glass.clone() else {
+            curve::window(ui.painter(), window, p);
+            ui.scope_builder(UiBuilder::new().max_rect(window), |ui| self.page(ui, p));
+            curve::edge(ui.painter(), window, p);
+            return;
+        };
+        let [x, y] = self.window.map_or([0, 0], Window::origin);
+        let clear = glass::on_glass(p);
+        // Settings has more small print, and takes its colours from the theme itself.
+        let p = if self.page == Page::Settings { p } else { &clear };
+        glass.window(ui.painter(), window, pos2(x as f32, y as f32), p);
         ui.scope_builder(UiBuilder::new().max_rect(window), |ui| self.page(ui, p));
-        curve::edge(ui.painter(), window, p);
     }
 
     fn page(&mut self, ui: &mut Ui, p: &Palette) {

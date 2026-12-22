@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub name: &'static str,
     pub dark: bool,
@@ -380,6 +380,8 @@ fn style(p: &Palette, dark: bool) -> Style {
     s.spacing.tooltip_width = 420.0;
     s.spacing.icon_width = 16.0;
     s.spacing.scroll = ScrollStyle::floating();
+    // It would paint the colour of a solid window over the glass.
+    s.spacing.scroll.fade.strength = 0.0;
     s.interaction.tooltip_delay = 0.35;
     s.animation_time = 0.08;
 
@@ -429,18 +431,19 @@ pub fn wear(ctx: &egui::Context, dark: &Palette, light: &Palette) {
     ctx.set_style_of(Theme::Light, style(light, false));
 }
 
+/// From 1 for the same colour to 21 for black on white. Text needs 4.5.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let light = |c: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let light = |c: Color32| {
-            let [r, g, b, _] = egui::Rgba::from(c).to_array();
-            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
-        };
-        let (a, b) = (light(a), light(b));
-        a.max(b) / a.min(b)
-    }
 
     #[test]
     fn text_is_readable_in_every_theme() {

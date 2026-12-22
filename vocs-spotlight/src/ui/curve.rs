@@ -3,7 +3,7 @@
 //! this draws its outline and its shadow.
 
 use super::theme::Palette;
-use eframe::egui::{Color32, Painter, Pos2, Rect, Shadow, Shape, Stroke, lerp, pos2, vec2};
+use eframe::egui::{Color32, Painter, Pos2, Rect, Shadow, Shape, Stroke, Vec2, lerp, pos2, vec2};
 use std::f32::consts::FRAC_PI_2;
 
 /// How far from the corner the bend of the window starts. The bar alone is just high enough.
@@ -18,6 +18,13 @@ const STEPS: usize = 20;
 
 /// Clockwise from the left end of the top edge.
 pub fn outline(rect: Rect, reach: f32) -> Vec<Pos2> {
+    let mut out: Vec<Pos2> = points(rect, reach).into_iter().map(|(at, _)| at).collect();
+    out.dedup_by(|a, b| a.distance(*b) < 0.01);
+    out
+}
+
+/// The same, always as many points, each with the way straight out of the shape.
+pub fn points(rect: Rect, reach: f32) -> Vec<(Pos2, Vec2)> {
     let reach = reach.min(rect.width() / 2.0).min(rect.height() / 2.0);
     let inner = rect.shrink(reach);
     let corners = [
@@ -32,10 +39,12 @@ pub fn outline(rect: Rect, reach: f32) -> Vec<Pos2> {
             let i = if from_above { STEPS - i } else { i };
             let angle = FRAC_PI_2 * i as f32 / STEPS as f32;
             let bend = |part: f32| part.clamp(0.0, 1.0).powf(2.0 / POWER) * reach;
-            out.push(middle + way * vec2(bend(angle.cos()), bend(angle.sin())));
+            let steep = |part: f32| part.clamp(0.0, 1.0).powf(2.0 - 2.0 / POWER);
+            let outwards = way * vec2(steep(angle.cos()), steep(angle.sin()));
+            let at = middle + way * vec2(bend(angle.cos()), bend(angle.sin()));
+            out.push((at, outwards.normalized()));
         }
     }
-    out.dedup_by(|a, b| a.distance(*b) < 0.01);
     out
 }
 

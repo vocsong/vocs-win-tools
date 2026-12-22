@@ -131,6 +131,9 @@ fn look(ui: &mut Ui, c: &mut Config) {
             }
         }
     });
+    row(ui, "Glass", "Shows what was behind the window when it opened.", |ui| {
+        switch(ui, &mut c.glass, "Glass");
+    });
     row(ui, "Size", "", |ui| {
         // Added from the right.
         if ui.button("+").clicked() {

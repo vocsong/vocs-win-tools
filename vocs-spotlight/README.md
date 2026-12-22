@@ -64,7 +64,7 @@ vsp --time report        # also how long it took
 
 On the developer's PC, with 2.1 million files and folders on four drives:
 
-- It opened within **20 ms** of pressing Win+Space.
+- It opened within **35 ms** of pressing Win+Space, or 20 ms with **Glass** switched off.
 - Searches took **2 to 18 ms**.
 - Reading all drives took **20 seconds**. That happens in the background, and a saved list is used until it's done.
 - It used no measurable processor time while waiting, and about **250 MB** of memory, a good part of it for the list of files.
@@ -79,6 +79,7 @@ On the developer's PC, with 2.1 million files and folders on four drives:
 - **Network and USB drives are left out.** So is what's in folders like `node_modules` and `.git`. You can change that list in Settings.
 - **What you type stays on your PC** unless you choose the web search or a web address, or type a network path such as `\\server\share\`, which asks that server what's there.
 - **Settings** and what you picked live in `%APPDATA%\vocs-spotlight`, the list of files in `%LOCALAPPDATA%\vocs-spotlight`. Set `VOCS_SPOTLIGHT_CONFIG` to keep them somewhere else.
+- **The glass** shows your screen as it was when the window opened, so a video behind it stands still. That picture stays in memory and is gone when the window closes. **Settings → Glass** switches it off.
 - **Themes:** the same seven dark and five light as vocs-taskmgr, and it can follow Windows.
 - **To remove it,** turn off **Start with Windows**, choose **Exit** on its icon in the notification area, then delete the file and both folders.
 

@@ -75,6 +75,8 @@ pub struct Config {
     /// Names of the themes for dark and for light.
     pub dark_theme: String,
     pub light_theme: String,
+    /// Lets what is behind the window shine through.
+    pub glass: bool,
     /// Multiplies the size of everything, on top of the Windows display scale.
     pub zoom: f32,
     pub web: Web,
@@ -91,6 +93,7 @@ impl Default for Config {
             theme: Theme::System,
             dark_theme: String::new(),
             light_theme: String::new(),
+            glass: true,
             zoom: 1.0,
             web: Web::Google,
             preview: false,

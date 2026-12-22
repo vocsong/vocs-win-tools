@@ -44,6 +44,29 @@ fn made_up() -> (Vec<KnownApp>, Index) {
     (apps, index)
 }
 
+/// A made-up desktop: a colourful picture, and pages with writing.
+fn desktop([width, height]: [usize; 2]) -> sys::images::Image {
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
+            let wave = (
+                (u * 7.0 + (v * 5.0).sin()).sin() * 0.5 + 0.5,
+                (v * 6.0 + u * 3.0).cos() * 0.5 + 0.5,
+            );
+            let mut color = [40.0 + 200.0 * wave.0, 70.0 + 110.0 * wave.1, 230.0 - 150.0 * u];
+            let page = |left: f32, right: f32, top: f32| u > left && u < right && v > top;
+            if page(0.55, 0.92, 0.25) || page(0.04, 0.2, 0.05) {
+                let written = y % 22 < 9 && (x / 9 + y / 22 * 7) % 11 > 2;
+                color = if written { [60.0; 3] } else { [246.0; 3] };
+            }
+            rgba.extend(color.map(|c| c as u8));
+            rgba.push(255);
+        }
+    }
+    sys::images::Image { size: [width, height], rgba }
+}
+
 struct Stage(Harness<'static, Option<App>>);
 
 impl Stage {
@@ -81,6 +104,15 @@ impl Stage {
                 ui.set_clip_rect(window);
                 // Stands in for the desktop, which shows around the window.
                 ui.painter().rect_filled(window, 0.0, egui::Color32::from_rgb(0x8f, 0xa3, 0xbf));
+                let desktop =
+                    ctx.data(|d| d.get_temp::<egui::TextureHandle>(Id::unique("desktop")));
+                if let Some(desktop) = desktop {
+                    let [w, h] = desktop.resolution();
+                    let size = vec2(w as f32, h as f32) / ctx.pixels_per_point();
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    let all = Rect::from_min_size(pos2(0.0, 0.0), size);
+                    ui.painter().image(desktop.id(), all, uv, egui::Color32::WHITE);
+                }
                 app.draw(ui);
             });
         };
@@ -512,6 +544,17 @@ fn settings_are_reached_and_left_with_the_keyboard() {
 }
 
 #[test]
+fn glass_can_be_switched_off() {
+    let mut stage = Stage::new(|_| {});
+    stage.press(CTRL, Key::Comma);
+    let switch = stage.0.get_by_role_and_label(Role::Switch, "Glass");
+    println!("the switch is at {:?}", switch.rect().center());
+    switch.click();
+    stage.settle();
+    assert!(!stage.app().config.glass);
+}
+
+#[test]
 fn icons_are_not_read_out_as_codes() {
     let mut stage = Stage::new(|c| c.preview = true);
     let icon = |c: char| ('\u{E000}'..='\u{F8FF}').contains(&c);
@@ -555,6 +598,14 @@ fn look() {
                 let c = &mut stage.app().config;
                 (c.dark_theme, c.light_theme) = (rest.into(), rest.into());
                 c.theme = if dark { Theme::Dark } else { Theme::Light };
+            }
+            "glass" => {
+                let image = desktop([1700, 1000]);
+                let ctx = stage.0.ctx.clone();
+                stage.app().glass = Some(Arc::new(Glass::new(&ctx, &image, pos2(0.0, 0.0))));
+                let pixels = egui::ColorImage::from_rgba_premultiplied(image.size, &image.rgba);
+                let texture = ctx.load_texture("desktop", pixels, Default::default());
+                ctx.data_mut(|d| d.insert_temp(Id::unique("desktop"), texture));
             }
             "type" => {
                 stage.type_text(rest);

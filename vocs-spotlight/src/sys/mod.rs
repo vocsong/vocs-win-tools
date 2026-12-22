@@ -6,6 +6,7 @@ pub mod images;
 pub mod launch;
 pub mod peek;
 pub mod registry;
+pub mod screen;
 pub mod walk;
 pub mod watch;
 pub mod winlist;

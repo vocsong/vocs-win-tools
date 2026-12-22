@@ -103,6 +103,15 @@ impl Window {
         false
     }
 
+    /// Where its upper left is on the screen.
+    pub fn origin(self) -> [i32; 2] {
+        let mut now = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.0, &mut now);
+        }
+        [now.left, now.top]
+    }
+
     pub fn is_in_front(self) -> bool {
         unsafe { GetForegroundWindow() == self.0 }
     }
@@ -172,7 +181,7 @@ fn area(monitor: HMONITOR) -> Option<Area> {
 }
 
 /// Centred, with its top a fifth down. Never larger than the screen, except for the shadow.
-fn place(screen: Area, width: i32, height: i32, around: i32) -> [i32; 4] {
+pub fn place(screen: Area, width: i32, height: i32, around: i32) -> [i32; 4] {
     let width = width.min(screen.width);
     let top = screen.top + screen.height / 5;
     let height = height.min(screen.top + screen.height - top);

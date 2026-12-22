@@ -1,0 +1,477 @@
+//! The real window contents, run off-screen on a made-up PC.
+
+use super::*;
+use crate::model::index::Index;
+use crate::model::index::tests::plant;
+use crate::model::query::KnownApp;
+use crate::model::usage::Usage;
+use crate::sys;
+use eframe::egui::accesskit::Role;
+use eframe::egui::{Event, OutputCommand, Vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_system_font_provider::SystemFontProvider;
+
+const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+
+fn made_up() -> (Vec<KnownApp>, Index) {
+    let app = |name: &str, id: &str| {
+        let app = sys::apps::App { name: name.into(), id: id.into(), path: None };
+        KnownApp::from(app)
+    };
+    let mut index = Index::default();
+    let home = std::env::var("USERPROFILE").unwrap();
+    for (path, age) in [
+        (r"~\Documents\Notes for the trip.txt", 2),
+        (r"~\Documents\Budget 2026.xlsx", 1),
+        (r"~\Documents\Budget 2025.xlsx", 380),
+        (r"~\Downloads\budget-template.pdf", 12),
+        (r"~\Pictures\Norway\northern lights.jpg", 90),
+        (r"D:\work\notes\release notes.md", 0),
+        (r"D:\work\notes\meeting notes.md", 5),
+        (r"D:\work\a project with a really long name\and\many\folders\in it\notes.docx", 40),
+        (r"D:\work\website\index.html", 30),
+    ] {
+        // Ages in this index count from a fixed day, which is close enough here.
+        plant(&mut index, &path.replace('~', &home), age);
+    }
+    let apps = vec![
+        app("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+        app("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+        app("File Explorer", "Microsoft.Windows.Explorer"),
+        app("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App"),
+    ];
+    (apps, index)
+}
+
+struct Stage(Harness<'static, Option<App>>);
+
+impl Stage {
+    fn new(edit: impl FnOnce(&mut Config) + 'static) -> Self {
+        Self::with(edit, |ctx, wake| {
+            let (apps, index) = made_up();
+            let _ = ctx;
+            Engine::still(apps, index, Usage::default(), wake)
+        })
+    }
+
+    fn with(
+        edit: impl FnOnce(&mut Config) + 'static,
+        engine: impl FnOnce(&egui::Context, Wake) -> Engine + 'static,
+    ) -> Self {
+        let mut make = Some((edit, engine));
+        let run = move |ui: &mut Ui, app: &mut Option<App>| {
+            let ctx = ui.ctx().clone();
+            let app = app.get_or_insert_with(|| {
+                let (edit, engine) = make.take().expect("made once");
+                let mut config = Config { theme: Theme::Dark, ..Config::default() };
+                edit(&mut config);
+                let wake: Wake = {
+                    let ctx = ctx.clone();
+                    Arc::new(move || ctx.request_repaint())
+                };
+                let engine = engine(&ctx, wake.clone());
+                let mut app = App::with_engine(&ctx, engine, config, None, wake);
+                app.show(&ctx);
+                app
+            });
+            app.step(&ctx);
+            let window = ctx.viewport_rect();
+            ui.scope_builder(UiBuilder::new().max_rect(window), |ui| {
+                ui.set_clip_rect(window);
+                app.draw(ui);
+            });
+        };
+        let harness = Harness::builder()
+            .with_size(vec2(size::WIDTH, size::BAR))
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(60)
+            .with_context_setup(|ctx| {
+                theme::install(ctx);
+                ctx.add_font_provider(Arc::new(SystemFontProvider::new()));
+            })
+            .build_ui_state(run, None);
+        let mut stage = Self(harness);
+        stage.settle();
+        stage
+    }
+
+    /// Also gives the window the size it wants, as the real one does.
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            self.0.run_ok();
+            let size: Vec2 = self.app().wanted_size();
+            self.0.set_size(size);
+        }
+        self.0.run_ok();
+    }
+
+    fn app(&mut self) -> &mut App {
+        self.0.state_mut().as_mut().expect("made in the first frame")
+    }
+
+    fn press(&mut self, modifiers: Modifiers, key: Key) {
+        self.0.key_press_modifiers(modifiers, key);
+        self.settle();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.0.event(Event::Text(text.to_owned()));
+        self.settle();
+    }
+
+    /// What the rows say to a screen reader, from top to bottom.
+    fn rows(&self) -> Vec<String> {
+        let mut rows: Vec<(f32, String)> = self
+            .0
+            .query_all_by_role(Role::ListBoxOption)
+            .map(|n| (n.rect().top(), n.accesskit_node().label().unwrap_or_default()))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, text)| text).collect()
+    }
+
+    fn selected(&mut self) -> String {
+        let app = self.app();
+        app.hit().map(|h| h.title.clone()).unwrap_or_default()
+    }
+
+    /// What it tried to start. Nothing ever is started from here.
+    fn opened(&mut self) -> String {
+        self.app().problem.clone().unwrap_or_default()
+    }
+
+    /// Everything copied while `act` is worked off.
+    fn copied(&mut self, act: impl FnOnce(&mut Harness<'static, Option<App>>)) -> Vec<String> {
+        act(&mut self.0);
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            self.0.step();
+            out.extend(self.0.output().platform_output.commands.iter().filter_map(|c| match c {
+                OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            }));
+        }
+        out
+    }
+}
+
+#[test]
+fn starts_as_one_line_and_grows_with_what_is_found() {
+    let mut stage = Stage::new(|_| {});
+    assert_eq!(stage.app().wanted_size(), vec2(size::WIDTH, size::BAR));
+    stage.type_text("notep");
+    assert_eq!(stage.rows()[0], "Notepad, App");
+    let one = stage.app().wanted_size().y;
+    stage.press(Modifiers::NONE, Key::Backspace);
+    assert!(stage.app().wanted_size().y > one, "more is found");
+    stage.press(Modifiers::NONE, Key::Escape);
+    assert_eq!(stage.app().text, "");
+    assert_eq!(stage.app().wanted_size(), vec2(size::WIDTH, size::BAR));
+    assert!(stage.app().open);
+    stage.press(Modifiers::NONE, Key::Escape);
+    assert!(!stage.app().open);
+}
+
+#[test]
+fn the_best_one_is_never_scrolled_away() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("n");
+    assert!(stage.app().shown.hits.len() > size::ROWS, "enough to scroll");
+    let first = stage.selected();
+    assert!(stage.rows()[0].starts_with(&first), "{:?}", stage.rows());
+    for _ in 0..size::ROWS {
+        stage.press(Modifiers::NONE, Key::ArrowDown);
+    }
+    let last = stage.selected();
+    assert!(stage.rows().iter().any(|r| r.starts_with(&last)), "{last} in {:?}", stage.rows());
+    stage.type_text("o");
+    let first = stage.selected();
+    assert!(stage.rows()[0].starts_with(&first), "back at the top");
+}
+
+#[test]
+fn enter_opens_what_is_selected() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("budget");
+    assert_eq!(stage.selected(), "Budget 2026.xlsx");
+    stage.press(Modifiers::NONE, Key::ArrowDown);
+    let second = stage.selected();
+    assert_ne!(second, "Budget 2026.xlsx");
+    stage.press(Modifiers::NONE, Key::ArrowUp);
+    stage.press(Modifiers::NONE, Key::ArrowUp);
+    assert!(stage.selected().starts_with("Search the web"), "round to the end");
+    stage.press(Modifiers::NONE, Key::ArrowDown);
+    stage.press(Modifiers::NONE, Key::ArrowDown);
+    stage.press(Modifiers::NONE, Key::Enter);
+    assert!(stage.opened().contains(&second), "{}", stage.opened());
+}
+
+#[test]
+fn what_was_picked_comes_first_the_next_time() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("no");
+    assert_eq!(stage.selected(), "Notepad");
+    let hits = stage.app().shown.clone();
+    let at = hits.hits.iter().position(|h| h.title == "meeting notes.md").unwrap();
+    for _ in 0..at {
+        stage.press(Modifiers::NONE, Key::ArrowDown);
+    }
+    stage.press(Modifiers::NONE, Key::Enter);
+    stage.press(Modifiers::NONE, Key::Escape);
+    stage.type_text("no");
+    assert_eq!(stage.selected(), "meeting notes.md");
+}
+
+#[test]
+fn an_answer_is_copied() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("1500 * 2");
+    assert_eq!(stage.rows()[0], "3,000, = 1500 * 2, Copy");
+    // Pressing and releasing take a frame each, and only what the last one copied can be seen.
+    let copied = stage.copied(|s| {
+        s.event(Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+    });
+    assert_eq!(copied, ["3000"]);
+    assert!(!stage.app().open);
+}
+
+#[test]
+fn copying_takes_the_path_unless_text_is_marked() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("release");
+    let copied = stage.copied(|s| s.event(Event::Copy));
+    assert_eq!(copied, [r"D:\work\notes\release notes.md"]);
+
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("release");
+    stage.press(CTRL, Key::A);
+    let copied = stage.copied(|s| s.event(Event::Copy));
+    assert_eq!(copied, ["release"]);
+}
+
+#[test]
+fn shutting_down_takes_two_enters() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("shut down");
+    stage.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((stage.app().armed, stage.opened().as_str()), (Some(Command::ShutDown), ""));
+    // Anything else calls it off.
+    stage.press(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(stage.app().armed, None);
+    stage.press(Modifiers::NONE, Key::ArrowUp);
+    stage.press(Modifiers::NONE, Key::Enter);
+    stage.press(Modifiers::NONE, Key::Escape);
+    assert_eq!((stage.app().armed, stage.app().text.as_str()), (None, "shut down"));
+    stage.press(Modifiers::NONE, Key::Enter);
+    stage.press(Modifiers::NONE, Key::Enter);
+    assert!(stage.opened().contains("ShutDown"));
+}
+
+#[test]
+fn enter_waits_for_the_answer_to_what_was_typed() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("paint");
+    let app = stage.app();
+    // As if the search for the last letter were still running.
+    app.asked.text = "notep".into();
+    stage.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((stage.app().waiting, stage.opened().as_str()), (Some(How::Open), ""));
+    let asked = stage.app().asked.clone();
+    stage.app().engine.ask(asked);
+    stage.settle();
+    assert!(stage.opened().contains("Notepad"), "{}", stage.opened());
+}
+
+#[test]
+fn keys_pressed_in_the_same_frame_count_in_order() {
+    let down = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("budget");
+    let second = stage.app().shown.hits[1].title.clone();
+    stage.0.input_mut().events.extend([down(Key::ArrowDown), down(Key::Enter)]);
+    stage.settle();
+    assert!(stage.opened().contains(&second), "{}", stage.opened());
+
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("pain");
+    stage.0.input_mut().events.extend([Event::Text(" 3*4".into()), down(Key::Enter)]);
+    stage.settle();
+    assert!(
+        stage.opened().contains("pain+3%2A4"),
+        "opened what was there before: {}",
+        stage.opened()
+    );
+}
+
+#[test]
+fn nothing_typed_after_closing_counts() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("notepad");
+    stage.app().close(false);
+    stage.settle();
+    stage.type_text("x");
+    stage.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((stage.app().text.clone(), stage.opened()), ("notepad".into(), String::new()));
+    let ctx = stage.0.ctx.clone();
+    stage.app().show(&ctx);
+    stage.settle();
+    stage.type_text("paint");
+    assert_eq!(stage.app().text, "paint", "replaces what was there, and has the keyboard again");
+}
+
+#[test]
+fn tab_narrows_the_search() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("no");
+    stage.press(Modifiers::NONE, Key::Tab);
+    assert_eq!((stage.app().scope, stage.rows()), (Scope::Apps, vec!["Notepad, App".to_owned()]));
+    stage.press(Modifiers::NONE, Key::Tab);
+    assert!(stage.rows().iter().all(|r| r.ends_with(", File")), "{:?}", stage.rows());
+    stage.press(Modifiers::SHIFT, Key::Tab);
+    stage.press(Modifiers::SHIFT, Key::Tab);
+    assert_eq!(stage.app().scope, Scope::All);
+}
+
+#[test]
+fn tab_completes_a_path() {
+    let root = std::env::temp_dir().join(format!("vsp-tab-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("holiday photos")).unwrap();
+    std::fs::write(root.join(r"holiday photos\beach.txt"), "sand").unwrap();
+    let root_text = root.to_string_lossy().into_owned();
+    let mut stage = Stage::new(|_| {});
+    stage.type_text(&format!("{root_text}\\hol"));
+    stage.press(Modifiers::NONE, Key::Tab);
+    assert_eq!(stage.app().text, format!("{root_text}\\holiday photos\\"));
+    stage.press(Modifiers::NONE, Key::Tab);
+    assert_eq!(stage.app().text, format!("{root_text}\\holiday photos\\beach.txt"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn arrows_move_the_cursor_until_the_end_and_then_open_the_preview() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("notes");
+    stage.press(Modifiers::NONE, Key::ArrowLeft);
+    stage.press(Modifiers::NONE, Key::ArrowRight);
+    assert!(!stage.app().config.preview, "only moved the cursor");
+    stage.press(Modifiers::NONE, Key::ArrowRight);
+    assert!(stage.app().config.preview);
+    assert_eq!(stage.app().wanted_size().x, size::WIDTH + size::PREVIEW);
+    stage.press(Modifiers::NONE, Key::ArrowLeft);
+    assert!(!stage.app().config.preview);
+}
+
+#[test]
+fn down_shows_what_is_used_most() {
+    let mut stage = Stage::new(|_| {});
+    stage.app().engine.picked("app:Microsoft.Windows.Explorer".into(), "e");
+    stage.app().ask();
+    stage.settle();
+    assert_eq!(stage.rows(), [""; 0]);
+    stage.press(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(stage.rows(), ["File Explorer, App"]);
+    stage.press(Modifiers::NONE, Key::ArrowUp);
+    assert_eq!(stage.rows(), [""; 0]);
+}
+
+#[test]
+fn settings_are_reached_and_left_with_the_keyboard() {
+    let mut stage = Stage::new(|_| {});
+    stage.press(CTRL, Key::Comma);
+    assert_eq!(stage.app().page, Page::Settings);
+    stage.0.get_by_label("Nord").click();
+    stage.settle();
+    assert_eq!(stage.app().config.dark_theme, "Nord");
+    stage.press(Modifiers::NONE, Key::Escape);
+    assert_eq!(stage.app().page, Page::Search);
+    stage.type_text("pai");
+    assert_eq!(stage.selected(), "Paint", "typing works at once");
+}
+
+#[test]
+fn icons_are_not_read_out_as_codes() {
+    let mut stage = Stage::new(|c| c.preview = true);
+    let icon = |c: char| ('\u{E000}'..='\u{F8FF}').contains(&c);
+    for page in [Page::Search, Page::Settings] {
+        stage.app().page = page;
+        stage.settle();
+        let named = stage.0.query_all_by(|n| {
+            n.role() != Role::Label && n.label().is_some_and(|l| l.contains(icon))
+        });
+        assert_eq!(named.count(), 0, "{page:?}");
+    }
+}
+
+/// Runs the window off-screen, step by step, and saves pictures:
+///
+/// ```text
+/// set VSP_LOOK=type notes; shot notes; key ArrowRight; wait 1; shot preview
+/// cargo test --lib look -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "draws pictures to look at"]
+fn look() {
+    let script = std::env::var("VSP_LOOK").expect("VSP_LOOK says what to do");
+    let folder = std::env::var_os("VSP_LOOK_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let mut stage = Stage::new(|_| {});
+    stage.0.set_pixels_per_point(1.5);
+    for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
+        match verb {
+            "real" => {
+                let engine = |_: &egui::Context, wake: Wake| {
+                    let engine = Engine::start(&Config::default(), true, wake);
+                    engine.refresh_now();
+                    engine
+                };
+                stage = Stage::with(|_| {}, engine);
+                stage.0.set_pixels_per_point(1.5);
+            }
+            "theme" => {
+                let dark = theme::ALL.iter().find(|t| t.name == rest).expect("a theme").dark;
+                let c = &mut stage.app().config;
+                (c.dark_theme, c.light_theme) = (rest.into(), rest.into());
+                c.theme = if dark { Theme::Dark } else { Theme::Light };
+            }
+            "type" => {
+                stage.type_text(rest);
+            }
+            "key" => {
+                let (modifiers, key) = match rest.split_once('+') {
+                    Some(("ctrl", key)) => (CTRL, key),
+                    Some(("shift", key)) => (Modifiers::SHIFT, key),
+                    _ => (Modifiers::NONE, rest),
+                };
+                stage.press(modifiers, Key::from_name(key).expect("a key"));
+            }
+            "wait" => {
+                let until = Instant::now() + Duration::from_secs_f32(rest.parse().unwrap());
+                while Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(30));
+                    stage.0.step();
+                }
+            }
+            "shot" => {
+                let path = folder.join(format!("{rest}.png"));
+                stage.settle();
+                stage.0.render().expect("can be drawn").save(&path).expect("saved");
+                println!("{}", path.display());
+            }
+            _ => panic!("{verb} is not a step"),
+        }
+        stage.settle();
+    }
+}

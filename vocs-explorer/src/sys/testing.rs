@@ -25,6 +25,24 @@ impl Scratch {
         std::fs::write(&path, contents).unwrap();
         path
     }
+
+    /// Like a photo that iCloud or OneDrive has not downloaded: a size, but nothing on the disk.
+    pub fn in_the_cloud(&self, name: &str, size: u64) -> PathBuf {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        let path = self.file(name, b"");
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let handle = HANDLE(file.as_raw_handle());
+        unsafe { DeviceIoControl(handle, FSCTL_SET_SPARSE, None, 0, None, 0, None, None) }.unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+        let wide = super::Wide::new(&path);
+        unsafe { SetFileAttributesW(wide.as_pcwstr(), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+        path
+    }
 }
 
 impl Drop for Scratch {

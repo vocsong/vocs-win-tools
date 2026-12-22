@@ -156,21 +156,69 @@ fn has_text(path: &Path, lower: &str) -> bool {
     }
 }
 
+/// Where the contents of files are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Weight {
+    /// What they take up on this PC.
+    pub disk: u64,
+    /// What they would take up on top of that if they were downloaded.
+    pub cloud: u64,
+}
+
+impl Weight {
+    fn of(e: &Entry) -> Self {
+        let cloud = if e.is_offline() { e.size.saturating_sub(e.disk) } else { 0 };
+        Self { disk: e.disk, cloud }
+    }
+}
+
+/// A listing, with the truth about files that seem to take up nothing. Either that is so, or
+/// Windows has packed them. Few are like that, so there is time to ask about each.
+fn weighed(folder: &Path, cancel: &Cancel) -> std::io::Result<Vec<Entry>> {
+    let mut entries = list::read(folder)?;
+    let unclear = |e: &&mut Entry| !e.is_folder() && !e.is_offline() && e.disk == 0 && e.size > 0;
+    for e in entries.iter_mut().filter(unclear) {
+        if cancel.is_cancelled() {
+            break;
+        }
+        e.disk = list::on_disk(&e.path(folder)).unwrap_or(0);
+    }
+    Ok(entries)
+}
+
+#[derive(Default)]
+struct Scale {
+    disk: AtomicU64,
+    cloud: AtomicU64,
+}
+
+impl Scale {
+    fn add(&self, w: Weight) {
+        self.disk.fetch_add(w.disk, Relaxed);
+        self.cloud.fetch_add(w.cloud, Relaxed);
+    }
+
+    fn read(&self) -> Weight {
+        Weight { disk: self.disk.load(Relaxed), cloud: self.cloud.load(Relaxed) }
+    }
+}
+
 /// What a folder holds, added up while someone watches.
 #[derive(Clone, Debug, Default)]
 pub struct Measured {
-    pub size: u64,
+    pub weight: Weight,
     pub files: u64,
     pub folders: u64,
-    /// The direct children, largest first.
-    pub children: Vec<(Entry, u64)>,
+    /// The direct children. Those that take up the most on this PC come first.
+    pub children: Vec<(Entry, Weight)>,
+    /// What each kind takes up on this PC.
     pub kinds: Vec<(Kind, u64)>,
     pub done: bool,
 }
 
 #[derive(Default)]
 struct Sums {
-    size: AtomicU64,
+    weight: Scale,
     files: AtomicU64,
     folders: AtomicU64,
     kinds: Mutex<HashMap<Kind, u64>>,
@@ -178,24 +226,24 @@ struct Sums {
 
 /// Tells `out` about the state of things a few times a second, and once at the end.
 pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
-    let Ok(entries) = list::read(root) else {
+    let Ok(entries) = weighed(root, cancel) else {
         out(Measured { done: true, ..Measured::default() });
         return;
     };
     let sums = Sums::default();
-    let children: Vec<(Entry, AtomicU64)> =
-        entries.into_iter().map(|e| (e, AtomicU64::new(0))).collect();
+    let children: Vec<(Entry, Scale)> =
+        entries.into_iter().map(|e| (e, Scale::default())).collect();
     let told = Mutex::new(Instant::now());
     let report = |done: bool| {
-        let mut list: Vec<(Entry, u64)> =
-            children.iter().map(|(e, n)| (e.clone(), n.load(Relaxed))).collect();
+        let mut list: Vec<(Entry, Weight)> =
+            children.iter().map(|(e, w)| (e.clone(), w.read())).collect();
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
         list.truncate(200);
         let mut kinds: Vec<(Kind, u64)> =
             sums.kinds.lock().unwrap().iter().map(|(k, n)| (*k, *n)).collect();
         kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         out(Measured {
-            size: sums.size.load(Relaxed),
+            weight: sums.weight.read(),
             files: sums.files.load(Relaxed),
             folders: sums.folders.load(Relaxed),
             children: list,
@@ -212,19 +260,21 @@ pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
             *last = Instant::now();
         }
     };
-    let add = |list: &[Entry], own: Option<&AtomicU64>| {
+    let add = |list: &[Entry], own: Option<&Scale>| {
         let mut kinds: HashMap<Kind, u64> = HashMap::new();
-        let (mut size, mut files) = (0, 0);
+        let (mut sum, mut files) = (Weight::default(), 0);
         for e in list.iter().filter(|e| !e.is_folder()) {
-            size += e.size;
+            let w = Weight::of(e);
+            sum.disk += w.disk;
+            sum.cloud += w.cloud;
             files += 1;
-            *kinds.entry(e.kind).or_default() += e.size;
+            *kinds.entry(e.kind).or_default() += w.disk;
         }
-        sums.size.fetch_add(size, Relaxed);
+        sums.weight.add(sum);
         sums.files.fetch_add(files, Relaxed);
         sums.folders.fetch_add(list.len() as u64 - files, Relaxed);
         if let Some(own) = own {
-            own.fetch_add(size, Relaxed);
+            own.add(sum);
         }
         let mut all = sums.kinds.lock().unwrap();
         for (kind, n) in kinds {
@@ -240,8 +290,8 @@ pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
                 let path = root.join(&*e.name);
                 let work = &work;
                 scope.spawn(move |scope| work.folder(scope, path, own));
-            } else {
-                own.store(e.size, Relaxed);
+            } else if !e.is_folder() {
+                own.add(Weight::of(e));
             }
         }
     });
@@ -252,16 +302,16 @@ pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
 
 struct Below<'a> {
     cancel: &'a Cancel,
-    add: &'a (dyn Fn(&[Entry], Option<&AtomicU64>) + Sync),
+    add: &'a (dyn Fn(&[Entry], Option<&Scale>) + Sync),
     tick: &'a (dyn Fn() + Sync),
 }
 
 impl Below<'_> {
-    fn folder<'s>(&'s self, scope: &Scope<'s>, path: PathBuf, own: &'s AtomicU64) {
+    fn folder<'s>(&'s self, scope: &Scope<'s>, path: PathBuf, own: &'s Scale) {
         if self.cancel.is_cancelled() {
             return;
         }
-        let Ok(entries) = list::read(&path) else { return };
+        let Ok(entries) = weighed(&path, self.cancel) else { return };
         (self.add)(&entries, Some(own));
         (self.tick)();
         for e in entries.iter().filter(|e| e.is_folder() && !e.link) {
@@ -321,17 +371,52 @@ mod tests {
 
     #[test]
     fn adds_up_every_folder() {
+        // In whole blocks of the disk, so that what they take up is their size.
+        const K: u64 = 1024;
         let s = Scratch::new("sizes");
-        s.file("small.txt", &[0; 10]);
-        s.file(r"big\x.png", &[0; 1000]);
-        s.file(r"big\deep\y.png", &[0; 500]);
+        s.file("small.txt", &[7; 64 << 10]);
+        s.file(r"big\x.png", &[7; 256 << 10]);
+        s.file(r"big\deep\y.png", &[7; 128 << 10]);
+        let m = measured(s.path());
+        assert_eq!((m.weight.disk, m.weight.cloud), (448 * K, 0));
+        assert_eq!((m.files, m.folders, m.done), (3, 2, true));
+        let children: Vec<_> = m.children.iter().map(|(e, w)| (&*e.name, w.disk)).collect();
+        assert_eq!(children, [("big", 384 * K), ("small.txt", 64 * K)]);
+        assert_eq!(m.kinds, [(Kind::Picture, 384 * K), (Kind::Text, 64 * K)]);
+    }
+
+    fn measured(root: &Path) -> Measured {
         let last = Mutex::new(Measured::default());
-        measure(s.path(), &Cancel::default(), |m| *last.lock().unwrap() = m);
-        let m = last.into_inner().unwrap();
-        assert_eq!((m.size, m.files, m.folders, m.done), (1510, 3, 2, true));
-        let children: Vec<_> = m.children.iter().map(|(e, n)| (&*e.name, *n)).collect();
-        assert_eq!(children, [("big", 1500), ("small.txt", 10)]);
-        assert_eq!(m.kinds, [(Kind::Picture, 1500), (Kind::Text, 10)]);
+        measure(root, &Cancel::default(), |m| *last.lock().unwrap() = m);
+        last.into_inner().unwrap()
+    }
+
+    #[test]
+    fn the_cloud_is_added_up_by_itself() {
+        let s = Scratch::new("clouds");
+        s.file(r"mixed\here.png", &[7; 64 << 10]);
+        s.in_the_cloud(r"mixed\deep\away.mov", 9 << 20);
+        s.in_the_cloud("top.mov", 5 << 20);
+        let m = measured(s.path());
+        assert_eq!(m.weight, Weight { disk: 64 << 10, cloud: 14 << 20 });
+        let children: Vec<_> = m.children.iter().map(|(e, w)| (&*e.name, *w)).collect();
+        let mixed = Weight { disk: 64 << 10, cloud: 9 << 20 };
+        assert_eq!(children, [("mixed", mixed), ("top.mov", Weight { disk: 0, cloud: 5 << 20 })]);
+        assert_eq!(m.kinds[0], (Kind::Picture, 64 << 10), "{:?}", m.kinds);
+    }
+
+    #[test]
+    fn packed_files_still_take_up_something() {
+        let s = Scratch::new("packed");
+        let path = s.file("packed.txt", &b"hello world ".repeat(100_000));
+        let packed = std::process::Command::new("compact")
+            .args(["/c", "/exe:xpress4k"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(packed.status.success());
+        let w = measured(s.path()).weight;
+        assert!(w.disk > 0 && w.disk < 600_000 && w.cloud == 0, "{w:?}");
     }
 
     #[test]

@@ -155,6 +155,8 @@ pub struct Entry {
     pub link: bool,
     pub attributes: u32,
     pub size: u64,
+    /// How much of it a listing says is on the disk. 0 if it did not come from a listing.
+    pub disk: u64,
     /// As Windows counts it: 100 ns steps since 1601.
     pub modified: i64,
     pub created: i64,
@@ -172,6 +174,7 @@ impl Entry {
             link: false,
             attributes,
             size: 0,
+            disk: 0,
             modified: 0,
             created: 0,
             below: None,

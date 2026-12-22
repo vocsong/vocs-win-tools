@@ -24,7 +24,7 @@ There's no download yet. [Build it from source](#build-from-source), then double
 | Archives | What's inside: zip, 7z, rar, tar, cab, iso and others Windows can read |
 | 3D models | STL, OBJ, PLY, 3MF and GLB. Drag to turn them |
 | Fonts and programs | A sample of the font. Version, company and processor of a program |
-| Folders | What takes up the space |
+| Folders | What takes up the space on this PC, and how much more is only in the cloud |
 | Anything else | The raw bytes |
 
 Looking at a file never runs it, changes it, downloads it or uses the network. Files that are only in the cloud stay there until you open them.

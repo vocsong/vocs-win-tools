@@ -93,7 +93,7 @@ fn general(app: &mut App, ui: &mut Ui) {
     if let Some(problem) = &app.settings.problem {
         ui.label(RichText::new(problem).color(p.critical));
     }
-    let text = "Only when you choose it. Nothing you type is sent anywhere by itself.";
+    let text = "Only when you choose it. Until then, it sees nothing of what you type.";
     row(ui, "Search the web with", text, |ui| {
         let options = [Web::Google, Web::Bing, Web::DuckDuckGo];
         if segmented(ui, &mut app.config.web, &options.map(|w| (w, w.name(), ""))) {

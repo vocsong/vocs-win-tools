@@ -1,0 +1,84 @@
+[package]
+name = "vocs-spotlight"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Win+Space, type, Enter: finds apps, files, windows and settings"
+publish = false
+default-run = "vocs-spotlight"
+
+[lib]
+name = "spotlight"
+path = "src/lib.rs"
+
+# The desktop app.
+[[bin]]
+name = "vocs-spotlight"
+path = "src/main.rs"
+
+# The same search for terminals and scripts.
+[[bin]]
+name = "vsp"
+path = "src/bin/vsp.rs"
+
+[dependencies]
+# The same set-up as vocs-taskmgr, where glow measured fastest and smallest.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "system_fonts",
+] }
+# To reach the native window. Same version eframe uses.
+raw-window-handle = "0.6.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Same version eframe already pulls in, so it is compiled once.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Runs the real window's contents without a window, for tests.
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot"] }
+# The fonts eframe adds in the real app.
+egui_system_font_provider = "0.38.1"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

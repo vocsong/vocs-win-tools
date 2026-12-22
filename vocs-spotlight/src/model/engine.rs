@@ -45,6 +45,8 @@ struct Shared {
     apps: RwLock<Vec<KnownApp>>,
     windows: RwLock<Vec<winlist::WindowInfo>>,
     looked: Mutex<Option<Instant>>,
+    /// Goes up when other apps or windows are known.
+    seen: AtomicU64,
     files: Arc<Files>,
     usage: Mutex<Usage>,
     usage_path: Option<PathBuf>,
@@ -86,6 +88,7 @@ impl Engine {
                 apps: RwLock::default(),
                 windows: RwLock::default(),
                 looked: Mutex::default(),
+                seen: AtomicU64::new(0),
                 files,
                 usage: Mutex::new(usage),
                 usage_path,
@@ -114,12 +117,23 @@ impl Engine {
         answer
     }
 
+    /// As if a file had been noticed, for tests.
+    #[cfg(test)]
+    pub fn plant(&self, change: impl FnOnce(&mut Index)) {
+        self.shared.files.change(change);
+    }
+
     pub fn answer(&self) -> Arc<Answer> {
         self.shared.answer.lock().unwrap().clone()
     }
 
     pub fn status(&self) -> Status {
         self.shared.files.status()
+    }
+
+    /// Another number whenever the same question may have another answer.
+    pub fn revision(&self) -> u64 {
+        self.shared.files.revision() + self.shared.seen.load(Relaxed)
     }
 
     pub fn is_empty_handed(&self) -> bool {
@@ -133,7 +147,13 @@ impl Engine {
         }
         let shared = self.shared.clone();
         let _ = std::thread::Builder::new().name("look around".into()).spawn(move || {
-            *shared.windows.write().unwrap() = winlist::app_windows();
+            let windows = winlist::app_windows();
+            let new = *shared.windows.read().unwrap() != windows;
+            if new {
+                *shared.windows.write().unwrap() = windows;
+                shared.seen.fetch_add(1, Relaxed);
+                (shared.wake)();
+            }
             shared.look_for_apps();
         });
     }
@@ -237,6 +257,7 @@ impl Shared {
         }
         *looked = Some(Instant::now());
         *self.apps.write().unwrap() = found.into_iter().map(KnownApp::from).collect();
+        self.seen.fetch_add(1, Relaxed);
         (self.wake)();
     }
 }

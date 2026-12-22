@@ -61,8 +61,11 @@ pub fn show_in_folder(path: &str) -> Done {
     Command::new("explorer.exe").raw_arg(select).spawn().map(drop).map_err(|e| e.to_string())
 }
 
-/// Runs a line in a terminal that stays open.
-pub fn run(line: &str) -> Done {
+/// Runs a line in a terminal that stays open. Needs `Com`.
+pub fn run(line: &str, as_admin: bool) -> Done {
+    if as_admin {
+        return open("cmd.exe", Some(&format!("/k {line}")), true);
+    }
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);

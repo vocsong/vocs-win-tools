@@ -5,7 +5,7 @@ use super::index::{Index, Item, TOP};
 use crate::sys::{self, walk, watch};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -14,6 +14,9 @@ use watch::Change;
 /// Changes are collected for this long, because they seldom come alone.
 const GATHER: Duration = Duration::from_millis(1200);
 const SAVE_EVERY: Duration = Duration::from_secs(600);
+/// Files that are changed in place are not reported, because that happens all the time. Reading
+/// everything again now and then keeps their dates right.
+const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// A drive that is too busy to follow is not read again and again.
 const RESCAN_EVERY: Duration = Duration::from_secs(600);
 
@@ -75,6 +78,8 @@ pub struct Files {
     index: RwLock<Index>,
     /// How many there are, for the window, which must never wait for the index.
     count: AtomicUsize,
+    /// Goes up with every change.
+    revision: AtomicU64,
     /// Nothing was known before the scan that runs now.
     first: AtomicBool,
     /// Entries found so far by the scan that runs now.
@@ -114,8 +119,25 @@ impl Files {
         let files = Arc::new(Self::default());
         let (to, asks) = channel();
         *files.asks.lock().unwrap() = Some(to.clone());
-        let mut keeper = Keeper { files: files.clone(), skip, saved, changed, asks, dirty: false };
-        let _ = std::thread::Builder::new().name("files".into()).spawn(move || keeper.run(to));
+        let (changes, reported) = channel();
+        let mut keeper = Keeper {
+            files: files.clone(),
+            skip,
+            saved,
+            changed,
+            asks,
+            dirty: false,
+            watched: HashSet::new(),
+            changes,
+        };
+        let _ = std::thread::Builder::new().name("changes".into()).spawn(move || {
+            while let Ok(change) = reported.recv() {
+                if to.send(Ask::Change(change)).is_err() {
+                    break;
+                }
+            }
+        });
+        let _ = std::thread::Builder::new().name("files".into()).spawn(move || keeper.run());
         files
     }
 
@@ -126,6 +148,16 @@ impl Files {
     pub fn status(&self) -> Status {
         let scanning = self.scanning.load(Relaxed).then(|| self.scanned.load(Relaxed));
         Status { count: self.count.load(Relaxed), scanning, first: self.first.load(Relaxed) }
+    }
+
+    #[cfg(test)]
+    pub fn change(&self, change: impl FnOnce(&mut Index)) {
+        change(&mut self.index.write().unwrap());
+        self.revision.fetch_add(1, Relaxed);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Relaxed)
     }
 
     fn ask(&self, what: Ask) -> bool {
@@ -153,42 +185,43 @@ struct Keeper {
     asks: Receiver<Ask>,
     /// Newer than what is on disk.
     dirty: bool,
+    /// Drives whose changes are reported.
+    watched: HashSet<String>,
+    changes: Sender<Change>,
 }
 
 impl Keeper {
     /// The index is another one now.
     fn tell(&self) {
         self.files.count.store(self.files.read(Index::len), Relaxed);
+        self.files.revision.fetch_add(1, Relaxed);
         (self.changed)();
     }
 
-    fn run(&mut self, to: Sender<Ask>) {
+    fn run(&mut self) {
         sys::stay_behind();
         let old = self.saved.as_ref().and_then(|p| std::fs::read(p).ok());
         if let Some(index) = old.and_then(|data| Index::from_bytes(&data)) {
             *self.files.index.write().unwrap() = index;
             self.tell();
         }
-        // Before the scan, so nothing that happens meanwhile is missed.
-        let (changes_to, changes) = channel();
-        for drive in walk::drives() {
-            watch::watch(drive, changes_to.clone());
-        }
-        drop(changes_to);
-        let _ = std::thread::Builder::new().name("changes".into()).spawn(move || {
-            while let Ok(change) = changes.recv() {
-                if to.send(Ask::Change(change)).is_err() {
-                    break;
-                }
-            }
-        });
         self.scan();
         self.save();
         self.follow();
     }
 
+    fn watch_new_drives(&mut self) {
+        for drive in walk::drives() {
+            if self.watched.insert(drive.clone()) {
+                watch::watch(drive, self.changes.clone());
+            }
+        }
+    }
+
     /// Reads all drives. What was known before stays in use until that is done.
     fn scan(&mut self) {
+        // Before reading them, so nothing that happens meanwhile is missed.
+        self.watch_new_drives();
         let files = &self.files;
         files.scanned.store(0, Relaxed);
         let first = files.read(Index::is_empty);
@@ -245,6 +278,9 @@ impl Keeper {
                     }
                 }
                 Ok(Ask::Change(Change::Lost(_))) => lost = true,
+                Ok(Ask::Change(Change::Ended(drive))) => {
+                    self.watched.remove(&drive);
+                }
                 Ok(Ask::Rescan(skip)) => {
                     self.skip = skip;
                     lost = true;
@@ -276,6 +312,8 @@ impl Keeper {
             if now >= saved + SAVE_EVERY {
                 self.save();
                 saved = now;
+                let new = walk::drives().iter().any(|d| !self.watched.contains(d));
+                lost |= new || now >= scanned + REFRESH_EVERY;
             }
         }
     }
@@ -384,6 +422,10 @@ fn update(index: &RwLock<Index>, folders: &HashSet<String>, skip: &Skip) -> bool
             index.set_time(id, time);
         }
         for (parent, path, item) in new {
+            // Its folder may have gone in the same moment.
+            if index.is_gone(parent) {
+                continue;
+            }
             let Some(id) = index.add(parent, item) else { break };
             if item.dir && !item.link && !skip.stays_out(path, &item.name) {
                 inner.push((id, format!("{path}\\{}", item.name)));
@@ -499,6 +541,21 @@ mod tests {
         assert!(!plot.update("a"), "cannot be read any more");
         assert!(plot.update(""));
         assert!(!plot.has("new.txt"));
+    }
+
+    #[test]
+    fn nothing_is_added_to_a_folder_that_goes_at_the_same_time() {
+        let plot = Plot::new("both");
+        plot.write(r"a\b\old.txt");
+        plot.scan();
+        plot.write(r"a\b\new.txt");
+        plot.write(r"a\CACHEDIR.TAG");
+        let path = |folder: &str| plot.root.join(folder).to_string_lossy().into_owned();
+        assert!(update(&plot.index, &HashSet::from([path("a"), path(r"a\b")]), &plot.skip));
+        assert!(plot.has("a") && !plot.has("old.txt") && !plot.has("new.txt"));
+        let packed = plot.index.read().unwrap().packed();
+        *plot.index.write().unwrap() = packed;
+        assert!(plot.has("a") && !plot.has("new.txt"));
     }
 
     #[test]

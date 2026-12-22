@@ -133,7 +133,11 @@ pub fn convert(text: &str) -> Option<Converted> {
         .char_indices()
         .find(|&(i, c)| !(c.is_ascii_digit() || matches!(c, '.' | ',') || (i == 0 && c == '-')))?
         .0;
-    let number: f64 = text[..end].replace(',', "").parse().ok()?;
+    let (sign, digits) = match text[..end].strip_prefix('-') {
+        Some(digits) => (-1.0, digits),
+        None => (1.0, &text[..end]),
+    };
+    let number = sign * super::calc::number(digits)?;
     let rest = text[end..].trim_start();
     let split = [" in ", " to ", " as ", " = ", "->", "→"].iter().find_map(|by| {
         // Only ASCII is lowered, so positions stay the same.
@@ -171,6 +175,7 @@ mod tests {
         gives("10 km in miles", 6.213711922, "mi");
         gives("6 feet to cm", 182.88, "cm");
         gives("1 inch -> mm", 25.4, "mm");
+        gives("1,500 m to km", 1.5, "km");
     }
 
     #[test]
@@ -196,8 +201,17 @@ mod tests {
 
     #[test]
     fn everything_else_is_left_alone() {
-        for text in ["", "10", "km", "10 km to kg", "10 apples", "10 km in km", "10 km to", "é 5"]
-        {
+        for text in [
+            "",
+            "10",
+            "km",
+            "10 km to kg",
+            "10 apples",
+            "10 km in km",
+            "10 km to",
+            "é 5",
+            "1,5 km to m",
+        ] {
             assert_eq!(convert(text), None, "{text}");
         }
     }

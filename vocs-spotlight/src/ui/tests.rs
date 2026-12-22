@@ -317,6 +317,83 @@ fn keys_pressed_in_the_same_frame_count_in_order() {
 }
 
 #[test]
+fn holding_enter_or_a_double_click_does_not_shut_down() {
+    let enter = |repeat| Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("shut down");
+    for i in 0..30 {
+        stage.0.event(enter(i > 0));
+        stage.0.step();
+    }
+    stage.settle();
+    assert_eq!((stage.app().armed, stage.opened()), (Some(Command::ShutDown), String::new()));
+
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("shut down");
+    let at = stage.0.query_all_by_role(Role::ListBoxOption).next().unwrap().rect().center();
+    let button = egui::PointerButton::Primary;
+    let modifiers = Modifiers::NONE;
+    stage.0.hover_at(at);
+    for pressed in [true, false, true, false] {
+        stage.0.event(Event::PointerButton { pos: at, button, pressed, modifiers });
+    }
+    stage.settle();
+    assert_eq!((stage.app().armed, stage.opened()), (Some(Command::ShutDown), String::new()));
+}
+
+#[test]
+fn no_key_minds_an_empty_list() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text(">");
+    assert_eq!(stage.app().shown.hits, []);
+    for key in [
+        Key::PageDown,
+        Key::PageUp,
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::Enter,
+        Key::Tab,
+        Key::ArrowRight,
+        Key::ArrowLeft,
+    ] {
+        stage.press(Modifiers::NONE, key);
+    }
+    assert_eq!(stage.opened(), "");
+}
+
+#[test]
+fn a_new_file_appears_without_moving_what_is_selected() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text("budget");
+    let (rows, selected) = (stage.app().shown.hits.len(), stage.selected());
+    stage.app().engine.plant(|index| {
+        plant(index, r"D:\budget", 0);
+    });
+    stage.app().asked_at = None;
+    stage.settle();
+    assert_eq!(stage.app().shown.hits.len(), rows + 1);
+    assert_eq!(stage.app().shown.hits[0].title, "budget", "a better one");
+    assert_eq!(stage.selected(), selected);
+}
+
+#[test]
+fn tab_does_not_complete_from_another_folder() {
+    let mut stage = Stage::new(|_| {});
+    stage.type_text(r"C:\Win");
+    stage.app().asked.text = r"C:\Use".into();
+    stage.app().text = r"C:\Use".into();
+    let ctx = stage.0.ctx.clone();
+    stage.app().tab(&ctx, false);
+    assert_eq!(stage.app().text, r"C:\Use");
+}
+
+#[test]
 fn nothing_typed_after_closing_counts() {
     let mut stage = Stage::new(|_| {});
     stage.type_text("notepad");

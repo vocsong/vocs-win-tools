@@ -16,12 +16,17 @@ pub enum Change {
     In(String),
     /// Too much happened at once to tell. Anything on this drive may have changed.
     Lost(String),
+    /// The drive went away, or cannot be followed.
+    Ended(String),
 }
 
 /// Reports changes below `root`, such as `C:`, until nobody listens any more.
 pub fn watch(root: String, to: Sender<Change>) {
     let name = format!("watch {root}");
-    let _ = std::thread::Builder::new().name(name).spawn(move || follow(&root, &to));
+    let _ = std::thread::Builder::new().name(name).spawn(move || {
+        follow(&root, &to);
+        let _ = to.send(Change::Ended(root));
+    });
 }
 
 fn follow(root: &str, to: &Sender<Change>) -> Option<()> {

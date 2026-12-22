@@ -91,9 +91,10 @@ fn letters(name: &str) -> u64 {
     name.chars().fold(0, |all, c| all | bit(fold(c)))
 }
 
+/// To Windows, `A` and `a` are the same folder, but `a` and `ä` are not.
 fn key(parent: u32, name: &str) -> (u32, u64) {
     let mut hasher = DefaultHasher::new();
-    folded(name).hash(&mut hasher);
+    name.to_lowercase().hash(&mut hasher);
     (parent, hasher.finish())
 }
 
@@ -121,6 +122,10 @@ impl Index {
         let bytes = &self.names[self.at[i] as usize..self.at[i + 1] as usize];
         // Only whole names from a `&str` ever go in, and loading checks them.
         std::str::from_utf8(bytes).unwrap_or_default()
+    }
+
+    pub fn is_gone(&self, id: u32) -> bool {
+        self.flags[id as usize] & DEAD != 0
     }
 
     pub fn is_dir(&self, id: u32) -> bool {
@@ -728,6 +733,13 @@ pub mod tests {
         let packed = index.packed();
         assert_eq!((packed.slots(), packed.len()), (5, 5));
         assert_eq!(found(&packed, "new"), [r"D:\a\b\new.txt"]);
+    }
+
+    #[test]
+    fn folders_that_differ_in_an_accent_are_two() {
+        let index = garden(&[r"D:\resume\a.txt", r"D:\résumé\b.txt"]);
+        let (plain, accented) = (index.folder(r"D:\Resume"), index.folder(r"D:\RÉSUMÉ"));
+        assert!(plain.is_some() && accented.is_some() && plain != accented);
     }
 
     #[test]

@@ -19,11 +19,16 @@ pub fn answer(text: &str) -> Option<f64> {
     (done && value.number.is_finite()).then_some(value.number)
 }
 
-/// `2026-12-22` is not a subtraction.
+/// `2026-12-22` and `22/12/2026` are not sums. `1000/10/2` is.
 fn is_date(text: &str) -> bool {
-    let parts: Vec<&str> = text.split(['-', '/']).collect();
-    let digits = |t: &&str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-    parts.len() == 3 && parts.iter().all(digits) && parts.iter().any(|p| p.len() == 4)
+    let parts: Option<Vec<u32>> = text.split(['-', '/']).map(|t| t.parse().ok()).collect();
+    let within = |year: u32, a: u32, b: u32| {
+        (1900..2100).contains(&year) && (1..=31).contains(&a) && (1..=31).contains(&b)
+    };
+    match parts.as_deref() {
+        Some(&[a, b, c]) => within(a, b, c) || within(c, a, b),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +63,7 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
                         end = power;
                     }
                 }
-                out.push(Token::Number(number(&chars[i..end])?));
+                out.push(Token::Number(number(&chars[i..end].iter().collect::<String>())?));
                 i = end;
             }
             '+' | '-' | '*' | '/' | '^' | '%' | '(' | ')' | '!' => {
@@ -98,8 +103,7 @@ fn end_of(chars: &[char], from: usize, belongs: impl Fn(char) -> bool) -> usize 
 }
 
 /// Commas only where they group thousands, so `1,5` is refused rather than read as 15.
-fn number(chars: &[char]) -> Option<f64> {
-    let text: String = chars.iter().collect();
+pub fn number(text: &str) -> Option<f64> {
     let whole = text.split(['.', 'e', 'E']).next().unwrap_or_default();
     let mut groups = whole.split(',');
     let first = groups.next().unwrap_or_default();
@@ -298,6 +302,8 @@ mod tests {
         gives("-2^2", -4.0);
         gives("10 - 4 - 3", 3.0);
         gives("7/2=", 3.5);
+        gives("1000/10/2", 50.0);
+        gives("1000-10-2", 988.0);
         gives("1,234,567 + 1", 1_234_568.0);
         gives("5!", 120.0);
         gives("17 mod 5", 2.0);

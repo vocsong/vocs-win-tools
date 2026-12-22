@@ -50,6 +50,8 @@ enum Verdict {
 struct Watcher {
     /// It was pressed as part of the hotkey, so the rest of the press is ours too.
     ours: bool,
+    /// It was pressed as a normal space, so whoever saw that has to see the rest.
+    theirs: bool,
     /// When it was last heard of, in milliseconds.
     at: u32,
 }
@@ -60,9 +62,12 @@ const REPEATS: u32 = 1100;
 impl Watcher {
     fn space(&mut self, down: bool, held: Held, hotkey: Hotkey, now: u32) -> Verdict {
         // If it was never seen coming up, as when the screen was locked, it did so by now.
-        self.ours &= !down || now.wrapping_sub(self.at) < REPEATS;
+        let repeats = !down || now.wrapping_sub(self.at) < REPEATS;
+        self.ours &= repeats;
+        self.theirs &= repeats;
         self.at = now;
         if !down {
+            self.theirs = false;
             // Programs that saw it go down have to see it come up.
             return if std::mem::take(&mut self.ours) { Verdict::Keep } else { Verdict::Pass };
         }
@@ -75,7 +80,8 @@ impl Watcher {
             Hotkey::AltSpace => Held { alt: true, ..none },
             Hotkey::CtrlSpace => Held { ctrl: true, ..none },
         };
-        if held != wanted {
+        if self.theirs || held != wanted {
+            self.theirs = true;
             return Verdict::Pass;
         }
         self.ours = true;
@@ -267,6 +273,16 @@ mod tests {
         let mut w = Watcher::default();
         assert_eq!(w.space(true, Held::default(), Hotkey::WinSpace, 0), Verdict::Pass);
         assert_eq!(w.space(false, WIN, Hotkey::WinSpace, 0), Verdict::Pass);
+    }
+
+    #[test]
+    fn adding_the_win_key_while_space_repeats_does_not_take_it_away() {
+        let mut w = Watcher::default();
+        let mut space = |down, held| w.space(down, held, Hotkey::WinSpace, 0);
+        assert_eq!(space(true, Held::default()), Verdict::Pass);
+        assert_eq!(space(true, WIN), Verdict::Pass, "the same press");
+        assert_eq!(space(false, WIN), Verdict::Pass, "or the space would seem stuck");
+        assert_eq!(space(true, WIN), Verdict::Open);
     }
 
     #[test]

@@ -11,7 +11,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
-use crate::model::commands::Command;
+use crate::model::commands::{self, Command};
 use crate::model::config::{Config, Theme};
 use crate::model::engine::{Answer, Asked as Question, Engine, Wake};
 use crate::model::format::count;
@@ -86,7 +86,8 @@ pub struct App {
     shown: Arc<Answer>,
     asked: Question,
     asked_at: Option<Instant>,
-    scanning_first: bool,
+    /// What was known when it was asked.
+    revision: u64,
     selected: usize,
     /// Move the list so that the selected row can be seen.
     reveal: bool,
@@ -176,7 +177,7 @@ impl App {
             shown: Arc::default(),
             asked: Question::default(),
             asked_at: None,
-            scanning_first: false,
+            revision: 0,
             selected: 0,
             reveal: false,
             waiting: None,
@@ -251,7 +252,7 @@ impl App {
         }
         self.icons.poll(ctx);
         self.large.poll(ctx);
-        self.follow_scan(ctx);
+        self.follow_changes(ctx);
         self.take_answer(ctx);
         self.follow_window(ctx);
         if let Some(tray) = &mut self.tray {
@@ -416,22 +417,27 @@ impl App {
     fn ask(&mut self) {
         self.asked = Question { text: self.text.clone(), scope: self.scope };
         self.asked_at = Some(Instant::now());
+        self.revision = self.engine.revision();
         self.engine.ask(self.asked.clone());
     }
 
-    /// During the very first scan there is more to find every second.
-    fn follow_scan(&mut self, ctx: &egui::Context) {
+    /// Asks again when there is something new to find, and all the time during the first scan.
+    fn follow_changes(&mut self, ctx: &egui::Context) {
         const AGAIN: Duration = Duration::from_millis(500);
         let status = self.engine.status();
+        if !self.open {
+            return;
+        }
         let first = status.first && status.scanning.is_some();
-        if self.open && status.scanning.is_some() {
+        if first || self.revision != self.engine.revision() {
+            match self.asked_at.is_none_or(|at| at.elapsed() >= AGAIN) {
+                true => self.ask(),
+                false => ctx.request_repaint_after(AGAIN),
+            }
+        }
+        if status.scanning.is_some() {
             ctx.request_repaint_after(AGAIN);
         }
-        let due = self.asked_at.is_none_or(|at| at.elapsed() >= AGAIN);
-        if self.open && ((first && due) || self.scanning_first && !first) {
-            self.ask();
-        }
-        self.scanning_first = first;
     }
 
     fn take_answer(&mut self, ctx: &egui::Context) {
@@ -439,8 +445,11 @@ impl App {
         if Arc::ptr_eq(&answer, &self.shown) || answer.to != self.asked {
             return;
         }
+        // The same question again. What is selected must not become something else under the finger.
+        let selected = self.hit().filter(|_| self.shown.to == answer.to).map(|h| h.target.clone());
+        let still = selected.and_then(|t| answer.hits.iter().position(|h| h.target == t));
         self.shown = answer;
-        self.selected = self.selected.min(self.shown.hits.len().saturating_sub(1));
+        self.selected = still.unwrap_or(self.selected).min(self.shown.hits.len().saturating_sub(1));
         if let Some(how) = self.waiting.take() {
             self.act(ctx, how);
         }
@@ -525,9 +534,11 @@ impl App {
                 (Target::Window { .. }, Some(path)) => launch::open(path, None, admin),
                 (Target::App { id, .. }, _) => launch::open(&launch::app_address(id), None, admin),
                 (Target::File { path, .. }, _) => launch::open(path, None, admin),
-                (Target::Page(at), _) => launch::open(at, None, false),
+                (Target::Page(at), _) => {
+                    launch::open(at, None, admin && commands::Page::is_tool(at))
+                }
                 (Target::Url(at) | Target::Web(at), _) => launch::open(at, None, false),
-                (Target::Run(line), _) => launch::run(line),
+                (Target::Run(line), _) => launch::run(line, admin),
                 (Target::Command(what), _) => launch::command(*what),
                 (Target::Window { .. } | Target::Answer(_), _) => Ok(()),
             };
@@ -572,6 +583,11 @@ impl App {
     /// Everything the text field would otherwise take for itself. Returns what Enter asks for, which
     /// has to wait for everything else that was pressed since the last frame.
     fn keys(&mut self, ctx: &egui::Context) -> Option<How> {
+        // Holding Enter down must not answer the question whether to shut down.
+        let held = |e: &egui::Event| {
+            matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: true, .. })
+        };
+        ctx.input_mut(|i| i.events.retain(|e| !held(e)));
         let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         const NUMBERS: [Key; size::ROWS] = [
@@ -604,9 +620,9 @@ impl App {
             }
         }
         for (key, by) in [(Key::PageDown, size::ROWS as i32), (Key::PageUp, -(size::ROWS as i32))] {
-            if pressed(Modifiers::NONE, key) {
+            if pressed(Modifiers::NONE, key) && !self.shown.hits.is_empty() {
                 let to = self.selected as i32 + by;
-                self.select(to.clamp(0, self.shown.hits.len() as i32 - 1).max(0) as usize);
+                self.select(to.clamp(0, self.shown.hits.len() as i32 - 1) as usize);
             }
         }
         for (modifiers, back) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
@@ -666,6 +682,10 @@ impl App {
     /// Completes a path, or changes what is searched.
     fn tab(&mut self, ctx: &egui::Context, back: bool) {
         if query_path(&self.text) {
+            // What is shown may still be about another folder.
+            if self.shown.to != self.asked {
+                return;
+            }
             // The first row is the folder itself when nothing after it is typed.
             let whole = self.text.ends_with(['\\', '/', '~']);
             let at = if whole && self.selected == 0 { 1 } else { self.selected };

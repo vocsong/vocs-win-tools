@@ -74,7 +74,9 @@ impl App {
                         self.armed = None;
                     }
                     self.row(ui.painter(), rect, hit, on, p);
-                    if r.clicked() {
+                    // The second half of a double click does not count as another one, or it would
+                    // confirm what the first half asked.
+                    if r.clicked() && !r.double_clicked() {
                         clicked = Some(i);
                     }
                     if r.secondary_clicked() {

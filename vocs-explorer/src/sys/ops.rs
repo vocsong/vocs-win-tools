@@ -985,9 +985,11 @@ fn unpack(archive: &Path, to: &Path) -> Result<Option<String>, String> {
     tar.arg("-xf").arg(archive).arg("-C").arg(to);
     let done = finish(tar);
     let left = settle(to, origin);
-    if !left.stuck {
-        hide(to, false);
+    // What does not come into sight has to be told in any case.
+    if left.stuck {
+        return left.told();
     }
+    hide(to, false);
     done.and_then(|()| left.told())
 }
 

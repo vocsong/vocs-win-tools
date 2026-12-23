@@ -65,6 +65,10 @@ impl<'a> Repository<'a> {
         if !place.symlink_metadata().ok()?.is_dir() {
             // A second working tree has a file here, which says where its repository is.
             place = top.join(near(note(&place)?.strip_prefix("gitdir: ")?)?);
+            // If there is only another file, Git would go on to where that one says.
+            if is_linked_away(&place, 8) || !place.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
         }
         let shared = place.join(near(&note(&place.join("commondir"))?)?);
         // Objects of another repository can be anywhere, and that one can name the next.
@@ -287,6 +291,7 @@ mod tests {
             }),
             ("another file", false, &|at, run| {
                 filter(at, "x");
+                let run = run.replace('"', "\\\"");
                 let more = format!("[filter \"x\"]\n\tclean = \"{run}\"\n");
                 std::fs::write(at.join("more.txt"), more).unwrap();
                 set(at, "include.path", "../more.txt");
@@ -331,7 +336,7 @@ mod tests {
             let (at, mark) = (s.path().join("downloaded"), s.path().join("ran.txt"));
             repository(&at);
             let text = mark.display().to_string().replace('\\', "/");
-            prepare(&at, &format!("sh -c 'echo ran > {text}'"));
+            prepare(&at, &format!("sh -c 'echo ran > \"{text}\"'"));
             let found = status(&at);
             ran.extend(mark.exists().then_some(way));
             let readme = found.as_ref().and_then(|f| f.changes.get("readme.txt"));
@@ -366,7 +371,7 @@ mod tests {
         let write = |at: &Path, name: &str, text: &str| {
             std::fs::write(at.join(name), text).unwrap();
         };
-        let ways: [(&str, Prepare<'_>); 8] = [
+        let ways: [(&str, Prepare<'_>); 9] = [
             ("the files", &|at| git(at, &["config", "core.worktree", SERVER])),
             ("what to leave out", &|at| git(at, &["config", "core.excludesFile", SERVER])),
             ("more settings", &|at| git(at, &["config", "include.path", SERVER])),
@@ -388,6 +393,12 @@ mod tests {
             ("the one above", &|at| {
                 git(at, &["config", "core.excludesFile", SERVER]);
                 std::fs::create_dir_all(at.join("in/.git")).unwrap();
+            }),
+            ("one file after the other", &|at| {
+                git(at, &["config", "core.excludesFile", SERVER]);
+                std::fs::rename(at.join(".git"), at.join("elsewhere")).unwrap();
+                write(at, "next", "gitdir: elsewhere\n");
+                write(at, ".git", "gitdir: next\n");
             }),
             ("a name with a space", &|at| {
                 git(at, &["config", "core.excludesFile", SERVER]);

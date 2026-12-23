@@ -31,11 +31,11 @@ pub const LETTERS: usize = 64 << 20;
 
 impl Sheet {
     fn new(name: String, mut columns: Vec<String>, mut rows: Vec<Vec<String>>) -> Self {
-        for row in rows.iter_mut().filter(|r| r.len() > WIDEST) {
+        for row in rows.iter_mut().chain([&mut columns]).filter(|r| r.len() > WIDEST) {
             row.truncate(WIDEST);
             row.shrink_to_fit();
         }
-        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns.len()).min(WIDEST);
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns.len());
         columns.resize(width, String::new());
         let numbers = (0..width)
             .map(|c| {
@@ -577,8 +577,12 @@ mod tests {
         let cells: usize = s.rows.iter().map(Vec::len).sum();
         assert!(cells <= 5_001, "{cells} cells");
         // Nor does what is cut off stay in the memory.
-        let s = csv(&format!("a\n{}", ",".repeat(1_000_000)), Some(',')).unwrap();
-        assert!(s.rows[0].len() == WIDEST && s.rows[0].capacity() < 2 * WIDEST);
+        let long = ",".repeat(1_000_000);
+        for (text, named) in [(format!("a\n{long}"), false), (format!("{long}\na\n"), true)] {
+            let s = csv(&text, Some(',')).unwrap();
+            let row = if named { &s.columns } else { &s.rows[0] };
+            assert!(row.len() == WIDEST && row.capacity() < 2 * WIDEST, "{}", row.capacity());
+        }
     }
 
     /// Cells can share a text, so a small file can say the same long one again and again.

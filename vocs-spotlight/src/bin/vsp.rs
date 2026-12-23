@@ -3,7 +3,7 @@
 use spotlight::model::config::Config;
 use spotlight::model::engine::{Asked, Engine};
 use spotlight::model::format::count;
-use spotlight::model::query::{Scope, Target};
+use spotlight::model::query::{Hit, Scope, Target};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,14 +62,41 @@ fn main() {
     }
     engine.refresh_now();
     let answer = engine.answer_now(Asked { text, scope });
-    for hit in &answer.hits {
-        match &hit.target {
-            Target::File { path, .. } if paths => println!("{path}"),
-            _ if paths => {}
-            target => println!("{:<12} {}  {}", target.kind(), hit.title, hit.detail),
+    if paths {
+        for path in file_paths(&answer.hits) {
+            println!("{path}");
+        }
+    } else {
+        for hit in &answer.hits {
+            println!("{:<12} {}  {}", hit.target.kind(), hit.title, hit.detail);
         }
     }
     if time {
         eprintln!("{:.2?} in {} files", answer.took, count(engine.status().count));
     }
+}
+
+fn file_paths(hits: &[Hit]) -> impl Iterator<Item = &str> {
+    hits.iter().filter_map(|hit| match &hit.target {
+        Target::File { path, .. } => Some(path.as_str()),
+        _ => None,
+    })
+}
+
+#[test]
+fn paths_mode_respects_scope_while_browsing() {
+    let root = std::env::temp_dir().join(format!("vsp-cli-scope-{}", std::process::id()));
+    let folder = root.join("subfolder");
+    let file = root.join("notes.txt");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&file, b"sample").unwrap();
+    let engine = Engine::still(Vec::new(), Default::default(), Default::default(), Arc::new(|| {}));
+    let paths = |scope| {
+        let answer = engine.answer_now(Asked { text: format!("{}\\", root.display()), scope });
+        file_paths(&answer.hits).map(std::path::PathBuf::from).collect::<Vec<_>>()
+    };
+    assert_eq!(paths(Scope::Files), [file]);
+    assert_eq!(paths(Scope::Folders), [root.clone(), folder]);
+    assert!(paths(Scope::Apps).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }

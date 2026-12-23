@@ -346,6 +346,11 @@ impl StartupTriggers {
         if !task_on {
             return Err("The whole task is off. Review all its schedules in Task Scheduler before enabling it.".into());
         }
+        // A mixed task must keep running its other schedules. Clearing the last active
+        // startup trigger would lose which of the others had been disabled deliberately.
+        if self.other && self.active(true) && self.startup.iter().any(|&(_, on)| !on) {
+            return Err("Only some startup triggers are enabled. Choose which ones to change in Task Scheduler.".into());
+        }
         Ok(TaskChange::Triggers(
             self.startup.iter().filter_map(|&(i, on)| (on != enable).then_some(i)).collect(),
         ))
@@ -481,6 +486,19 @@ mod tests {
         assert_eq!(both.change(true, false), Ok(TaskChange::Task));
         assert_eq!(both.change(false, true), Ok(TaskChange::Task));
         assert!(StartupTriggers::default().change(true, true).is_err());
+    }
+
+    #[test]
+    fn a_round_trip_must_preserve_individually_disabled_startup_triggers() {
+        // Logon is enabled, boot is disabled and a nightly trigger also runs this task.
+        let mut task = StartupTriggers { startup: vec![(1, true), (2, false)], other: true };
+        assert!(task.change(true, false).unwrap_err().contains("Task Scheduler"));
+        assert_eq!(task.change(true, true), Ok(TaskChange::None));
+
+        // With no nightly trigger we can toggle the task while preserving both trigger states.
+        task.other = false;
+        assert_eq!(task.change(true, false), Ok(TaskChange::Task));
+        assert_eq!(task.change(false, true), Ok(TaskChange::Task));
     }
 
     #[test]

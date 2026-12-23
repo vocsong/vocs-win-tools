@@ -13,7 +13,7 @@ needs is measured if it is open already.
 #>
 param(
     [Parameter(Mandatory)][string]$Bin,
-    [int]$Turns = 5,
+    [ValidateRange(1, 1000)][int]$Turns = 5,
     [ValidateSet('start', 'needs', 'search')][string[]]$Parts = ('start', 'needs', 'search')
 )
 $ErrorActionPreference = 'Stop'
@@ -41,14 +41,63 @@ public static class Win {
       }
       return true; }, IntPtr.Zero);
     return found; }
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Each e, IntPtr l);
+  public static bool MultipleTabs(IntPtr window) {
+    int tabs = 0;
+    EnumChildWindows(window, (h, l) => {
+      var s = new StringBuilder(100); GetClassNameW(h, s, 100);
+      if (s.ToString() == "ShellTabWindowClass") tabs++;
+      return tabs < 2;
+    }, IntPtr.Zero);
+    return tabs > 1;
+  }
   public static void Close(IntPtr h) { PostMessageW(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
 }
 '@
-$own = Join-Path $env:TEMP "vocs-bench-$PID"
-New-Item -ItemType Directory -Force $own, "$own\folder" | Out-Null
-1..200 | ForEach-Object { Set-Content "$own\folder\file $_.txt" 'x' }
-$env:VOCS_EXPLORER_CONFIG = "$own\explorer.json"
-$env:VOCS_TASKMGR_CONFIG = "$own\taskmgr.json"
+$own = Join-Path $env:TEMP ("vocs-bench-" + [guid]::NewGuid().ToString('N'))
+$folder = Join-Path $own 'folder'
+$previous = $env:VOCS_EXPLORER_CONFIG, $env:VOCS_TASKMGR_CONFIG, $env:VOCS_SPOTLIGHT_CONFIG
+
+# Shell.Windows can expose one entry per tab, with a shared top-level handle.
+function Select-FolderWindow($Tabs, $Eligible, [string]$Path) {
+    $matching = @($Tabs | Where-Object {
+        $Eligible -contains $_.Handle -and [string]::Equals($_.Folder, $Path, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($matching.Count -ne 1) { return }
+    $handle = $matching[0].Handle
+    if (@($Tabs | Where-Object { $_.Handle -eq $handle }).Count -eq 1) { return $handle }
+}
+
+function Get-FolderWindow($Shell, $Before, $Path) {
+    $eligible = @([Win]::Visible('CabinetWClass', 0) | Where-Object { $Before -notcontains $_ })
+    if (!$eligible.Count) { return }
+    try {
+        $tabs = @(foreach ($window in $Shell.Windows()) {
+            $handle = [IntPtr]$window.HWND
+            if ($eligible -contains $handle) {
+                [pscustomobject]@{ Handle = $handle; Folder = $window.Document.Folder.Self.Path }
+            }
+        })
+        $chosen = Select-FolderWindow $tabs $eligible $Path
+        if ($chosen -and ![Win]::MultipleTabs($chosen)) { return $chosen }
+    } catch {
+        # A window disappeared or is still navigating. Never guess which one to close.
+        return
+    }
+}
+
+function Assert-SearchResults($Paths, [string]$Word, [int]$Limit) {
+    if ($Paths.Count -gt $Limit) { throw "More than $Limit results for $Word" }
+    $compare = [cultureinfo]::InvariantCulture.CompareInfo
+    $options = [Globalization.CompareOptions]'IgnoreCase,IgnoreNonSpace'
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in $Paths) {
+        $leaf = [IO.Path]::GetFileName($path) -replace '[\u00f8\u00d8]', 'o'
+        if (![IO.Path]::IsPathRooted($path) -or $compare.IndexOf($leaf, $Word, $options) -lt 0 -or !$seen.Add($path)) {
+            throw "Invalid or duplicate indexed path for $Word"
+        }
+    }
+}
 
 function Get-Middle($list, $digits = 0) {
     $s = @($list | Sort-Object)
@@ -75,10 +124,19 @@ function Measure-Program($id) {
 }
 
 try {
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    1..200 | ForEach-Object { Set-Content -LiteralPath "$folder\file $_.txt" 'x' }
+    $env:VOCS_EXPLORER_CONFIG = "$own\explorer.json"
+    $env:VOCS_TASKMGR_CONFIG = "$own\taskmgr.json"
+    # Spotlight stores its index beside an explicit config path.
+    $env:VOCS_SPOTLIGHT_CONFIG = "$own\spotlight.json"
+
     # ---- Start ----
     if ($Parts -contains 'start') {
+    $shell = New-Object -ComObject Shell.Application
     $t = @{ a = @(); b = @(); c = @(); d = @() }
     foreach ($turn in 0..$Turns) {
+        $pair = @{}
         $sides = if ($turn % 2) { 'd', 'c', 'b', 'a' } else { 'a', 'b', 'c', 'd' }
         foreach ($side in $sides | Where-Object { $admin -or $_ -ne 'b' }) {
             $before = [Win]::Visible('CabinetWClass', 0)
@@ -87,19 +145,39 @@ try {
                 a { $p = Start-Process "$Bin\vocs-taskmgr.exe" -PassThru; $h = Wait-Window { [Win]::Visible('', $p.Id) | Select-Object -First 1 } $w }
                 b { $p = Start-Process "$env:SystemRoot\System32\Taskmgr.exe" -PassThru; $h = Wait-Window { [Win]::Visible('TaskManagerWindow', $p.Id) | Select-Object -First 1 } $w }
                 c { $p = Start-Process "$Bin\vocs-explorer.exe" -ArgumentList "`"$own\folder`"" -PassThru; $h = Wait-Window { [Win]::Visible('', $p.Id) | Select-Object -First 1 } $w }
-                d { $p = $null; Start-Process explorer.exe -ArgumentList "/n,`"$own\folder`""; $h = Wait-Window { [Win]::Visible('CabinetWClass', 0) | Where-Object { $before -notcontains $_ } | Select-Object -First 1 } $w }
+                d {
+                    $p = $null
+                    Start-Process explorer.exe -ArgumentList ('/n,"{0}"' -f $folder)
+                    $h = $null
+                    while (!$h -and $w.ElapsedMilliseconds -lt 15000) {
+                        $h = Get-FolderWindow $shell $before $folder
+                        if (!$h) { [Threading.Thread]::Sleep(10) }
+                    }
+                }
             }
             $ms = $w.Elapsed.TotalMilliseconds
-            if ($turn) { $t[$side] += $ms }
             Start-Sleep -Milliseconds 700
+            if ($side -eq 'd' -and (!$h -or (Get-FolderWindow $shell $before $folder) -ne $h)) {
+                Write-Warning 'Skipped the Explorer trial. No unambiguous new window still showed the benchmark folder.'
+                continue
+            }
+            if ($side -ne 'd' -and (!$p -or !$p.Id -or $p.HasExited -or [Win]::Visible('', $p.Id) -notcontains $h)) {
+                throw 'The benchmark process or its window disappeared before cleanup.'
+            }
             [Win]::Close($h)
+            if ($turn) {
+                if ($side -in 'c', 'd') { $pair[$side] = $ms } else { $t[$side] += $ms }
+            }
             if ($p) { if (-not $p.WaitForExit(4000)) { Stop-Process -Id $p.Id -Force -Confirm:$false } }
             Start-Sleep -Milliseconds 300
         }
+        if ($pair.Count -eq 2) { $t.c += $pair.c; $t.d += $pair.d }
     }
-    if ($admin) { "BENCH|Open the task manager|start|$(Get-Middle $t.a)|1|Task Manager|$(Get-Middle $t.b)|1" }
-    else { "ALONE|Open the task manager|start|$(Get-Middle $t.a)" }
-    "BENCH|Open a folder in a new window|start|$(Get-Middle $t.c)|1|Explorer, already running|$(Get-Middle $t.d)|1"
+    if ($admin) { "BENCH|Open the task manager|ms|$(Get-Middle $t.a)|1|Task Manager|$(Get-Middle $t.b)|1" }
+    else { "ALONE|Open the task manager|ms|$(Get-Middle $t.a)" }
+    if ($t.c.Count) {
+        "BENCH|Open a folder in a new window|ms|$(Get-Middle $t.c)|1|Explorer, already running|$(Get-Middle $t.d)|1"
+    }
 
     }
 
@@ -113,29 +191,35 @@ try {
         $one, $two = Measure-Program $mine.Id; $mb.a += $one; $cpu.a += $two
         if ($open) { $one, $two = Measure-Program $open.Id; $mb.b += $one; $cpu.b += $two }
     }
-    foreach ($p in @($mine) + $(if ($admin) { $open })) {
+    # A zero PID means every process to Win.Visible. Only close processes started above.
+    $started = @($mine)
+    if ($admin) { $started += $open }
+    foreach ($p in $started) {
+        if (!$p -or !$p.Id -or $p.HasExited) { continue }
         [Win]::Visible('', $p.Id) | ForEach-Object { [Win]::Close($_) }
         if (-not $p.WaitForExit(4000)) { Stop-Process -Id $p.Id -Force -Confirm:$false }
     }
     if ($open) {
-        "BENCH|Memory of the task manager|memory|$(Get-Middle $mb.a)|1|Task Manager|$(Get-Middle $mb.b)|1"
-        "BENCH|Processor time of the task manager, of one core|percent|$(Get-Middle $cpu.a 1)|1|Task Manager|$(Get-Middle $cpu.b 1)|1"
+        "BENCH|Memory of the task manager|MB|$(Get-Middle $mb.a)|1|Task Manager|$(Get-Middle $mb.b)|1"
+        "BENCH|Processor time of the task manager, of one core|% of one core|$(Get-Middle $cpu.a 1)|1|Task Manager|$(Get-Middle $cpu.b 1)|1"
     } else {
-        "ALONE|Memory of the task manager|memory|$(Get-Middle $mb.a)"
-        "ALONE|Processor time of the task manager, of one core|percent|$(Get-Middle $cpu.a 1)"
+        "ALONE|Memory of the task manager|MB|$(Get-Middle $mb.a)"
+        "ALONE|Processor time of the task manager, of one core|% of one core|$(Get-Middle $cpu.a 1)"
     }
 
     # ---- Memory of the file explorer. Explorer is also the desktop, so there is nothing to compare ----
     $p = Start-Process "$Bin\vocs-explorer.exe" -ArgumentList "`"$own\folder`"" -PassThru
-    Start-Sleep 4; $p.Refresh(); $one = [math]::Round($p.PrivateMemorySize64 / 1MB)
+    Start-Sleep 4
+    if (!$p -or !$p.Id -or $p.HasExited) { throw 'The benchmark Explorer process is unavailable.' }
+    $p.Refresh(); $one = [math]::Round($p.PrivateMemorySize64 / 1MB)
     [Win]::Visible('', $p.Id) | ForEach-Object { [Win]::Close($_) }; [void]$p.WaitForExit(4000)
-    "ALONE|Memory of the file explorer|memory|$one"
+    "ALONE|Memory of the file explorer|MB|$one"
 
     $mine = Get-Process vocs-spotlight -ErrorAction SilentlyContinue
     $windows = Get-Process SearchHost, SearchIndexer -ErrorAction SilentlyContinue
     if ($mine -and $windows) {
         $all = foreach ($side in $mine, $windows) { [math]::Round(($side | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB) }
-        "BENCH|Memory of the search box, waiting|memory|$($all[0])|1|Windows Search|$($all[1])|1"
+        "BENCH|Memory of the search box, waiting|MB|$($all[0])|1|Windows Search|$($all[1])|1"
     }
     }
 
@@ -147,28 +231,54 @@ try {
     $index.CommandTimeout = 300
     $index.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
     $ours = @(); $theirs = @()
+    $ourCount = 0; $theirCount = 0
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $Bin 'vsp.exe'))
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $info.StandardErrorEncoding = [Text.Encoding]::UTF8
     foreach ($turn in 0..$Turns) {
         foreach ($word in $words) {
-            # By way of cmd, as PowerShell takes what a program says about itself for an error.
-            $out = cmd /c "`"$Bin\vsp.exe`" --time --files --paths $word 2>&1" | Select-Object -Last 1
-            if ($out -notmatch '^([\d.]+)(\S*)s in ') { throw "vsp said no time: $out" }
-            $n = [double]::Parse($Matches[1], [cultureinfo]::InvariantCulture)
-            # Seconds, milliseconds, or else millionths, whose sign does not survive every console.
-            $n *= switch ($Matches[2]) { '' { 1000 } 'm' { 1 } default { 0.001 } }
+            # Keep the reported internal time separate from the UTF-8 path stream.
+            $info.Arguments = "--time --files --paths $word"
+            $vsp = [Diagnostics.Process]::Start($info)
+            try {
+                $errors = $vsp.StandardError.ReadToEndAsync()
+                $paths = @(while ($null -ne ($line = $vsp.StandardOutput.ReadLine())) { $line })
+                $vsp.WaitForExit()
+                $out = $errors.Result.Trim()
+                if ($vsp.ExitCode -ne 0 -or $out -notmatch '^([\d.]+)(m|\u00b5|n)?s in ([\d,]+) files$') {
+                    throw "vsp did not report a valid search time: $out"
+                }
+                $n = [double]::Parse($Matches[1], [cultureinfo]::InvariantCulture)
+                $ourIndex = $Matches[3] -replace ','
+                $n *= switch ([string]$Matches[2]) { '' { 1000 } 'm' { 1 } 'n' { 0.000001 } default { 0.001 } }
+            } finally { $vsp.Dispose() }
+            Assert-SearchResults $paths $word 50
+
             $w = [Diagnostics.Stopwatch]::StartNew()
-            $r = $index.Execute("SELECT TOP 8 System.ItemPathDisplay FROM SystemIndex WHERE System.FileName LIKE '%$word%'")
-            while (-not $r.EOF) { [void]$r.Fields.Item(0).Value; $r.MoveNext() }
+            $r = $index.Execute("SELECT TOP 8 System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:' AND System.FileName LIKE '%$word%'")
+            $results = @(while (-not $r.EOF) { [string]$r.Fields.Item(0).Value; $r.MoveNext() })
             $ms = $w.Elapsed.TotalMilliseconds
-            if ($turn) { $ours += $n; $theirs += $ms }
+            $r.Close()
+            Assert-SearchResults $results $word 8
+            if ($turn) {
+                $ours += $n; $theirs += $ms
+                $ourCount += $paths.Count; $theirCount += $results.Count
+            }
         }
     }
     # It cannot count, so this reads one short field of everything it knows.
     $r = $index.Execute("SELECT System.Size FROM SystemIndex WHERE SCOPE='file:'")
     $known = 0; while (-not $r.EOF) { $known += $r.GetRows(20000).GetLength(1) }
-    "BENCH|Find files by part of their name, from an index|index|$(Get-Middle $ours 1)|1|Windows Search|$(Get-Middle $theirs 1)|1"
+    $r.Close()
+    $index.Close()
+    "BENCH|Find files by part of their name, from an index|ms|$(Get-Middle $ours 1)|$ourCount|Windows Search|$(Get-Middle $theirs 1)|$theirCount"
     "ALONE|Files known to Windows Search|files|$known"
-    if ($out -match 'in ([\d,]+) files') { "ALONE|Files known to vocs-spotlight|files|$($Matches[1] -replace ',')" }
+    "ALONE|Files known to vocs-spotlight|files|$ourIndex"
     }
 } finally {
-    Remove-Item -Recurse -Force $own -Confirm:$false -ErrorAction SilentlyContinue
+    $env:VOCS_EXPLORER_CONFIG, $env:VOCS_TASKMGR_CONFIG, $env:VOCS_SPOTLIGHT_CONFIG = $previous
+    Remove-Item -Recurse -Force -LiteralPath $own -Confirm:$false -ErrorAction SilentlyContinue
 }

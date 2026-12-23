@@ -5,10 +5,10 @@ name: Publish
 on:
   push:
     branches: [main]
-    paths: ["vocs-*/**", "publish/**", ".github/workflows/publish.yml"]
+    paths: ["vocs-*/**", "publish/**", "bench/**", ".github/workflows/publish.yml"]
   # Tests and builds the same, but publishes nothing.
   pull_request:
-    paths: ["vocs-*/**", "publish/**", ".github/workflows/publish.yml"]
+    paths: ["vocs-*/**", "publish/**", "bench/**", ".github/workflows/publish.yml"]
   workflow_dispatch:
 
 permissions:
@@ -78,6 +78,11 @@ jobs:
           persist-credentials: false
       - name: Test the publishing
         run: python -m unittest discover publish
+      - name: Test the benchmark report
+        run: python -m unittest discover bench
+      - name: Test benchmark window and result selection
+        shell: powershell
+        run: ./bench/test_apps.ps1
       - name: Get what is published now
         run: python publish/previous.py
       - name: Install Rust

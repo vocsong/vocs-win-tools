@@ -1,26 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 316" width="760" height="316" role="img" font-family="Segoe UI, system-ui, sans-serif">
-<title>How many times faster vocs-explorer is than what comes with Windows. Empty a recycle bin with 6,000 small files: 18.0 times; Find a word inside source files: 15.0 times; Find files by name in a source tree: 11.1 times; Add up a source tree: 10.3 times; List a folder with 5,000 entries: 3.3 times; Open a folder in a new window: 1.9 times</title>
+<title>Windows time divided by vocs-explorer time. Delete one tree of 6,000 small files: 18.0 times; Find a word inside source files: 15.0 times; Find files by name in a source tree: 11.1 times; Add up a source tree: 10.3 times; List a folder with 5,000 entries: 3.3 times; Open a folder in a new window: 1.9 times</title>
 <rect width="100%" height="100%" rx="8" fill="#ffffff"/>
-<text x="20" y="32" font-size="17" font-weight="600" fill="#191919">vocs-explorer: times faster than what comes with Windows</text>
-<text x="20" y="53" font-size="13" fill="#666666">The same work on the same PC, middle of five runs</text>
-<text x="318" y="99.5" font-size="13" text-anchor="end" fill="#191919">Empty a recycle bin with 6,000 small files</text>
-<path d="M330 87.0h364.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-364.0z" fill="#257de0"/>
+<text x="20" y="32" font-size="17" font-weight="600" fill="#191919">Windows time divided by vocs-explorer time</text>
+<text x="20" y="53" font-size="13" fill="#666666">Median elapsed time ratios on one PC</text>
+<text x="318" y="99.5" font-size="13" text-anchor="end" fill="#191919">Delete one tree of 6,000 small files</text>
+<rect x="330" y="87.0" width="368.0" height="16" rx="3" fill="#257de0"/>
 <text x="706.0" y="99.5" font-size="13" font-weight="600" fill="#191919">18.0×</text>
 <text x="318" y="133.5" font-size="13" text-anchor="end" fill="#191919">Find a word inside source files</text>
-<path d="M330 121.0h302.4a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-302.4z" fill="#257de0"/>
+<rect x="330" y="121.0" width="306.4" height="16" rx="3" fill="#257de0"/>
 <text x="644.4" y="133.5" font-size="13" font-weight="600" fill="#191919">15.0×</text>
 <text x="318" y="167.5" font-size="13" text-anchor="end" fill="#191919">Find files by name in a source tree</text>
-<path d="M330 155.0h221.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-221.8z" fill="#257de0"/>
+<rect x="330" y="155.0" width="225.8" height="16" rx="3" fill="#257de0"/>
 <text x="563.8" y="167.5" font-size="13" font-weight="600" fill="#191919">11.1×</text>
 <text x="318" y="201.5" font-size="13" text-anchor="end" fill="#191919">Add up a source tree</text>
-<path d="M330 189.0h207.1a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-207.1z" fill="#257de0"/>
+<rect x="330" y="189.0" width="211.1" height="16" rx="3" fill="#257de0"/>
 <text x="549.1" y="201.5" font-size="13" font-weight="600" fill="#191919">10.3×</text>
 <text x="318" y="235.5" font-size="13" text-anchor="end" fill="#191919">List a folder with 5,000 entries</text>
-<path d="M330 223.0h64.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-64.0z" fill="#257de0"/>
+<rect x="330" y="223.0" width="68.0" height="16" rx="3" fill="#257de0"/>
 <text x="406.0" y="235.5" font-size="13" font-weight="600" fill="#191919">3.3×</text>
 <text x="318" y="269.5" font-size="13" text-anchor="end" fill="#191919">Open a folder in a new window</text>
-<path d="M330 257.0h33.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-33.8z" fill="#257de0"/>
+<rect x="330" y="257.0" width="37.8" height="16" rx="3" fill="#257de0"/>
 <text x="375.8" y="269.5" font-size="13" font-weight="600" fill="#191919">1.9×</text>
 <line x1="350.4" y1="78" x2="350.4" y2="286" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
-<text x="350.4" y="303" font-size="12" text-anchor="middle" fill="#666666">1× is Windows</text>
+<text x="350.4" y="303" text-anchor="middle" font-size="12" fill="#666666">1× is Windows</text>
 </svg>

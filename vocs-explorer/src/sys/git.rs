@@ -167,52 +167,132 @@ mod tests {
         let filter = |at: &Path, name: &str| {
             std::fs::write(at.join(".gitattributes"), format!("* filter={name}\n")).unwrap();
         };
+        let set = |at: &Path, name: &str, to: &str| git(at, &["config", name, to]);
         type Prepare<'a> = &'a dyn Fn(&Path, &str);
-        let ways: [(&str, Prepare<'_>); 6] = [
-            ("clean", &|at, run| {
+        // Whether the marks are still there. Without them, nobody is told anything wrong.
+        let ways: [(&str, bool, Prepare<'_>); 9] = [
+            ("clean", true, &|at, run| {
                 filter(at, "x");
-                git(at, &["config", "filter.x.clean", run]);
+                set(at, "filter.x.clean", run);
             }),
-            ("process", &|at, run| {
+            ("process", true, &|at, run| {
                 filter(at, "x");
-                git(at, &["config", "filter.x.process", run]);
+                set(at, "filter.x.process", run);
             }),
-            ("another file", &|at, run| {
+            ("another file", false, &|at, run| {
                 filter(at, "x");
                 let more = format!("[filter \"x\"]\n\tclean = \"{run}\"\n");
                 std::fs::write(at.join("more.txt"), more).unwrap();
-                git(at, &["config", "include.path", "../more.txt"]);
+                set(at, "include.path", "../more.txt");
             }),
-            ("a name with a sign in it", &|at, run| {
+            ("a name with a sign in it", false, &|at, run| {
                 filter(at, "a=b");
-                git(at, &["config", "filter.a=b.clean", run]);
+                set(at, "filter.a=b.clean", run);
             }),
-            ("for this folder only", &|at, run| {
+            ("for this folder only", true, &|at, run| {
                 filter(at, "x");
-                git(at, &["config", "extensions.worktreeConfig", "true"]);
+                set(at, "extensions.worktreeConfig", "true");
                 git(at, &["config", "--worktree", "filter.x.clean", run]);
             }),
-            ("one inside of the other", &|at, run| {
+            ("one inside of the other", true, &|at, run| {
                 let inner = at.join("inner");
                 repository(&inner);
                 git(at, &["add", "inner"]);
                 filter(&inner, "y");
-                git(&inner, &["config", "filter.y.clean", run]);
+                set(&inner, "filter.y.clean", run);
+            }),
+            // Comes with Git, is there for everything, and runs what the repository names.
+            ("Git LFS", true, &|at, run| {
+                filter(at, "lfs");
+                set(at, "lfs.extension.x.clean", run);
+                set(at, "lfs.extension.x.smudge", "cat");
+                set(at, "lfs.extension.x.priority", "0");
+            }),
+            ("something missing", false, &|at, run| {
+                lose_the_commit(at);
+                set(at, "remote.origin.url", "ssh://example.invalid/x");
+                set(at, "core.sshCommand", run);
+            }),
+            ("something missing nearby", false, &|at, run| {
+                lose_the_commit(at);
+                set(at, "remote.origin.url", ".");
+                set(at, "remote.origin.uploadpack", run);
             }),
         ];
-        for (way, prepare) in ways {
+        for (way, marks, prepare) in ways {
             let s = Scratch::new("git");
             let (at, mark) = (s.path().join("downloaded"), s.path().join("it ran.txt"));
             repository(&at);
             let text = mark.display().to_string().replace('\\', "/");
-            prepare(&at, &format!("echo ran > '{text}'; cat"));
+            prepare(&at, &format!("sh -c 'echo ran > {text}'"));
             let found = status(&at);
             assert!(!mark.exists(), "{way}: a program of the folder ran");
-            if let Some(found) = found {
-                assert_eq!(found.changes.get("readme.txt"), Some(&Change::Changed), "{way}");
-            } else {
-                assert_eq!(way, "a name with a sign in it");
-            }
+            let readme = found.as_ref().and_then(|f| f.changes.get("readme.txt"));
+            assert_eq!(readme, marks.then_some(&Change::Changed), "{way}");
         }
+    }
+
+    /// Git gets what is missing from where the repository says that it came from.
+    fn lose_the_commit(at: &Path) {
+        for (name, to) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+        ] {
+            git(at, &["config", name, to]);
+        }
+        let head = Command::new("git").arg("-C").arg(at).args(["rev-parse", "HEAD"]).output();
+        let head = String::from_utf8(head.unwrap().stdout).unwrap();
+        let (folder, name) = head.trim().split_at(2);
+        let object = at.join(".git/objects").join(folder).join(name);
+        std::fs::rename(object, at.join("lost")).unwrap();
+    }
+
+    /// 192.0.2.1 is set aside for documentation, so nobody ever answers there. Windows would sign
+    /// in by itself where somebody does.
+    #[test]
+    fn looking_at_a_folder_goes_to_no_server_that_it_names() {
+        const SERVER: &str = "//192.0.2.1/share/x";
+        type Prepare<'a> = &'a dyn Fn(&Path);
+        let write = |at: &Path, name: &str, text: &str| {
+            std::fs::write(at.join(name), text).unwrap();
+        };
+        let ways: [(&str, Prepare<'_>); 5] = [
+            ("the files", &|at| git(at, &["config", "core.worktree", SERVER])),
+            ("what to leave out", &|at| git(at, &["config", "core.excludesFile", SERVER])),
+            ("more settings", &|at| git(at, &["config", "include.path", SERVER])),
+            ("more objects", &|at| write(at, ".git/objects/info/alternates", SERVER)),
+            ("the repository", &|at| {
+                std::fs::rename(at.join(".git"), at.join("elsewhere")).unwrap();
+                write(at, ".git", &format!("gitdir: {SERVER}"));
+            }),
+        ];
+        for (way, prepare) in ways {
+            let s = Scratch::new("git-server");
+            let at = s.path().join("downloaded");
+            repository(&at);
+            prepare(&at);
+            let begin = std::time::Instant::now();
+            let found = status(&at);
+            let took = begin.elapsed();
+            assert!(took < Duration::from_secs(5), "{way}: asked a server for {took:?}");
+            assert!(found.is_none(), "{way}");
+        }
+    }
+
+    #[test]
+    fn ordinary_repositories_keep_their_marks() {
+        let s = Scratch::new("git-usual");
+        let at = s.path().join("one");
+        repository(&at);
+        // Only where to fetch from, which nobody does here.
+        git(&at, &["config", "remote.origin.url", "//192.0.2.1/share/x.git"]);
+        git(&at, &["config", "core.hooksPath", "hooks"]);
+        // What it says about a second working tree is in the first one.
+        git(&at, &["worktree", "add", "-q", "../two"]);
+        let two = s.path().join("two");
+        std::fs::write(two.join("new.txt"), "new").unwrap();
+        assert_eq!(status(&at).unwrap().changes.get("readme.txt"), Some(&Change::Changed));
+        assert_eq!(status(&two).unwrap().changes.get("new.txt"), Some(&Change::New));
     }
 }

@@ -84,6 +84,12 @@ pub struct How {
 /// Always comes back with something to show, whatever is in the file.
 pub fn load(path: &Path, entry: &Entry, how: How, wake: &Wake) -> Loaded {
     if entry.is_folder() {
+        if entry.is_offline() {
+            return Loaded::new(View::Card(
+                None,
+                "Cloud folder. Open it to list its contents.".into(),
+            ));
+        }
         return Loaded::new(View::Folder);
     }
     if entry.is_offline() {
@@ -119,7 +125,7 @@ fn special(path: &Path, entry: &Entry, how: How, wake: &Wake) -> Option<Loaded> 
                 })
                 .flatten();
             let mut facts = Vec::new();
-            if player.error().is_none() {
+            if player.error().is_none() || player.duration() > 0.0 {
                 facts.push(("Length", clock(player.duration())));
                 if player.has_video() {
                     let [w, h] = player.size();
@@ -151,7 +157,14 @@ fn special(path: &Path, entry: &Entry, how: How, wake: &Wake) -> Option<Loaded> 
         }
         Kind::Archive => archive::load(path, &ending),
         Kind::Model => {
-            let mesh = model::load(path, &ending)?;
+            let Some(mesh) = model::load(path, &ending) else {
+                return (ending == "3mf").then(|| {
+                    Loaded::new(View::Card(
+                        None,
+                        "This 3MF build is incomplete or uses unsupported features.".into(),
+                    ))
+                });
+            };
             let [w, d, h] = mesh.extent();
             let facts = vec![
                 ("Triangles", count(mesh.triangles.len() as u64)),
@@ -197,7 +210,9 @@ fn special(path: &Path, entry: &Entry, how: How, wake: &Wake) -> Option<Loaded> 
                 Some(Loaded::with(View::Tables(vec![sheet]), facts))
             }
             "sqlite" | "sqlite3" | "db" | "db3" => {
-                let sheets = table::database(path)?;
+                let Some(sheets) = table::database(path) else {
+                    return Some(Loaded::new(View::Card(None, "Database busy, empty or unreadable. Close any writer and refresh for a consistent preview.".into())));
+                };
                 let facts = vec![("Tables", count(sheets.len() as u64))];
                 Some(Loaded::with(View::Tables(sheets), facts))
             }
@@ -334,16 +349,23 @@ fn fill(from: &mut impl Read, to: &mut [u8]) -> std::io::Result<usize> {
 
 fn csv(path: &Path, ending: &str) -> Option<Loaded> {
     let (text, cut) = read_text(path)?;
-    let sheet = table::csv(&text.text, (ending == "tsv").then_some('\t'))?;
+    let mut sheet = table::csv(&text.text, (ending == "tsv").then_some('\t'))?;
+    if cut {
+        sheet.total = None;
+    }
     let mut facts = vec![
         (
             "Rows",
-            format!("{}{}", count(sheet.rows.len() as u64), if cut { " or more" } else { "" }),
+            match (sheet.total, cut) {
+                (_, true) => format!("First {}", count(sheet.rows.len() as u64)),
+                (Some(total), false) => count(total),
+                (None, false) => count(sheet.rows.len() as u64),
+            },
         ),
         ("Columns", count(sheet.columns.len() as u64)),
     ];
     if cut {
-        facts.push(("Shown", format!("the first {}", bytes(text::MOST as u64))));
+        facts.push(("Read", format!("the first {}", bytes(text::MOST as u64))));
     }
     Some(Loaded::with(View::Tables(vec![sheet]), facts).source(text))
 }
@@ -461,6 +483,14 @@ mod tests {
             let view = is(&name, b"\0\x01\x02 not what it says \0\xff\xfe").view;
             assert!(matches!(view, View::Hex(_) | View::Card(..)), "{name}");
         }
+    }
+
+    #[test]
+    fn cloud_directory_does_not_start_measurement() {
+        let entry = Entry::new("cloud", crate::model::entry::FOLDER | 0x0040_0000);
+        let wake: Wake = Arc::new(|| {});
+        let loaded = load(Path::new("absent"), &entry, How { volume: 0., most: 128 }, &wake);
+        assert!(matches!(loaded.view, View::Card(None, _)));
     }
 
     #[test]

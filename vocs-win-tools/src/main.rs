@@ -16,19 +16,29 @@ fn main() -> eframe::Result {
         watch(&places);
         return Ok(());
     }
-    if let [flag, pid] = &args[..]
-        && flag == AFTER_FLAG
-    {
-        take_over(pid, &places);
-    } else if !places.is_home() && open_installed(&places) {
-        return Ok(());
-    }
-    let Some(_only) = Only::claim(&format!("{OWN}{}", trial())) else {
-        ui::show_other();
-        return Ok(());
+    let handoff = match &args[..] {
+        [flag, pid, confirm] if flag == AFTER_FLAG && confirm == "--confirm" => {
+            pid.parse::<u32>().ok()
+        }
+        _ => None,
     };
-    // Also puts right what was interrupted. Nobody else changes files now.
-    place::clean(&places.folder);
+    let claim = || Only::claim(&format!("{OWN}{}", trial()));
+    let mut only = None;
+    if handoff.is_none() {
+        if let [flag, pid] = &args[..]
+            && flag == AFTER_FLAG
+        {
+            // Previous installer versions did not require a readiness signal.
+            take_over(pid, &places);
+        } else if !places.is_home() && open_installed(&places) {
+            return Ok(());
+        }
+        only = claim();
+        if only.is_none() {
+            ui::show_other();
+            return Ok(());
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(TITLE)
@@ -38,7 +48,30 @@ fn main() -> eframe::Result {
             .with_min_inner_size([480.0, 320.0]),
         ..Default::default()
     };
-    eframe::run_native(OWN, options, Box::new(move |cc| Ok(Box::new(App::new(cc, places)))))
+    eframe::run_native(
+        OWN,
+        options,
+        Box::new(|cc| {
+            if let Some(pid) = handoff {
+                std::fs::write(places.folder.join(format!(".ready-{pid}")), b"ready")?;
+                if !programs::wait(pid, 30_000) {
+                    return Err("The previous installer is still open".into());
+                }
+                only = claim();
+                if only.is_none() {
+                    return Err("Another installer took over".into());
+                }
+                take_over(&pid.to_string(), &places);
+            }
+            // No other writer can be in the middle of a transaction now.
+            let recovery = place::clean(&places.folder).err();
+            let mut app = App::new(cc, places);
+            if let Some(error) = recovery {
+                app.recovery_error(error);
+            }
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 /// Something that keeps a trial apart from the real one.

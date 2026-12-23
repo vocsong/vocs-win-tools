@@ -5,6 +5,7 @@ use super::theme::{self, Palette, glyph};
 use super::widgets::{self, icon, primary};
 use super::{Go, Shell};
 use crate::model::format::{count, plural};
+use crate::model::snapshot::{Proc, Snapshot, Status};
 use crate::sys::locks::{self, LockHit, Progress};
 use crate::sys::pick;
 use eframe::egui::{
@@ -142,8 +143,9 @@ impl Locks {
                     ui.label(RichText::new(title).font(theme::strong()));
                     let s = shell.snapshot.clone();
                     let keys: Vec<_> =
-                        hits.iter().filter_map(|h| s.by_pid(h.pid)).map(|p| p.key).collect();
-                    if keys.len() > 1 && ui.button("End all…").clicked() {
+                        hits.iter().filter_map(|h| holder(&s, h)).map(|p| p.key).collect();
+                    if keys.len() == hits.len() && keys.len() > 1 && ui.button("End all…").clicked()
+                    {
                         shell.end(&keys, false);
                     }
                 });
@@ -158,9 +160,13 @@ impl Locks {
     }
 }
 
+fn holder<'a>(s: &'a Snapshot, hit: &LockHit) -> Option<&'a Proc> {
+    s.get(hit.key?).filter(|p| p.status != Status::Exited)
+}
+
 fn hit(ui: &mut Ui, shell: &mut Shell, hit: &LockHit, p: &'static Palette) {
     let s = shell.snapshot.clone();
-    let process = s.by_pid(hit.pid);
+    let process = holder(&s, hit);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
         let rect = Rect::from_min_size(rect.min, vec2(16.0, 16.0));
@@ -175,6 +181,8 @@ fn hit(ui: &mut Ui, shell: &mut Shell, hit: &LockHit, p: &'static Palette) {
             if ui.button((icon(glyph::STOP).color(p.critical), "End")).clicked() {
                 shell.end(&[process.key], false);
             }
+        } else {
+            ui.label(RichText::new("Process changed or unavailable. Search again.").color(p.dim));
         }
     });
     for item in hit.items.iter().take(12) {
@@ -184,5 +192,28 @@ fn hit(ui: &mut Ui, shell: &mut Shell, hit: &LockHit, p: &'static Palette) {
     if hit.items.len() > 12 {
         let more = format!("and {} more", hit.items.len() - 12);
         ui.label(RichText::new(more).font(theme::small()).color(p.dim));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::snapshot::testing::{proc, snapshot};
+
+    #[test]
+    fn lock_actions_never_follow_a_reused_pid() {
+        let old = proc(44, 0, "old.exe");
+        let mut hit =
+            LockHit { pid: 44, key: Some(old.key), name: old.name.to_string(), items: vec![] };
+        let mut replacement = proc(44, 0, "new.exe");
+        replacement.key.start += 1;
+        let mut s = snapshot(vec![old, replacement]);
+        assert_eq!(holder(&s, &hit).unwrap().key, hit.key.unwrap());
+        s.procs[0].status = Status::Exited;
+        assert!(holder(&s, &hit).is_none());
+        s.procs.remove(0);
+        assert!(holder(&s, &hit).is_none());
+        hit.key = None;
+        assert!(holder(&s, &hit).is_none());
     }
 }

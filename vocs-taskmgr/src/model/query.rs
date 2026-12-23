@@ -244,10 +244,29 @@ fn parse_test(word: &str) -> Result<Test, String> {
 
 impl Query {
     pub fn parse(input: &str) -> Self {
+        Self::parse_inner(input, false)
+    }
+
+    /// A filter for a destructive command must never silently drop a predicate.
+    pub fn for_termination(input: &str) -> Result<Self, String> {
+        if !input.matches('"').count().is_multiple_of(2) {
+            return Err("Unclosed quote in the process filter.".into());
+        }
+        let mut query = Self::parse_inner(input, true);
+        match query.problem.take() {
+            Some(problem) => Err(problem),
+            None => Ok(query),
+        }
+    }
+
+    fn parse_inner(input: &str, strict: bool) -> Self {
         let mut out = Self::default();
         let mut group = Vec::new();
         for word in words(&input.to_lowercase()) {
             if word == "|" || word == "or" {
+                if strict && group.is_empty() {
+                    out.problem = Some("Missing filter before OR.".into());
+                }
                 if !group.is_empty() {
                     out.any_of.push(std::mem::take(&mut group));
                 }
@@ -258,14 +277,27 @@ impl Query {
                 Some(rest) if !rest.is_empty() && !rest.starts_with('-') => (true, rest),
                 _ => (false, word.as_str()),
             };
+            if strict
+                && (body.trim().is_empty()
+                    || matches!(body, "-" | "!")
+                    || body.trim_end().ends_with([':', '<', '>', '=']))
+            {
+                out.problem = Some(format!("Incomplete process filter: {word}"));
+                continue;
+            }
             match parse_test(body) {
                 Ok(Test::Any(text)) if text.is_empty() => {}
+                Ok(Test::Number(_, _, value)) if strict && !value.is_finite() => {
+                    out.problem = Some(format!("Number out of range: {word}"));
+                }
                 Ok(test) => group.push(Term { negate, test }),
                 Err(problem) => out.problem = Some(problem),
             }
         }
         if !group.is_empty() {
             out.any_of.push(group);
+        } else if strict && out.problem.is_none() {
+            out.problem = Some("A complete process filter is required after each OR.".into());
         }
         out
     }
@@ -437,6 +469,33 @@ mod tests {
         assert!(Query::parse("cpu>lots").problem.is_some());
         assert!(Query::parse("age>5g").problem.is_some());
         assert!(Query::parse("node").problem.is_none());
+    }
+
+    #[test]
+    fn termination_requires_complete_alternatives() {
+        for invalid in [
+            "",
+            " ",
+            "name:",
+            "name:\"   \"",
+            "or",
+            "cpu>",
+            "cpu>=",
+            "node |",
+            "or node",
+            "node || pid:2",
+            "node -name:",
+            "node or mem<",
+            "-is:",
+            "node \"foo",
+            "node or cpu>lots",
+            "!",
+        ] {
+            assert!(Query::for_termination(invalid).is_err(), "{invalid}");
+        }
+        let q = Query::for_termination("pid:4242 name:node | is:app").unwrap();
+        assert!(q.matches(&node(), 0));
+        assert!(!q.matches(&proc(100, 1, "node.exe"), 0));
     }
 
     #[test]

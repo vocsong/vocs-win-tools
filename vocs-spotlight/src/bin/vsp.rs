@@ -3,7 +3,7 @@
 use spotlight::model::config::Config;
 use spotlight::model::engine::{Asked, Engine};
 use spotlight::model::format::count;
-use spotlight::model::query::{Scope, Target};
+use spotlight::model::query::{Hit, Scope, Target};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,27 +47,28 @@ fn main() {
     let config = Config::path().map(|p| Config::load(&p)).unwrap_or_default();
     let begin = Instant::now();
     let engine = Engine::start(&config, true, Arc::new(|| {}));
+    // Normal searches can use the saved index immediately. --index always waits for this scan.
+    if let Err(error) = engine.wait_ready(index, Duration::from_secs(15 * 60)) {
+        eprintln!("vsp: {error}");
+        std::process::exit(1);
+    }
     if index {
-        wait(&engine, |e| e.status().scanning.is_some());
-        wait(&engine, |e| e.status().scanning.is_none());
         println!("{} files and folders in {:.1?}", count(engine.status().count), begin.elapsed());
         engine.close();
         return;
     }
-    // Either from disk, which is quick, or from the drives.
-    wait(&engine, |e| e.status().scanning.is_some());
     if engine.status().first {
-        eprintln!("Reading all drives for the first time…");
-        wait(&engine, |e| e.status().scanning.is_none());
         engine.close();
     }
     engine.refresh_now();
-    let answer = engine.answer_now(Asked { text, scope });
-    for hit in &answer.hits {
-        match &hit.target {
-            Target::File { path, .. } if paths => println!("{path}"),
-            _ if paths => {}
-            target => println!("{:<12} {}  {}", target.kind(), hit.title, hit.detail),
+    let answer = engine.terminal_answer(Asked { text, scope });
+    if paths {
+        for path in file_paths(&answer.hits) {
+            println!("{path}");
+        }
+    } else {
+        for hit in &answer.hits {
+            println!("{:<12} {}  {}", hit.target.kind(), hit.title, hit.detail);
         }
     }
     if time {
@@ -75,8 +76,27 @@ fn main() {
     }
 }
 
-fn wait(engine: &Engine, until: impl Fn(&Engine) -> bool) {
-    while !until(engine) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn file_paths(hits: &[Hit]) -> impl Iterator<Item = &str> {
+    hits.iter().filter_map(|hit| match &hit.target {
+        Target::File { path, .. } => Some(path.as_str()),
+        _ => None,
+    })
+}
+
+#[test]
+fn paths_mode_respects_scope_while_browsing() {
+    let root = std::env::temp_dir().join(format!("vsp-cli-scope-{}", std::process::id()));
+    let folder = root.join("subfolder");
+    let file = root.join("notes.txt");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&file, b"sample").unwrap();
+    let engine = Engine::still(Vec::new(), Default::default(), Default::default(), Arc::new(|| {}));
+    let paths = |scope| {
+        let answer = engine.answer_now(Asked { text: format!("{}\\", root.display()), scope });
+        file_paths(&answer.hits).map(std::path::PathBuf::from).collect::<Vec<_>>()
+    };
+    assert_eq!(paths(Scope::Files), [file]);
+    assert_eq!(paths(Scope::Folders), [root.clone(), folder]);
+    assert!(paths(Scope::Apps).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }

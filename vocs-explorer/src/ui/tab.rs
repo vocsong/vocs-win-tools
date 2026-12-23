@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 pub type Key = (Option<Arc<str>>, Arc<str>);
 
 struct Listed {
+    request: u64,
+    folder: PathBuf,
     entries: Result<Vec<Entry>, String>,
     watch: Option<Watch>,
 }
@@ -50,6 +52,7 @@ pub struct Tab {
     pub here: usize,
     pub problem: Option<String>,
     listing: Option<Receiver<Listed>>,
+    request: u64,
     pub sort: Sort,
     pub hidden: bool,
 
@@ -59,7 +62,8 @@ pub struct Tab {
     seeking: Option<Seeking>,
     arranged: Instant,
     /// How many were looked at, and whether there were too many matches.
-    pub sought: Option<(usize, bool)>,
+    pub sought: Option<(usize, bool, bool)>,
+    pub revision: u64,
 
     pub selected: HashSet<Key>,
     pub focus: Option<Key>,
@@ -103,6 +107,7 @@ impl Tab {
             here: 0,
             problem: None,
             listing: None,
+            request: 0,
             sort,
             hidden,
             search: String::new(),
@@ -111,6 +116,7 @@ impl Tab {
             seeking: None,
             arranged: Instant::now(),
             sought: None,
+            revision: 0,
             selected: HashSet::new(),
             focus: None,
             anchor: None,
@@ -144,7 +150,6 @@ impl Tab {
     pub fn go(&mut self, ctx: &Context, to: Option<PathBuf>, sort: Sort) {
         if to == self.folder {
             self.set_search(String::new());
-            self.arrange();
             return self.refresh(ctx);
         }
         // Going up selects the folder one came from.
@@ -165,11 +170,10 @@ impl Tab {
         if let Some(path) = &self.folder {
             self.left.insert(path.clone(), (self.offset, self.focus.clone()));
         }
-        self.set_search(String::new());
         self.folder = to;
         self.sort = sort;
         self.entries.clear();
-        self.found.clear();
+        self.set_search(String::new());
         self.order.clear();
         self.here = 0;
         self.selected.clear();
@@ -216,14 +220,18 @@ impl Tab {
     // ---- What is in it ----
 
     pub fn refresh(&mut self, ctx: &Context) {
+        if !self.query.is_empty() {
+            self.restart_search();
+        }
         self.list(ctx, false);
     }
 
     fn list(&mut self, ctx: &Context, first: bool) {
-        let Some(folder) = self.folder.clone() else {
-            self.listing = None;
-            return;
-        };
+        // Invalidate the previous worker even when the next one finishes synchronously.
+        self.listing = None;
+        self.request = self.request.wrapping_add(1);
+        let request = self.request;
+        let Some(folder) = self.folder.clone() else { return };
         self.changed = Arc::default();
         let (out, listed) = channel();
         let (changed, done) = (self.changed.clone(), ctx.clone());
@@ -235,7 +243,7 @@ impl Tab {
                 wake.request_repaint();
             });
             let entries = list::read(&folder).map_err(|e| reason(&e));
-            let _ = out.send(Listed { entries, watch });
+            let _ = out.send(Listed { request, folder, entries, watch });
             done.request_repaint();
         });
         // Most folders are read faster than the screen can show a new picture. Waiting for them
@@ -248,6 +256,10 @@ impl Tab {
     }
 
     fn take(&mut self, ctx: &Context, listed: Listed) {
+        if listed.request != self.request || self.folder.as_ref() != Some(&listed.folder) {
+            return;
+        }
+        self.revision = listed.request;
         self.watch = listed.watch;
         match listed.entries {
             Ok(entries) => {
@@ -260,9 +272,7 @@ impl Tab {
             }
         }
         self.arrange();
-        let there: HashSet<Key> = self.all().map(Entry::key).collect();
-        self.selected.retain(|k| there.contains(k));
-        self.focus = self.focus.take().filter(|k| there.contains(k));
+        self.keep_visible();
         self.select_wanted();
         self.ask_git(ctx);
     }
@@ -337,20 +347,31 @@ impl Tab {
     pub fn set_search(&mut self, text: String) {
         self.query = Query::parse(&text);
         self.search = text;
+        self.restart_search();
+    }
+
+    // Each search owns a fresh channel. Dropping the receiver discards even queued results.
+    pub fn restart_search(&mut self) {
         self.seeking = None;
         self.sought = None;
-        self.seek_at = None;
+        self.seek_at = (!self.query.is_empty()).then(|| Instant::now() + PATIENCE);
+        self.found.clear();
+        self.arrange();
+        self.keep_visible();
+    }
+
+    fn keep_visible(&mut self) {
+        if !self.selected.is_empty() {
+            let there: HashSet<Key> = (0..self.len()).map(|i| self.item(i).key()).collect();
+            self.selected.retain(|key| there.contains(key));
+        }
+        self.reconcile_focus();
     }
 
     /// After typing: this folder is filtered at once, the ones below a moment later.
     pub fn search_changed(&mut self) {
         let text = std::mem::take(&mut self.search);
         self.set_search(text);
-        self.found.clear();
-        self.arrange();
-        if !self.query.is_empty() {
-            self.seek_at = Some(Instant::now() + PATIENCE);
-        }
         // The best match is ready to be opened.
         self.selected.clear();
         self.focus = None;
@@ -396,7 +417,7 @@ impl Tab {
         for result in seeking.results.try_iter() {
             match result {
                 Found::Some(entries) => self.found.extend(entries),
-                Found::Done { seen, more } => done = Some((seen, more)),
+                Found::Done { seen, more, partial } => done = Some((seen, more, partial)),
             }
         }
         if self.found.len() != before {
@@ -494,8 +515,11 @@ impl Tab {
     }
 
     pub fn focused(&self) -> Option<&Entry> {
-        let row = self.row_of(self.focus.as_ref()?)?;
-        Some(self.item(row))
+        let key = self.focus.as_ref()?;
+        if !self.selected.contains(key) {
+            return None;
+        }
+        Some(self.item(self.row_of(key)?))
     }
 
     pub fn select_only(&mut self, row: usize) {
@@ -511,11 +535,20 @@ impl Tab {
 
     pub fn toggle(&mut self, row: usize) {
         let key = self.item(row).key();
-        if !self.selected.remove(&key) {
+        if self.selected.remove(&key) {
+            self.reconcile_focus();
+        } else {
             self.selected.insert(key.clone());
+            self.focus = Some(key.clone());
+            self.anchor = Some(key);
         }
-        self.focus = Some(key.clone());
-        self.anchor = Some(key);
+    }
+
+    pub fn reconcile_focus(&mut self) {
+        if self.focus.as_ref().is_none_or(|key| !self.selected.contains(key)) {
+            self.focus = self.selected.iter().next().cloned();
+            self.anchor.clone_from(&self.focus);
+        }
     }
 
     /// From where the selection began to this row.
@@ -528,10 +561,13 @@ impl Tab {
 
     pub fn select_all(&mut self) {
         self.selected = (0..self.len()).map(|i| self.item(i).key()).collect();
+        self.reconcile_focus();
     }
 
     pub fn select_none(&mut self) {
         self.selected.clear();
+        self.focus = None;
+        self.anchor = None;
     }
 
     /// With the arrow keys. `extend` keeps what was selected before.
@@ -560,5 +596,52 @@ pub fn folder_name(path: &Path) -> String {
     match path.file_name() {
         Some(name) => name.to_string_lossy().into_owned(),
         None => path.to_string_lossy().trim_end_matches('\\').to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn late_listing_cannot_replace_a_newer_folder_or_refresh() {
+        let ctx = Context::default();
+        let mut tab = Tab::new(&ctx, None, Sort::default(), false);
+        tab.folder = Some("fast".into());
+        tab.pretend(vec![Entry::new("current", 0)]);
+        tab.select_only(0);
+        for (request, folder) in [(tab.request, "slow"), (tab.request.wrapping_sub(1), "fast")] {
+            tab.take(
+                &ctx,
+                Listed {
+                    request,
+                    folder: folder.into(),
+                    entries: Ok(vec![Entry::new("late", 0)]),
+                    watch: None,
+                },
+            );
+            assert_eq!(tab.chosen_paths(), [Path::new("fast").join("current")]);
+        }
+    }
+
+    #[test]
+    fn focus_tracks_selection_and_stale_hits_are_removed() {
+        let mut tab = Tab::new(&Context::default(), None, Sort::default(), false);
+        tab.pretend(vec![Entry::new("a", 0), Entry::new("b", 0)]);
+        tab.select_only(0);
+        tab.toggle(1);
+        tab.toggle(1);
+        assert_eq!(tab.focused(), Some(tab.chosen()[0]));
+        tab.select_none();
+        assert!(tab.focused().is_none());
+        tab.set_search("text:hello".into());
+        tab.found.push(Entry::new("hit", 0));
+        tab.arrange();
+        tab.select_only(0);
+        tab.restart_search();
+        assert!(tab.is_searching() && tab.len() == 0 && tab.selected.is_empty());
+        tab.found.push(Entry::new("hit", 0));
+        tab.set_search(String::new());
+        assert_eq!(tab.len(), 2);
+        assert!(!tab.is_searching());
     }
 }

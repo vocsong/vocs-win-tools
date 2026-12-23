@@ -111,6 +111,17 @@ fn ending_asks_first_and_cancel_ends_nothing() {
 }
 
 #[test]
+fn tree_confirmation_survives_the_single_process_preference() {
+    let mut stage = Stage::demo((1400.0, 900.0), |c| c.confirm_end = false);
+    let shell = &mut stage.app().shell;
+    let root =
+        shell.snapshot.alive().find(|p| p.name.eq_ignore_ascii_case("explorer.exe")).unwrap().key;
+    shell.end(&[root], true);
+    assert!(matches!(shell.dialog, Some(dialogs::Dialog::End(_))));
+    assert!(!shell.jobs.busy());
+}
+
+#[test]
 fn a_whole_group_or_tree_says_how_many_end() {
     let mut s = demo_pc();
     s.tap(s.row("rustc.exe"), LEFT);
@@ -459,4 +470,21 @@ fn the_tree_starts_with_what_was_opened() {
     s.type_text("name:windowsterminal");
     let rows = s.rows();
     assert!(rows.len() == 1 && rows[0].starts_with("WindowsTerminal.exe"), "{rows:#?}");
+}
+
+#[test]
+fn a_failed_save_is_retried_on_exit_without_another_edit() {
+    let dir = std::env::temp_dir().join(format!("vtm-save-retry-{}", std::process::id()));
+    let path = dir.join("config.json");
+    std::fs::write(&dir, "block creating the parent folder").unwrap();
+    let mut stage = Stage::demo_saving_to(Some(path.clone()), (1100.0, 720.0), |_| {});
+    let app = stage.app();
+    app.shell.config.confirm_end = false;
+    app.write_config();
+    assert!(app.saved.confirm_end);
+    assert!(app.save_due.unwrap() > Instant::now());
+    std::fs::remove_file(&dir).unwrap();
+    app.write_config();
+    assert_eq!(Config::load(&path), app.shell.config);
+    std::fs::remove_dir_all(dir).unwrap();
 }

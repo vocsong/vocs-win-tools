@@ -26,6 +26,13 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+fn same_file(x: &Entry, y: &Entry) -> bool {
+    x.modified == y.modified
+        && x.size == y.size
+        && x.is_offline() == y.is_offline()
+        && x.created == y.created
+}
+
 struct Shown {
     path: PathBuf,
     entry: Entry,
@@ -35,7 +42,7 @@ struct Shown {
 
 impl Shown {
     fn is(&self, path: &Path, e: &Entry) -> bool {
-        self.path == path && self.entry.modified == e.modified && self.entry.size == e.size
+        self.path == path && same_file(&self.entry, e)
     }
 
     /// About how much memory it takes up, in bytes.
@@ -62,7 +69,7 @@ impl Shown {
     fn may_stay(&self) -> bool {
         let view = &self.loaded.view;
         let files = matches!(view, View::Media(..) | View::Pdf(_) | View::Font(..) | View::Hex(_));
-        !files && !matches!(view, View::Moving(_))
+        !files && !self.entry.is_database() && !matches!(view, View::Moving(_))
     }
 }
 
@@ -133,6 +140,7 @@ struct Loading {
 #[derive(Default)]
 pub struct Look {
     wanted: Option<(PathBuf, Entry)>,
+    revision: (u64, u64),
     changed: Option<Instant>,
     loading: Option<Loading>,
     shown: Option<Shown>,
@@ -148,9 +156,20 @@ const KEEP_BYTES: usize = 96 << 20;
 
 impl Look {
     /// Says what should be shown. Cheap if it is the same as before.
-    pub fn want(&mut self, ctx: &Context, wanted: Option<(PathBuf, &Entry)>, volume: f32) {
+    pub fn want(
+        &mut self,
+        ctx: &Context,
+        wanted: Option<(PathBuf, &Entry)>,
+        volume: f32,
+        revision: (u64, u64),
+    ) {
+        // A new WAL or journal can change the visible data without touching the main file.
+        if self.revision != revision && wanted.as_ref().is_some_and(|(_, e)| e.is_database()) {
+            self.release();
+        }
+        self.revision = revision;
         let same = match (&self.wanted, &wanted) {
-            (Some((a, x)), Some((b, y))) => a == b && x.modified == y.modified && x.size == y.size,
+            (Some((a, x)), Some((b, y))) => a == b && same_file(x, y),
             (None, None) => true,
             _ => false,
         };
@@ -162,9 +181,10 @@ impl Look {
             if let Some(View::Media(player, _)) = self.shown.as_ref().map(|s| &s.loaded.view) {
                 player.pause();
             }
+            // The previous selection should never appear to be the target of a new action.
+            self.loading = None;
+            self.put_away();
             if self.wanted.is_none() {
-                self.loading = None;
-                self.put_away();
                 return;
             }
             // With an arrow key held down, only the file where it stops is loaded.
@@ -176,9 +196,8 @@ impl Look {
         let settled = self.changed.is_none_or(|c| !same || now - c > Duration::from_millis(50));
         let Some((path, entry)) = &self.wanted else { return };
         let there = self.shown.as_ref().is_some_and(|s| s.is(path, entry));
-        let coming = self.loading.as_ref().is_some_and(|l| {
-            l.path == *path && l.entry.modified == entry.modified && l.entry.size == entry.size
-        });
+        let coming =
+            self.loading.as_ref().is_some_and(|l| l.path == *path && same_file(&l.entry, entry));
         if there || coming {
             return;
         }
@@ -298,7 +317,6 @@ impl Look {
         self.poll(&ctx);
         let late =
             self.loading.as_ref().is_some_and(|l| l.since.elapsed() > Duration::from_millis(250));
-        // The last one stays until the next is there. Only if that takes long, it makes room.
         if late || self.shown.is_none() {
             if self.wanted.is_none() {
                 let text = "Select a file to look at it.\nSpace shows it in the whole window.";
@@ -1458,8 +1476,12 @@ fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, 
     line(ui.painter(), beside, &rest, theme::body(), p.dim, false);
     let r = ui.interact(top, Id::unique("weight"), Sense::hover());
     named(r, Role::Label, &weight(m.weight, " on disk"));
-    let about =
-        format!("{} in {}", many(m.files, "file", "files"), many(m.folders, "folder", "folders"));
+    let about = format!(
+        "{}{} in {}",
+        if m.partial { "Partial · " } else { "" },
+        many(m.files, "file", "files"),
+        many(m.folders, "folder", "folders")
+    );
     line(
         ui.painter(),
         Rect::from_min_size(inner.min + vec2(0.0, 30.0), vec2(inner.width(), 18.0)),

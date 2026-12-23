@@ -41,11 +41,11 @@ impl Both {
     }
 
     fn measure(&mut self) -> Snapshot {
-        let first = self.sampler.tick(None, &Slow::default(), None).snapshot;
+        let first = self.sampler.tick(None, &Slow::default(), None).unwrap().snapshot;
         self.windows.collect();
         std::thread::sleep(WINDOW);
         self.windows.collect();
-        self.sampler.tick(Some(&first), &Slow::default(), None).snapshot
+        self.sampler.tick(Some(&first), &Slow::default(), None).unwrap().snapshot
     }
 
     fn values(&mut self, counter: Counter) -> HashMap<String, f64> {

@@ -125,7 +125,8 @@ pub fn show(ui: &mut Ui, look: &Look, s: &mut Shared, open: &mut bool) {
     }
     let (files, size) = look.tally.now();
     let ready = look.tally.is_done();
-    if ready && files == 0 {
+    let items = look.tally.items.load(Relaxed);
+    if ready && items == 0 {
         let unread = look.tally.left.load(Relaxed) > 0;
         ui.label(big(if unread {
             "The recycle bin cannot be read"
@@ -139,6 +140,7 @@ pub fn show(ui: &mut Ui, look: &Look, s: &mut Shared, open: &mut bool) {
         return;
     }
     ui.label(big(if ready { "Empty the recycle bin?" } else { "Looking into the recycle bin…" }));
+    ui.label(many(items, "recycled item", "recycled items"));
     ui.label(format!("{}, {}", many(files, "file", "files"), bytes(size)));
     ui.label(
         RichText::new("From all drives with a recycle bin. This cannot be undone.").color(p.dim),

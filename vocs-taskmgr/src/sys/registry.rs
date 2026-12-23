@@ -1,7 +1,7 @@
 //! Small helpers for reading (and, for startup entries, writing) registry values.
 
 use super::{Wide, from_wide};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
     REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
@@ -29,6 +29,11 @@ pub fn load_indirect(source: &str) -> Option<String> {
 }
 
 pub fn read_string(root: HKEY, path: &str, name: &str) -> Option<String> {
+    read_optional_string(root, path, name).ok().flatten()
+}
+
+/// Use before changing a value. Access errors are not evidence that the value is absent.
+pub fn read_optional_string(root: HKEY, path: &str, name: &str) -> Result<Option<String>, String> {
     let (path, name) = (Wide::new(path), Wide::new(name));
     let mut buf = vec![0u16; 1024];
     for _ in 0..3 {
@@ -46,14 +51,17 @@ pub fn read_string(root: HKEY, path: &str, name: &str) -> Option<String> {
             )
         };
         if status == ERROR_SUCCESS {
-            return Some(from_wide(&buf));
+            return Ok(Some(from_wide(&buf)));
+        }
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
         }
         if status != windows::Win32::Foundation::ERROR_MORE_DATA {
-            return None;
+            return Err(windows::core::Error::from(status.to_hresult()).message());
         }
         buf.resize(len as usize / 2 + 2, 0);
     }
-    None
+    Err("The registry value changed while it was being read.".to_owned())
 }
 
 pub fn read_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {

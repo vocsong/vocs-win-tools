@@ -131,9 +131,10 @@ pub struct App {
     window: Option<Window>,
     config_path: Option<PathBuf>,
     saved: Config,
-    changed_at: Option<Instant>,
+    save_at: Option<Instant>,
     applied: Option<(Theme, String, String, u32, bool)>,
     closed: Vec<PathBuf>,
+    closing: bool,
     list_size: Rect,
     /// What is about to be opened, as soon as it is known what it is.
     opening: Option<Receiver<Opened>>,
@@ -208,9 +209,10 @@ impl App {
             window: None,
             config_path,
             saved: s.config.clone(),
-            changed_at: None,
+            save_at: None,
             applied: None,
             closed: Vec::new(),
+            closing: false,
             list_size: Rect::ZERO,
             opening: None,
             #[cfg(test)]
@@ -328,6 +330,8 @@ impl eframe::App for App {
 
 impl App {
     fn step(&mut self, ctx: &Context) {
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        self.closing |= requested;
         self.s.now = time::now();
         self.apply_config(ctx);
         for tab in &mut self.tabs {
@@ -346,7 +350,9 @@ impl App {
             ctx.request_repaint();
         }
         self.s.icons.poll(ctx);
+        let mut failed = false;
         for finished in self.s.jobs.poll() {
+            failed |= !finished.good;
             let Some(done) = finished.done else { continue };
             self.side.look_again();
             if matches!(finished.op, Op::Move { .. }) {
@@ -379,16 +385,48 @@ impl App {
                 if good {
                     self.s.jobs.good(text)
                 } else {
+                    failed = true;
                     self.s.jobs.problem(text)
                 }
                 self.side.look_again();
             }
         }
         self.save_config(ctx);
+        // Also runs while minimised. Keep pumping the window so the shell can finish
+        // (or the user can cancel its progress dialog) before eframe exits.
+        if self.closing && failed {
+            // Return to the normal view so the user can see what failed and retry.
+            self.closing = false;
+            if requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        } else if self.closing {
+            if self.s.jobs.is_idle() && self.s.emptying.is_none() {
+                if !requested {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else {
+                if requested {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+        }
     }
 
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        if self.closing {
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.label("Finishing file operations before closing…");
+                if ui.button("Keep window open").clicked() {
+                    self.closing = false;
+                }
+            });
+            return;
+        }
         let p = Palette::of(ui.visuals());
         self.s.drops.clear();
         self.shortcuts(&ctx);
@@ -398,6 +436,9 @@ impl App {
         self.s.jobs.show(&ctx);
         for what in std::mem::take(&mut self.s.todo) {
             self.act(&ctx, what);
+            ctx.request_repaint();
+        }
+        if self.closing {
             ctx.request_repaint();
         }
     }
@@ -450,9 +491,9 @@ impl App {
         // Nor while asking whether to delete it for good.
         let asking = matches!(self.s.dialog, Some(Dialog::Erase(_) | Dialog::RenameMany(_)));
         if (beside || self.quick) && self.s.jobs.is_idle() && !asking {
-            self.look.want(ui.ctx(), wanted, self.s.config.volume);
+            self.look.want(ui.ctx(), wanted, self.s.config.volume, (tab.id, tab.revision));
         } else if !beside && !self.quick {
-            self.look.want(ui.ctx(), None, 0.0);
+            self.look.want(ui.ctx(), None, 0.0, (tab.id, tab.revision));
         }
         if self.quick {
             return self.look.show(ui, sheet.shrink2(vec2(4.0, 4.0)), &mut self.s, true);
@@ -507,14 +548,17 @@ impl App {
             } else if tab.is_searching() {
                 parts.push(format!("{} found, still looking…", count(tab.len() as u64)));
             } else {
-                let more = tab.sought.is_some_and(|(_, more)| more);
+                let more = tab.sought.is_some_and(|(_, more, _)| more);
                 parts.push(format!(
                     "{} found{}",
                     count(tab.len() as u64),
                     if more { ", and there are more" } else { "" }
                 ));
-                if let Some((seen, _)) = tab.sought {
+                if let Some((seen, _, partial)) = tab.sought {
                     parts.push(format!("looked at {}", count(seen as u64)));
+                    if partial {
+                        parts.push("Some locations were skipped".into());
+                    }
                 }
             }
             // Adding up tens of thousands of sizes in every frame would be felt.
@@ -695,7 +739,7 @@ impl App {
                 self.s.config.hidden_files = on;
                 for tab in &mut self.tabs {
                     tab.hidden = on;
-                    tab.arrange();
+                    tab.restart_search();
                 }
             }
             Do::Zoom(by) => {
@@ -998,7 +1042,7 @@ impl App {
             if self.tabs.len() > 1 {
                 self.close_tab(self.active);
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.closing = true;
             }
         }
         let count = self.tabs.len();
@@ -1229,27 +1273,32 @@ impl App {
         self.s.config.tabs = self.tabs.iter().filter_map(|t| t.folder.clone()).collect();
         self.s.config.active = self.active;
         if self.s.config == self.saved {
-            self.changed_at = None;
+            self.save_at = None;
             return;
         }
-        let since = *self.changed_at.get_or_insert_with(Instant::now);
-        if since.elapsed() >= SAVE_AFTER {
+        let now = Instant::now();
+        let due = *self.save_at.get_or_insert(now + SAVE_AFTER);
+        if now >= due {
             self.write_config();
-        } else {
-            ctx.request_repaint_after(SAVE_AFTER);
+        }
+        if let Some(at) = self.save_at {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
         }
     }
 
     fn write_config(&mut self) {
-        self.changed_at = None;
+        self.save_at = None;
         if self.s.config == self.saved {
             return;
         }
-        self.saved = self.s.config.clone();
         if let Some(path) = &self.config_path
-            && let Err(e) = self.saved.save(path)
+            && let Err(e) = self.s.config.save(path)
         {
+            // Keep the dirty copy for a delayed retry and for on_exit.
+            self.save_at = Some(Instant::now() + Duration::from_secs(10));
             self.s.jobs.problem(format!("Settings could not be saved: {e}"));
+            return;
         }
+        self.saved = self.s.config.clone();
     }
 }

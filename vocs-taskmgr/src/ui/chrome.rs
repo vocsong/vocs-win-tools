@@ -77,7 +77,18 @@ impl App {
 
         let band = if low { 44.0 } else { 74.0 };
         let top = Rect::from_min_max(pos2(left, all.top()), pos2(all.right(), all.top() + band));
-        self.numbers(ui, p, top.shrink2(vec2(20.0, 0.0)), low);
+        if let Some(error) = self.shell.engine.sample_error() {
+            ui.scope_builder(UiBuilder::new().max_rect(top.shrink(6.0)), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(p.critical, format!("Data may be stale. {error}"));
+                    if ui.button("Retry").clicked() {
+                        self.shell.engine.refresh();
+                    }
+                });
+            });
+        } else {
+            self.numbers(ui, p, top.shrink2(vec2(20.0, 0.0)), low);
+        }
 
         // The page itself lies on a sheet with round corners.
         let sheet = Rect::from_min_max(top.left_bottom(), all.max - vec2(8.0, 8.0));

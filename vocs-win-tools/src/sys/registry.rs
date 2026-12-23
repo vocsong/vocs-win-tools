@@ -19,6 +19,11 @@ impl Drop for Key {
 }
 
 pub fn read_string(root: HKEY, path: &str, name: &str) -> Option<String> {
+    checked_string(root, path, name).ok().flatten()
+}
+
+pub fn checked_string(root: HKEY, path: &str, name: &str) -> Result<Option<String>, String> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND};
     let (path, name) = (Wide::new(path), Wide::new(name));
     let mut buf = vec![0u16; 1024];
     for _ in 0..3 {
@@ -36,14 +41,17 @@ pub fn read_string(root: HKEY, path: &str, name: &str) -> Option<String> {
             )
         };
         if status == ERROR_SUCCESS {
-            return Some(from_wide(&buf));
+            return Ok(Some(from_wide(&buf)));
         }
-        if status != windows::Win32::Foundation::ERROR_MORE_DATA {
-            return None;
+        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(None);
+        }
+        if status != ERROR_MORE_DATA {
+            return Err(windows::core::Error::from(status.to_hresult()).message());
         }
         buf.resize(len as usize / 2 + 2, 0);
     }
-    None
+    Err("The registry value kept changing".into())
 }
 
 fn create_for_write(root: HKEY, path: &str) -> Result<Key, String> {

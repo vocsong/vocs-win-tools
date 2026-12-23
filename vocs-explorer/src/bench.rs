@@ -21,42 +21,98 @@ use std::time::Instant;
 
 const TURNS: usize = 5;
 
-/// What was done, and how much of it.
-type Work<'a> = Box<dyn FnMut() -> usize + 'a>;
+#[derive(Debug, Default, PartialEq)]
+struct Sample {
+    count: usize,
+    bytes: Option<u64>,
+    paths: Vec<PathBuf>,
+}
 
-/// Prints one line for `bench/report.py`. `alike` says how close the results have to be.
+impl Sample {
+    fn count(count: usize) -> Self {
+        Self { count, ..Self::default() }
+    }
+
+    fn paths(paths: Vec<PathBuf>) -> Self {
+        Self { count: paths.len(), paths, ..Self::default() }
+    }
+}
+
+type Work<'a> = Box<dyn FnMut() -> Sample + 'a>;
+
 fn compare(what: &str, alike: f64, mut ours: Work<'_>, windows: &str, mut theirs: Work<'_>) {
     let mut times = [Vec::new(), Vec::new()];
-    let mut results = [0, 0];
+    let mut counts = [0, 0];
     for turn in 0..=TURNS {
-        // Who goes first changes, as whoever is second finds the disk cache warmer.
+        let mut results = [Sample::default(), Sample::default()];
+        let mut elapsed = [0.0; 2];
         for side in if turn % 2 == 0 { [0, 1] } else { [1, 0] } {
             let begin = Instant::now();
             results[side] = if side == 0 { ours() } else { theirs() };
-            if turn > 0 {
-                times[side].push(begin.elapsed().as_secs_f64() * 1000.0);
-            }
+            elapsed[side] = begin.elapsed().as_secs_f64() * 1000.0;
+            results[side].paths.sort_unstable();
+            counts[side] = results[side].count;
+        }
+        let [a, b] = counts.map(|n| n as f64);
+        assert!(
+            a > 0.0 && (a - b).abs() <= a.max(b) * alike,
+            "{what}: different counts on turn {turn}: {counts:?}"
+        );
+        assert_eq!(results[0].bytes, results[1].bytes, "{what}: different bytes on turn {turn}");
+        assert_eq!(results[0].paths, results[1].paths, "{what}: different paths on turn {turn}");
+        if turn > 0 {
+            times[0].push(elapsed[0]);
+            times[1].push(elapsed[1]);
         }
     }
-    let [a, b] = results.map(|n| n as f64);
-    assert!(a > 0.0 && (a - b).abs() <= a.max(b) * alike, "{what}: not the same work, {results:?}");
     let shown = times.map(|mut t| {
         t.sort_by(f64::total_cmp);
         [t[t.len() / 2], t[0], t[t.len() - 1]].map(|t| format!("{t:.1}")).join("/")
     });
-    println!("BENCH|{what}|ms|{}|{}|{windows}|{}|{}", shown[0], results[0], shown[1], results[1]);
+    println!("BENCH|{what}|ms|{}|{}|{windows}|{}|{}", shown[0], counts[0], shown[1], counts[1]);
 }
 
-fn found(root: &Path, query: &str) -> usize {
+#[test]
+#[should_panic(expected = "different counts on turn 1")]
+fn a_bad_early_sample_cannot_hide_behind_the_final_pair() {
+    let mut turn = 0;
+    compare(
+        "count",
+        0.0,
+        Box::new(move || {
+            turn += 1;
+            Sample::count(if turn == 2 { 7 } else { 10 })
+        }),
+        "reference",
+        Box::new(|| Sample::count(10)),
+    );
+}
+
+#[test]
+#[should_panic(expected = "different bytes")]
+fn size_requires_identical_byte_totals() {
+    let sample = |n| Sample { bytes: Some(n), ..Sample::count(1) };
+    compare("size", 0.0, Box::new(|| sample(1)), "reference", Box::new(|| sample(2)));
+}
+
+fn found(root: &Path, query: &str) -> Vec<PathBuf> {
     let (out, results) = channel();
     walk::search(root, Query::parse(query), true, Cancel::default(), out, || {});
-    let count = |f| if let Found::Some(list) = f { list.len() } else { 0 };
-    results.into_iter().map(count).sum()
+    let mut paths = Vec::new();
+    for result in results {
+        match result {
+            Found::Some(list) => paths.extend(list.iter().map(|e| e.path(root))),
+            Found::Done { more, partial, .. } => assert!(!more && !partial, "incomplete search"),
+        }
+    }
+    paths
 }
 
-fn lines(command: &mut Command) -> usize {
+fn lines(command: &mut Command) -> Sample {
     let out = command.output().expect("comes with Windows");
-    out.stdout.split(|b| *b == b'\n').filter(|l| l.len() > 2).count()
+    assert!(out.status.success(), "reference command failed: {:?}", out.status);
+    let text = String::from_utf8(out.stdout).expect("reference paths need UTF-8 output");
+    Sample::paths(text.lines().filter(|s| !s.is_empty()).map(PathBuf::from).collect())
 }
 
 /// The names in a folder through the interface that Explorer gets them from.
@@ -104,15 +160,21 @@ fn bench_reading() {
     compare(
         "List a folder with 5,000 entries",
         0.02,
-        Box::new(sorted),
+        Box::new(|| Sample::count(sorted())),
         "Windows shell",
-        Box::new(|| through_the_shell(system)),
+        Box::new(|| Sample::count(through_the_shell(system))),
     );
     let code = crates();
     compare(
         "Find files by name in a source tree",
-        0.001,
-        Box::new(|| found(&code, "*build.rs") + usize::from(code.join("build.rs").exists())),
+        0.0,
+        Box::new(|| {
+            let mut paths = found(&code, "*build.rs");
+            paths.extend(std::fs::read_dir(&code).unwrap().flatten().map(|e| e.path()).filter(
+                |p| p.file_name().unwrap().to_string_lossy().to_lowercase().ends_with("build.rs"),
+            ));
+            Sample::paths(paths)
+        }),
         "dir /s",
         Box::new(|| {
             let mut dir = Command::new("cmd");
@@ -121,8 +183,8 @@ fn bench_reading() {
     );
     compare(
         "Find a word inside source files",
-        0.03,
-        Box::new(|| found(&code, "text:catch_unwind ext:rs")),
+        0.0,
+        Box::new(|| Sample::paths(found(&code, "text:catch_unwind ext:rs"))),
         "findstr /s",
         Box::new(|| {
             let mut find = Command::new("findstr");
@@ -131,11 +193,13 @@ fn bench_reading() {
     );
     compare(
         "Add up a source tree",
-        0.001,
+        0.0,
         Box::new(|| {
             let last = Mutex::new(Measured::default());
             walk::measure(&code, &Cancel::default(), |m| *last.lock().unwrap() = m);
-            last.into_inner().unwrap().files as usize
+            let measured = last.into_inner().unwrap();
+            assert!(measured.done && !measured.partial);
+            Sample { bytes: Some(measured.logical), ..Sample::count(measured.files as usize) }
         }),
         "robocopy /l",
         Box::new(|| {
@@ -145,9 +209,12 @@ fn bench_reading() {
             let how = ["/l", "/e", "/bytes", "/nfl", "/ndl", "/njh", "/r:0", "/w:0", "/xj"];
             let out = robocopy.arg(&code).arg(nowhere).args(how).output().unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            let files =
-                text.lines().find(|l| l.trim_start().starts_with("Files :")).expect("a sum");
-            files.split_whitespace().nth(2).unwrap().parse().unwrap()
+            assert!(out.status.code().is_some_and(|n| (0..8).contains(&n)));
+            let total = |label: &str| -> u64 {
+                let row = text.lines().find(|l| l.trim_start().starts_with(label)).expect("a sum");
+                row.split_whitespace().nth(2).unwrap().parse().unwrap()
+            };
+            Sample { bytes: Some(total("Bytes :")), ..Sample::count(total("Files :") as usize) }
         }),
     );
 }
@@ -186,10 +253,10 @@ fn bench_deleting() {
                 assert_eq!(tally.now().0 as usize, FOLDERS * EACH);
             } else {
                 let quiet = Owner { window: 0, quiet: true };
-                Op::Erase(vec![folder.join("$RAAA")]).run(quiet).unwrap();
+                Op::Erase(vec![folder.join("$RAAA"), folder.join("$IAAA")]).run(quiet).unwrap();
             }
             times[side].push(begin.elapsed().as_secs_f64() * 1000.0);
-            assert!(!folder.join("$RAAA").exists());
+            assert!(!folder.join("$RAAA").exists() && !folder.join("$IAAA").exists());
         }
     }
     let shown = times.map(|mut t| {
@@ -198,7 +265,7 @@ fn bench_deleting() {
     });
     let n = FOLDERS * EACH;
     println!(
-        "BENCH|Empty a recycle bin with 6,000 small files|ms|{}|{n}|Windows shell|{}|{n}",
+        "BENCH|Delete one tree of 6,000 small files|ms|{}|{n}|Windows shell|{}|{n}",
         shown[0], shown[1]
     );
 }

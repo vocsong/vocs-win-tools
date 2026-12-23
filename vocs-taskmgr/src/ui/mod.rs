@@ -165,7 +165,8 @@ pub struct App {
     hidden: bool,
     /// As it is on disk.
     saved: Config,
-    changed_at: Option<Instant>,
+    save_due: Option<Instant>,
+    save_failed: bool,
     applied: Option<Applied>,
 }
 
@@ -265,7 +266,8 @@ impl App {
             quitting: false,
             hidden: false,
             saved: shell.config.clone(),
-            changed_at: None,
+            save_due: None,
+            save_failed: false,
             applied: None,
             shell,
         }
@@ -411,7 +413,8 @@ impl App {
         let now = self.shell.engine.settings();
         let interval = Duration::from_millis(c.interval_ms);
         let rules = *now.rules != c.rules;
-        let ignored = now.ignored.len() != c.ignored.len();
+        let ignored = now.ignored.len() != c.ignored.len()
+            || c.ignored.iter().any(|id| !now.ignored.contains(id));
         if now.interval != interval || rules || ignored {
             self.shell.engine.change(|s| {
                 s.interval = interval;
@@ -427,14 +430,16 @@ impl App {
     fn save_config(&mut self, ctx: &egui::Context) {
         self.shell.config.page = self.page.name().to_owned();
         if self.shell.config == self.saved {
-            self.changed_at = None;
+            self.save_due = None;
+            self.save_failed = false;
             return;
         }
-        let since = *self.changed_at.get_or_insert_with(Instant::now);
-        if since.elapsed() >= SAVE_AFTER {
+        let now = Instant::now();
+        if now >= *self.save_due.get_or_insert(now + SAVE_AFTER) {
             self.write_config();
-        } else {
-            ctx.request_repaint_after(SAVE_AFTER);
+        }
+        if let Some(due) = self.save_due {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
         }
     }
 
@@ -464,13 +469,20 @@ impl App {
         }
         if self.shell.config.close_to_tray || self.hidden {
             let s = &self.shell.snapshot;
-            let text = format!(
-                "CPU {:.0}%, memory {:.0}%, disk {:.0}%",
-                s.cpu.total,
-                s.memory.used_percent(),
-                s.disk_active()
+            let text = self.shell.engine.sample_error().map_or_else(
+                || {
+                    format!(
+                        "CPU {:.0}%, memory {:.0}%, disk {:.0}%",
+                        s.cpu.total,
+                        s.memory.used_percent(),
+                        s.disk_active()
+                    )
+                },
+                |error| format!("Data may be stale. {error}"),
             );
-            tray.show(s.cpu.total, &text, theme::DARK);
+            if !tray.show(s.cpu.total, &text, theme::DARK) {
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
         } else {
             tray.hide();
         }
@@ -504,16 +516,24 @@ impl App {
     }
 
     fn write_config(&mut self) {
-        self.changed_at = None;
+        self.save_due = None;
         if self.shell.config == self.saved {
             return;
         }
-        self.saved = self.shell.config.clone();
         if let Some(path) = &self.shell.config_path
-            && let Err(e) = self.saved.save(path)
+            && let Err(e) = self.shell.config.save(path)
         {
-            self.shell.jobs.problem(format!("Settings could not be saved: {e}"));
+            if !self.save_failed {
+                self.shell
+                    .jobs
+                    .problem(format!("Settings could not be saved. Retrying in 10 seconds. {e}"));
+            }
+            self.save_failed = true;
+            self.save_due = Some(Instant::now() + Duration::from_secs(10));
+            return;
         }
+        self.save_failed = false;
+        self.saved = self.shell.config.clone();
     }
 
     fn search(&mut self) -> Option<(&'static str, &mut String)> {

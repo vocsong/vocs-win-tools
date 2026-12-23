@@ -29,7 +29,9 @@ If Windows says it "protected your PC", choose **More info**, then **Run anyway*
 | Folders | What takes up the space on this PC, and how much more is only in the cloud |
 | Anything else | The raw bytes |
 
-Looking at a file never runs it, changes it, downloads it or uses the network. Files that are only in the cloud stay there until you open them.
+Previews skip file contents and subfolders that Windows marks as offline or requiring a download. Folder totals are labelled partial when a location was skipped. Opening a network location or a cloud folder can still contact its provider.
+
+CSV previews keep up to 100,000 rows and read up to 8 MiB. SQLite previews require a stable database with no pending journal. Close any writer and press `F5` to try again. The 3MF preview places each build item in millimetres and reports unsupported assemblies instead of showing raw mesh definitions.
 
 ![A folder of photos as tiles, with the selected one shown large](docs/photos.png)
 
@@ -42,7 +44,8 @@ There's one box, and you don't need to click it. Words match names in any order.
 | `report 2026` | Both words, anywhere in the name |
 | `*.log` | Names that end like this |
 | `ext:pdf,docx` `kind:picture` | Certain files |
-| `size:>10mb` `date:today` `date:2026-03` | By size or by when they changed |
+| `size:>10mb` `size:<=1gb` | More than 10 MiB, or at most 1 GiB |
+| `date:today` `date:2026-03` | By when files changed |
 | `text:"high water"` | What's written inside files |
 | `-draft` | Leave these out |
 
@@ -60,7 +63,7 @@ There's one box, and you don't need to click it. Words match names in any order.
 | `Delete`, `Shift+Delete` | To the recycle bin, or gone for good after asking |
 | `Ctrl+1`, `Ctrl+2` | List or tiles |
 
-**Recycle bin** in the sidebar shows how much is in it and empties it, after asking. It deletes many files at once, which was 18 times faster than Windows for 6,000 small files.
+**Recycle bin** in the sidebar shows how much is in it and empties it, after asking. The deletion benchmark used one synthetic tree of 6,000 files and an ordinary shell delete as the baseline.
 
 Press `F1` for the rest. Cut, copy, paste and dragging work with Explorer and other programs, and **More from Windows…** on a right click opens the full Windows menu.
 
@@ -85,14 +88,15 @@ On the developer's PC, next to Windows' own tools doing the same work:
 | Find a word in the code of a folder with 45,763 files | 0.3 s | 4.5 s |
 | Find files by name in that folder | 77 ms | 852 ms |
 | Add up its size | 54 ms | 555 ms |
-| Empty a recycle bin with 6,000 files | 0.3 s | 4.8 s |
+| Delete one nested tree of 6,000 files | 0.3 s | 4.8 s |
 | Open a folder in a new window | 343 ms | 635 ms |
 
 Copying and moving take as long as in Explorer, because Windows does them. It starts with about 90 MB of memory and needs more while it shows large photos. [How this was measured](../docs/performance.md).
 
 ## Good to know
 
-- Undo leaves files alone that were there before. If you copy into a folder that already exists, only what was new is taken back.
+- Undo tracks new files and folders added during a merge. It cannot restore an overwritten file. A stopped operation reports how many top-level items completed.
+- ZIP creation uses a temporary file in the destination. An existing archive is never replaced. Closing the window waits for file changes and recycle bin operations to finish.
 - Old Word and PowerPoint files (`.doc`, `.ppt`) and Outlook mail (`.msg`) show their bytes, or a small picture if Windows has one.
 - Settings are in `%APPDATA%\vocs-explorer\config.json`.
 

@@ -150,12 +150,27 @@ impl Sampler {
         previous: Option<&Snapshot>,
         slow: &Slow,
         versions: Option<&Versions>,
-    ) -> Tick {
+    ) -> Result<Tick, String> {
+        self.tick_with(previous, slow, versions, ProcessReader::read)
+    }
+
+    fn tick_with(
+        &mut self,
+        previous: Option<&Snapshot>,
+        slow: &Slow,
+        versions: Option<&Versions>,
+        read: impl FnOnce(&mut ProcessReader) -> Result<Vec<RawProcess>, i32>,
+    ) -> Result<Tick, String> {
         let begin = Instant::now();
+        // Never advance a counter, clock or process lifetime without an actual sample.
+        let raw = read(&mut self.processes)
+            .map_err(|status| format!("Cannot read the process list (0x{status:08X})."))?;
+        if raw.is_empty() {
+            return Err("Windows returned an empty process list.".into());
+        }
         let mut cost = Cost::default();
         self.seq += 1;
 
-        let raw = self.processes.read().unwrap_or_default();
         let (now, tsc) = (Instant::now(), timestamp_counter());
         let first = self.last.is_none();
         let (seconds, cycles) = match self.last.replace((now, tsc)) {
@@ -318,7 +333,7 @@ impl Sampler {
         let alive: HashSet<ProcKey> = raw.iter().map(|p| p.key).collect();
         let ended = self.part(&alive, previous, now, at);
         if let Some(previous) = previous {
-            self.gone.retain(|_, when| now - *when < MARK_FOR);
+            self.gone.retain(|key, when| !alive.contains(key) && now - *when < MARK_FOR);
             procs.extend(self.gone.keys().filter_map(|k| previous.get(*k)).map(|p| Proc {
                 usage: Usage { net: p.usage.net.map(|_| 0.0), ..Usage::default() },
                 status: Status::Exited,
@@ -368,7 +383,7 @@ impl Sampler {
             uptime: unsafe { GetTickCount64() } as f64 / 1000.0,
             cost: Cost { total: micros(begin), ..cost },
         };
-        Tick { snapshot, started, ended }
+        Ok(Tick { snapshot, started, ended })
     }
 
     /// Reads the details of processes seen for the first time.
@@ -555,13 +570,32 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_read_does_not_start_a_new_interval_or_end_every_process() {
+        let mut s = sampler();
+        let slow = Slow::default();
+        let raw = ProcessReader::default().read().unwrap();
+        let one = s.tick_with(None, &slow, None, |_| Ok(raw.clone())).unwrap();
+        let previous = Some(&one.snapshot);
+        let baseline = s.last;
+        assert!(s.tick_with(previous, &slow, None, |_| Err(-1)).is_err());
+        assert!(s.tick_with(previous, &slow, None, |_| Ok(vec![])).is_err());
+        assert_eq!(s.last, baseline);
+        assert_eq!(s.seq, one.snapshot.seq);
+        let two = s.tick_with(previous, &slow, None, |_| Ok(raw)).unwrap();
+        assert!(two.started.is_empty() && two.ended.is_empty());
+        assert_eq!(two.snapshot.seq, one.snapshot.seq + 1);
+        assert_eq!(two.snapshot.procs.len(), one.snapshot.procs.len());
+        assert!(two.snapshot.procs.windows(2).all(|p| p[0].key != p[1].key));
+    }
+
+    #[test]
     fn a_process_is_followed_from_start_to_exit_code() {
         let mut s = sampler();
         let slow = Slow::default();
-        let one = s.tick(None, &slow, None);
+        let one = s.tick(None, &slow, None).unwrap();
         assert!(one.started.is_empty() && one.ended.is_empty(), "the first look has no changes");
         let mut child = quiet_child();
-        let two = s.tick(Some(&one.snapshot), &slow, None);
+        let two = s.tick(Some(&one.snapshot), &slow, None).unwrap();
         let key = *two.started.iter().find(|k| k.pid == child.id()).expect("noticed the start");
         let p = two.snapshot.get(key).unwrap();
         assert_eq!(p.parent.map(|k| k.pid), Some(std::process::id()));
@@ -573,7 +607,7 @@ mod tests {
         let mut input = child.stdin.take().unwrap();
         std::io::Write::write_all(&mut input, b"exit 7\r\n").unwrap();
         child.wait().unwrap();
-        let three = s.tick(Some(&two.snapshot), &slow, None);
+        let three = s.tick(Some(&two.snapshot), &slow, None).unwrap();
         let end = three.ended.iter().find(|e| e.key == key).expect("noticed the end");
         assert_eq!(end.code, Some(7));
         assert_eq!(&*end.name, "cmd.exe");
@@ -581,7 +615,7 @@ mod tests {
         let p = three.snapshot.get(key).expect("still listed for a moment");
         assert_eq!((p.status, p.usage.cpu), (Status::Exited, 0.0));
         // It must not come back or be reported twice.
-        let four = s.tick(Some(&three.snapshot), &slow, None);
+        let four = s.tick(Some(&three.snapshot), &slow, None).unwrap();
         assert!(!four.started.contains(&key));
         assert!(four.ended.iter().all(|e| e.key != key));
         assert_eq!(four.snapshot.get(key).unwrap().status, Status::Exited);
@@ -591,12 +625,12 @@ mod tests {
     fn a_busy_thread_counts_as_one_processor() {
         let mut s = sampler();
         let slow = Slow::default();
-        let one = s.tick(None, &slow, None);
+        let one = s.tick(None, &slow, None).unwrap();
         let begin = Instant::now();
         while begin.elapsed() < Duration::from_millis(700) {
             std::hint::spin_loop();
         }
-        let two = s.tick(Some(&one.snapshot), &slow, None).snapshot;
+        let two = s.tick(Some(&one.snapshot), &slow, None).unwrap().snapshot;
         let me = two.by_pid(std::process::id()).unwrap();
         // Other tests run beside this one, so there may be more, but not less.
         let processors = me.usage.cpu as f64 / 100.0 * s.logical;
@@ -611,7 +645,7 @@ mod tests {
     fn listening_ports_are_credited_to_their_process() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let s = sampler().tick(None, &Slow::default(), None).snapshot;
+        let s = sampler().tick(None, &Slow::default(), None).unwrap().snapshot;
         let me = s.by_pid(std::process::id()).unwrap();
         assert!(me.ports.contains(&port), "{:?}", me.ports);
     }

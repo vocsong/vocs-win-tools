@@ -96,7 +96,9 @@ fn several(ui: &mut Ui, shell: &mut Shell, procs: &[&Proc], target: &Target) {
         }
     });
     if entry(ui, glyph::PAUSE, "Suspend").clicked() {
-        each(shell, &Action::Suspend);
+        for p in procs.iter().filter(|p| p.key.pid != std::process::id()) {
+            shell.jobs.run(&*p.name, Action::Suspend(p.key));
+        }
     }
     if entry(ui, glyph::PLAY, "Resume").clicked() {
         each(shell, &Action::Resume);
@@ -113,7 +115,7 @@ fn single(ui: &mut Ui, shell: &mut Shell, p: &Proc, target: &Target) {
     if entry(ui, glyph::STOP, "End process").clicked() {
         shell.end(&[key], false);
     }
-    if shell.snapshot.procs.iter().any(|c| c.parent == Some(key))
+    if shell.snapshot.procs.iter().any(|c| shell.snapshot.starter(c) == Some(key))
         && entry(ui, glyph::TREE, "End process and all below it").clicked()
     {
         shell.end(&[key], true);
@@ -128,9 +130,10 @@ fn single(ui: &mut Ui, shell: &mut Shell, p: &Proc, target: &Target) {
             winlist::bring_to_front(w.hwnd);
         }
     }
-    if entry(ui, glyph::REFRESH, "Restart")
-        .on_hover_text("End it and start it again with the same command, in the same folder")
-        .clicked()
+    if key.pid != std::process::id()
+        && entry(ui, glyph::REFRESH, "Restart")
+            .on_hover_text("End it and start it again with the same command, in the same folder")
+            .clicked()
     {
         shell.jobs.run(&*p.name, Action::Relaunch(key));
     }
@@ -140,7 +143,7 @@ fn single(ui: &mut Ui, shell: &mut Shell, p: &Proc, target: &Target) {
         if entry(ui, glyph::PLAY, "Resume").clicked() {
             shell.jobs.run(&*p.name, Action::Resume(key));
         }
-    } else if entry(ui, glyph::PAUSE, "Suspend").clicked() {
+    } else if key.pid != std::process::id() && entry(ui, glyph::PAUSE, "Suspend").clicked() {
         shell.jobs.run(&*p.name, Action::Suspend(key));
     }
     if let Some(tuning) = &target.tuning {

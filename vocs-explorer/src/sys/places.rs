@@ -3,7 +3,7 @@
 use super::{Wide, from_wide};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetLongPathNameW, GetVolumeInformationW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
@@ -145,7 +145,24 @@ pub fn typed(text: &str, from: &Path) -> Option<PathBuf> {
             part => clean.push(part),
         }
     }
-    Some(clean)
+    Some(whole(clean))
+}
+
+/// `C:\PROGRA~1` as `C:\Program Files`. Windows tells the whole name of everything it changed, so
+/// with the short one, nothing could be selected afterwards, or taken back.
+pub fn whole(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    // A server would have to be asked, which can take long.
+    if !text.contains('~') || text.starts_with(r"\\") {
+        return path;
+    }
+    let mut buffer = [0; 1024];
+    let length = unsafe { GetLongPathNameW(Wide::new(&path).as_pcwstr(), Some(&mut buffer)) };
+    match buffer.get(..length as usize) {
+        // It is not there.
+        None | Some([]) => path,
+        Some(name) => PathBuf::from(from_wide(name)),
+    }
 }
 
 #[cfg(test)]
@@ -176,5 +193,18 @@ mod tests {
         assert_eq!(is("~"), PathBuf::from(std::env::var("USERPROFILE").unwrap()));
         assert_eq!(is("%nope"), from.join("%nope"));
         assert_eq!(typed("  ", from), None);
+    }
+
+    /// Windows reports what it did with whole names, and would seem to talk about other files.
+    #[test]
+    fn short_names_become_whole_ones() {
+        let from = Path::new(r"C:\Windows");
+        let is = |t: &str| typed(t, from).unwrap();
+        assert_eq!(is("no such~1.txt"), from.join("no such~1.txt"));
+        assert_eq!(is(r"\\server\share\a~1"), Path::new(r"\\server\share\a~1"));
+        // Every drive with Windows on it has this one, unless somebody switched that off.
+        if Path::new(r"C:\PROGRA~1").exists() {
+            assert_eq!(is(r"C:\PROGRA~1\COMMON~1"), Path::new(r"C:\Program Files\Common Files"));
+        }
     }
 }

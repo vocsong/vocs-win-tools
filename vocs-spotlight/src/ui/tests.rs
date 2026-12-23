@@ -335,7 +335,7 @@ fn enter_waits_for_the_answer_to_what_was_typed() {
     stage.press(Modifiers::NONE, Key::Enter);
     assert_eq!((stage.app().waiting, stage.opened().as_str()), (Some(How::Open), ""));
     let asked = stage.app().asked.clone();
-    stage.app().engine.ask(asked);
+    stage.app().serial = stage.app().engine.ask(asked);
     stage.settle();
     assert!(stage.opened().contains("Notepad"), "{}", stage.opened());
 }
@@ -445,6 +445,42 @@ fn a_new_file_appears_without_moving_what_is_selected() {
     stage.settle();
     assert_eq!(stage.selected(), last);
     assert!(stage.rows().iter().any(|r| r.starts_with(&last)), "still to be seen");
+}
+
+#[test]
+fn enter_cannot_open_a_replacement_that_has_not_been_drawn() {
+    for modifiers in [Modifiers::NONE, CTRL, CTRL | Modifiers::SHIFT] {
+        let mut stage = Stage::new(|_| {});
+        stage.type_text("budget");
+        assert_eq!(stage.selected(), "Budget 2026.xlsx");
+        // The harness draws once for every queued event. Press the modifiers before the
+        // refresh. Calling stage.press here would draw the replacement before Enter.
+        stage.0.event(Event::ModifiersChanged(modifiers));
+        stage.0.step();
+        stage.app().engine.plant(|index| {
+            *index = Index::default();
+            plant(index, r"D:\budget.txt", 0);
+        });
+        stage.app().ask();
+        assert_eq!(stage.selected(), "Budget 2026.xlsx");
+        assert!(!stage.app().current());
+        for pressed in [true, false] {
+            stage.0.event(Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed,
+                modifiers,
+                repeat: false,
+            });
+        }
+        stage.0.event(Event::ModifiersChanged(Modifiers::NONE));
+        stage.settle();
+        assert_eq!(stage.opened(), "");
+        assert!(stage.app().open && stage.app().waiting.is_none());
+        assert_eq!(stage.selected(), "budget.txt");
+        stage.press(Modifiers::NONE, Key::Enter);
+        assert!(stage.opened().contains("budget.txt"));
+    }
 }
 
 #[test]
@@ -683,4 +719,59 @@ fn look() {
         }
         stage.settle();
     }
+}
+
+#[test]
+fn an_old_row_cannot_defer_a_click_or_numbered_shortcut_to_a_new_answer() {
+    for key in [false, true] {
+        let mut stage = Stage::new(|_| {});
+        stage.type_text("budget");
+        let at = stage.0.query_all_by_role(Role::ListBoxOption).next().unwrap().rect().center();
+        let app = stage.app();
+        app.text = "how to boil an egg".into();
+        app.asked.text = app.text.clone();
+        app.serial += 1;
+        if key {
+            stage.press(CTRL, Key::Num1);
+        } else {
+            stage.0.hover_at(at);
+            for pressed in [true, false] {
+                stage.0.event(Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            stage.settle();
+        }
+        assert!(stage.app().waiting.is_none());
+        let asked = stage.app().asked.clone();
+        stage.app().serial = stage.app().engine.ask(asked);
+        stage.settle();
+        assert_eq!(stage.app().shown.hits.len(), 1);
+        assert!(matches!(stage.app().shown.hits[0].target, Target::Web(_)));
+        assert_eq!(stage.opened(), "");
+        assert!(stage.app().open);
+    }
+}
+
+#[test]
+fn failed_settings_write_retries_on_close_without_another_edit() {
+    let mut stage = Stage::new(|_| {});
+    let app = stage.app();
+    let folder = std::env::temp_dir().join(format!("vsp-retry-{}", std::process::id()));
+    let path = folder.join("config.json");
+    std::fs::write(&folder, "not a folder").unwrap();
+    app.config_path = Some(path.clone());
+    app.config.preview = !app.config.preview;
+    app.save_config();
+    assert!(app.save_error.is_some());
+    assert_ne!(app.config, app.saved);
+    std::fs::remove_file(&folder).unwrap();
+    app.close(false);
+    assert!(app.save_error.is_none());
+    assert_eq!(app.config, app.saved);
+    assert_eq!(Config::load(&path), app.config);
+    std::fs::remove_dir_all(folder).unwrap();
 }

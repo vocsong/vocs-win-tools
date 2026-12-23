@@ -167,6 +167,39 @@ pub fn start_well(path: &Path, arguments: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// A handoff is ready only after the new process initializes its native UI. Ordinary startup
+/// success (including an immediate zero exit) isn't an acknowledgement.
+pub fn successor(path: &Path) -> Result<Child, String> {
+    let parent = std::process::id().to_string();
+    let signal = path.with_file_name(format!(".ready-{parent}"));
+    if signal.try_exists().map_err(|e| e.to_string())? {
+        std::fs::remove_file(&signal).map_err(|e| e.to_string())?;
+    }
+    let mut child = spawn(path, &[crate::ui::AFTER_FLAG, &parent, "--confirm"])?;
+    let timeout = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break Err("The new installer closed before it was ready".into()),
+            Err(e) => break Err(e.to_string()),
+            Ok(None) => {}
+        }
+        if signal.is_file() {
+            break Ok(());
+        }
+        if std::time::Instant::now() >= timeout {
+            break Err("The new installer did not become ready".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_file(signal);
+    if let Err(why) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(why);
+    }
+    Ok(child)
+}
+
 pub fn start(path: &Path, arguments: &[&str]) -> Result<(), String> {
     spawn(path, arguments).map(drop)
 }
@@ -190,6 +223,15 @@ pub fn show_in_folder(path: &Path) {
 mod tests {
     use super::*;
     use crate::model::place::tests::Scratch;
+
+    #[test]
+    fn handoff_rejects_launch_failure_and_early_exit() {
+        let s = Scratch::new("handoff");
+        let path = s.0.join("test.exe");
+        assert!(successor(&path).is_err());
+        std::fs::copy(r"C:\Windows\System32\whoami.exe", &path).unwrap();
+        assert!(successor(&path).is_err());
+    }
 
     #[test]
     fn programs_know_their_version() {

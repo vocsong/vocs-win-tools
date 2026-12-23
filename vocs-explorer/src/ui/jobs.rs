@@ -44,6 +44,7 @@ const LONG: Duration = Duration::from_secs(10);
 pub struct Finished {
     pub op: Op,
     pub done: Option<Done>,
+    pub good: bool,
 }
 
 impl Jobs {
@@ -123,33 +124,43 @@ impl Jobs {
                 finished.push((r.op.clone(), result));
                 false
             }
-            Err(_) => true,
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                finished.push((r.op.clone(), Err("File operation ended unexpectedly.".into())));
+                false
+            }
         });
         finished
             .into_iter()
             .map(|(op, result)| match result {
                 Ok(mut done) => {
+                    let (good, message) = op.told(&done);
                     let undo = done.undo.take();
+                    if done.limited_undo && undo.is_none() {
+                        // Never let Ctrl+Z silently cross an irreversible merge.
+                        self.undo.clear();
+                        self.parked.clear();
+                        self.toasts.retain(|t| t.undo.is_none());
+                    }
                     self.undo.iter_mut().for_each(|(_, u)| u.follow(&done.became));
                     // What can be seen anyway needs no message.
                     let plain = matches!(op, Op::NewFolder(_) | Op::NewFile(..))
                         || matches!(&op, Op::Rename(list) if list.len() == 1);
-                    let nothing = undo.is_none() && done.made.is_empty();
                     self.count += 1;
                     let number = self.count;
                     let id = undo.as_ref().map(|_| number);
-                    if !plain && !(done.stopped && nothing) {
-                        self.say(true, op.told(), id);
+                    if !plain || !good {
+                        self.say(good, message, id);
                     }
                     self.undo.extend(undo.map(|u| (number, u)));
                     if self.undo.len() > 50 {
                         self.undo.remove(0);
                     }
-                    Finished { op, done: Some(done) }
+                    Finished { op, done: Some(done), good }
                 }
                 Err(why) => {
                     self.say(false, why, None);
-                    Finished { op, done: None }
+                    Finished { op, done: None, good: false }
                 }
             })
             .collect()
@@ -261,4 +272,55 @@ fn toast(ui: &mut egui::Ui, t: &Toast) -> (bool, bool, bool) {
             });
         });
     (r.response.contains_pointer(), pressed, closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{App, Config};
+    use egui::{RawInput, ViewportCommand, ViewportEvent, ViewportId};
+
+    #[test]
+    fn failed_write_cancels_deferred_close_so_the_error_is_visible() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, Config::default(), None, &[]);
+        let (send, result) = channel();
+        let op = Op::Compress { items: Vec::new(), archive: "test.zip".into() };
+        app.s.jobs.running.push(Running { op, since: Instant::now(), result });
+        app.closing = true;
+        send.send(Err("Cannot complete ZIP".into())).unwrap();
+        let output = ctx.run_logic(&RawInput::default(), |ctx| app.step(ctx));
+        assert!(!app.closing);
+        assert!(
+            !output
+                .viewport_commands
+                .get(&ViewportId::ROOT)
+                .is_some_and(|c| c.contains(&ViewportCommand::Close))
+        );
+        assert!(
+            app.s.jobs.toasts.iter().any(|t| !t.good && t.text.contains("Cannot complete ZIP"))
+        );
+    }
+
+    #[test]
+    fn close_waits_for_pending_writes_even_when_minimised() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, Config::default(), None, &[]);
+        for op in
+            [Op::Rename(Vec::new()), Op::Compress { items: Vec::new(), archive: "test.zip".into() }]
+        {
+            let (send, result) = channel();
+            app.s.jobs.running.push(Running { op, since: Instant::now(), result });
+            let mut input = RawInput::default();
+            input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+            let output = ctx.run_logic(&input, |ctx| app.step(ctx));
+            let commands = &output.viewport_commands[&ViewportId::ROOT];
+            assert!(commands.contains(&ViewportCommand::CancelClose));
+            assert!(!commands.contains(&ViewportCommand::Close));
+            send.send(Ok(Done::default())).unwrap();
+            let output = ctx.run_logic(&RawInput::default(), |ctx| app.step(ctx));
+            assert!(output.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Close));
+            app.closing = false;
+        }
+    }
 }

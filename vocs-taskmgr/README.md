@@ -12,7 +12,7 @@ No installer needed. If Windows says it "protected your PC", choose **More info*
 
 [vocs-win-tools](../vocs-win-tools/) can install it too, and keeps it up to date.
 
-**Want it on Ctrl+Shift+Esc?** Put the file somewhere permanent, then turn on **Settings → Open with Ctrl+Shift+Esc**. It asks for administrator rights once.
+**Want it on Ctrl+Shift+Esc?** Put the file somewhere permanent, then turn on **Settings → Open with Ctrl+Shift+Esc**. It asks for administrator rights once. If a different program already owns the shortcut, turn that replacement off first.
 
 ![The process list, with live graphs for the selected program on the right](docs/details.png)
 
@@ -36,6 +36,12 @@ No installer needed. If Windows says it "protected your PC", choose **More info*
 Select a process and everything about it appears beside the list: live graphs, command line, working folder, signature, ports, and what started it. More tabs show its threads, modules, handles, connections and environment.
 
 From there or the right-click menu you can end it, close its window, suspend it, restart it with the same command, change its priority or processors, open a terminal in its folder, or save a memory dump. Priority and processor choices can be applied every time the program starts.
+
+**End tree** always asks. It targets only the listed process identities, even if another child appears before you confirm. Programs opened from the Windows desktop stay outside Explorer’s tree. File lock actions become unavailable if a process exits or its ID is reused. Run the search again to see the new owners.
+
+If Windows cannot provide a process list, the app marks the last reading stale. It keeps the history and waits for a valid reading before processing changes.
+
+**Startup** shows whether a boot or logon trigger is active. For a task with other schedules, the switch edits just the startup triggers. If the entire task is off or the change needs credentials, review that task directly in Windows Task Scheduler.
 
 ### Plain at first, more when you want it
 
@@ -91,6 +97,8 @@ vtm locks .\build        # who's using this folder
 vtm insights             # watch for 30 seconds, then say what's wrong
 vtm ps --json            # for scripts
 ```
+
+For process termination, blank filters, unfinished predicates and empty alternatives are rejected even with `--yes`. Preview your filter with `vtm ps` before using it in a script.
 
 Quote anything with `<`, `>` or `|`, or your shell will take it for itself. `vtm help` lists every command.
 

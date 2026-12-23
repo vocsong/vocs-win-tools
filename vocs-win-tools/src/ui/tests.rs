@@ -255,3 +255,14 @@ fn look() {
     stage.app().settings = true;
     shot(&mut stage, "settings");
 }
+
+#[test]
+fn a_failed_handoff_is_visible_even_when_the_version_is_current() {
+    for version in ["0.1.1", "0.1.4"] {
+        let stage = Stage::new(|s| {
+            s.here.get_mut(OWN).unwrap().installed = Version::parse(version);
+            s.problems.insert(OWN.into(), "Could not reopen the installer".into());
+        });
+        assert!(stage.says("Could not reopen the installer"));
+    }
+}

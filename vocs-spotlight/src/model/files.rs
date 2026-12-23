@@ -1,10 +1,11 @@
 //! Keeps the index of files complete: from disk at first, then from the drives, then change by change.
 
-use super::config::{Config, write_whole};
+use super::config::{Config, staging, write_whole};
 use super::index::{Index, Item, TOP};
 use crate::sys::{self, walk, watch};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -24,6 +25,7 @@ const RESCAN_EVERY: Duration = Duration::from_secs(600);
 #[derive(Clone, Debug, Default)]
 pub struct Skip {
     names: HashSet<String>,
+    cache: Option<(String, [String; 2])>,
 }
 
 /// Below `AppData` these only ever hold things that programs wrote for themselves.
@@ -42,7 +44,32 @@ const CACHES: [&str; 10] = [
 
 impl Skip {
     pub fn new(names: &[String]) -> Self {
-        Self { names: names.iter().map(|n| n.to_lowercase()).collect() }
+        Self { names: names.iter().map(|n| n.to_lowercase()).collect(), cache: None }
+    }
+
+    /// Keep just our own files out. A neighbour named index.bin in another folder is a user file.
+    fn with_cache(mut self, saved: Option<&Path>) -> Self {
+        self.cache = saved.and_then(|p| {
+            let path = std::path::absolute(p).ok()?;
+            let folder =
+                path.parent()?.to_str()?.trim_start_matches(r"\\?\").trim_end_matches('\\');
+            Some((
+                folder.to_owned(),
+                [
+                    path.file_name()?.to_str()?.to_owned(),
+                    staging(&path).file_name()?.to_str()?.to_owned(),
+                ],
+            ))
+        });
+        self
+    }
+
+    fn cache_file(&self, folder: &str, name: &str) -> bool {
+        self.cache.as_ref().is_some_and(|(parent, names)| {
+            names.iter().any(|n| n.eq_ignore_ascii_case(name))
+                && (folder.eq_ignore_ascii_case(parent)
+                    || folder.to_lowercase() == parent.to_lowercase())
+        })
     }
 
     /// Whether to stay out of the folder `name` in `parent`.
@@ -65,8 +92,9 @@ impl Skip {
 /// What build tools put into folders that can be made again. See <https://bford.info/cachedir>.
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 
-fn list(path: &str, buffer: &mut walk::Buffer) -> Option<Vec<Item>> {
-    let items = walk::list(path, buffer)?;
+fn list(path: &str, buffer: &mut walk::Buffer, skip: &Skip) -> Option<Vec<Item>> {
+    let mut items = walk::list(path, buffer)?;
+    items.retain(|i| !skip.cache_file(path, &i.name));
     match items.iter().any(|i| i.name == CACHE_TAG) {
         true => Some(Vec::new()),
         false => Some(items),
@@ -86,6 +114,46 @@ pub struct Files {
     scanned: AtomicUsize,
     scanning: AtomicBool,
     asks: Mutex<Option<Sender<Ask>>>,
+    startup: Startup,
+}
+
+/// The first scan may be over before the CLI gets scheduled. Keep its outcome independently
+/// of the progress counters, which are reset for each later scan.
+#[derive(Default)]
+struct Startup {
+    state: Mutex<Phase>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Starting,
+    Cached,
+    Ready,
+    Failed(String),
+}
+
+impl Startup {
+    fn set(&self, phase: Phase) {
+        *self.state.lock().unwrap() = phase;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, full: bool, timeout: Duration) -> Result<(), String> {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(self.state.lock().unwrap(), timeout, |phase| {
+                matches!(phase, Phase::Starting) || (full && matches!(phase, Phase::Cached))
+            })
+            .unwrap();
+        match &*state {
+            Phase::Failed(error) => Err(error.clone()),
+            Phase::Ready => Ok(()),
+            Phase::Cached if !full => Ok(()),
+            _ => Err("Timed out waiting for the file index. Run vsp --index to try again.".into()),
+        }
+    }
 }
 
 enum Ask {
@@ -108,7 +176,9 @@ impl Files {
     /// Fixed contents, for tests.
     pub fn still(index: Index) -> Self {
         let count = AtomicUsize::new(index.len());
-        Self { index: RwLock::new(index), count, ..Self::default() }
+        let files = Self { index: RwLock::new(index), count, ..Self::default() };
+        files.startup.set(Phase::Ready);
+        files
     }
 
     pub fn start(
@@ -122,7 +192,7 @@ impl Files {
         let (changes, reported) = channel();
         let mut keeper = Keeper {
             files: files.clone(),
-            skip,
+            skip: skip.with_cache(saved.as_deref()),
             saved,
             changed,
             asks,
@@ -130,15 +200,24 @@ impl Files {
             watched: HashSet::new(),
             changes,
         };
-        let _ = std::thread::Builder::new().name("changes".into()).spawn(move || {
+        if let Err(error) = std::thread::Builder::new().name("changes".into()).spawn(move || {
             while let Ok(change) = reported.recv() {
                 if to.send(Ask::Change(change)).is_err() {
                     break;
                 }
             }
-        });
-        let _ = std::thread::Builder::new().name("files".into()).spawn(move || keeper.run());
+        }) {
+            files.startup.set(Phase::Failed(format!("Could not start the file monitor: {error}")));
+        } else if let Err(error) =
+            std::thread::Builder::new().name("files".into()).spawn(move || keeper.run())
+        {
+            files.startup.set(Phase::Failed(format!("Could not start the file indexer: {error}")));
+        }
         files
+    }
+
+    pub fn wait_ready(&self, full: bool, timeout: Duration) -> Result<(), String> {
+        self.startup.wait(full, timeout)
     }
 
     pub fn read<R>(&self, look: impl FnOnce(&Index) -> R) -> R {
@@ -190,6 +269,14 @@ struct Keeper {
     changes: Sender<Change>,
 }
 
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.files.startup.set(Phase::Failed("The file indexer stopped unexpectedly.".into()));
+        }
+    }
+}
+
 impl Keeper {
     /// The index is another one now.
     fn tell(&self) {
@@ -201,11 +288,27 @@ impl Keeper {
     fn run(&mut self) {
         sys::stay_behind();
         let old = self.saved.as_ref().and_then(|p| std::fs::read(p).ok());
-        if let Some(index) = old.and_then(|data| Index::from_bytes(&data)) {
-            *self.files.index.write().unwrap() = index;
-            self.tell();
+        if let Some(mut index) = old.and_then(|data| Index::from_bytes(&data)) {
+            // Earlier versions could persist the cache's own directory entries.
+            if let Some((folder, _)) = &self.skip.cache
+                && let Some(id) = index.folder(folder)
+            {
+                let children = index.children(&HashSet::from([id]));
+                let cache: Vec<_> = children[&id]
+                    .iter()
+                    .copied()
+                    .filter(|&child| self.skip.cache_file(folder, index.name(child)))
+                    .collect();
+                index.remove(&cache);
+            }
+            if !index.is_empty() {
+                *self.files.index.write().unwrap() = index;
+                self.tell();
+                self.files.startup.set(Phase::Cached);
+            }
         }
         self.scan();
+        self.files.startup.set(Phase::Ready);
         self.save();
         self.follow();
     }
@@ -253,11 +356,11 @@ impl Keeper {
             return;
         }
         let data = self.files.read(Index::to_bytes);
-        self.dirty = write_whole(path, &data).is_err();
+        self.dirty = !unchanged(path, &data) && write_whole(path, &data).is_err();
     }
 
     fn follow(&mut self) {
-        let mut folders: HashSet<String> = HashSet::new();
+        let mut batch = Changes::default();
         let mut due: Option<Instant> = None;
         let mut saved = Instant::now();
         let mut scanned = Instant::now();
@@ -271,9 +374,8 @@ impl Keeper {
                 until = until.min(scanned + RESCAN_EVERY);
             }
             match self.asks.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Ask::Change(Change::In(folder))) => {
-                    if !self.skip.covers(&folder) {
-                        folders.insert(folder);
+                Ok(Ask::Change(Change::Name(path))) => {
+                    if batch.note(&path, &self.skip) {
                         due.get_or_insert_with(|| Instant::now() + GATHER);
                     }
                 }
@@ -282,7 +384,7 @@ impl Keeper {
                     self.watched.remove(&drive);
                 }
                 Ok(Ask::Rescan(skip)) => {
-                    self.skip = skip;
+                    self.skip = skip.with_cache(self.saved.as_deref());
                     lost = true;
                     scanned = Instant::now().checked_sub(RESCAN_EVERY).unwrap_or(scanned);
                 }
@@ -300,7 +402,7 @@ impl Keeper {
             }
             if due.is_some_and(|due| now >= due) {
                 due = None;
-                if update(&self.files.index, &std::mem::take(&mut folders), &self.skip) {
+                if update(&self.files.index, &std::mem::take(&mut batch), &self.skip) {
                     self.dirty = true;
                     self.tell();
                 }
@@ -316,6 +418,39 @@ impl Keeper {
                 lost |= new || now >= scanned + REFRESH_EVERY;
             }
         }
+    }
+}
+
+/// A scan can rebuild exactly the previous snapshot. Compare in chunks outside the index lock.
+fn unchanged(path: &Path, data: &[u8]) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    if file.metadata().map(|m| m.len()).ok() != Some(data.len() as u64) {
+        return false;
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    data.chunks(buffer.len()).all(|chunk| {
+        let block = &mut buffer[..chunk.len()];
+        file.read_exact(block).is_ok() && block == chunk
+    })
+}
+
+#[derive(Default)]
+struct Changes {
+    folders: HashSet<String>,
+    /// A name can disappear and reappear in the same collection window. Even if the final
+    /// directory entry is identical, its old descendants cannot be reused.
+    names: HashSet<String>,
+}
+
+impl Changes {
+    fn note(&mut self, path: &str, skip: &Skip) -> bool {
+        let Some((parent, name)) = path.rsplit_once('\\') else { return false };
+        if skip.cache_file(parent, name) || skip.covers(parent) {
+            return false;
+        }
+        self.folders.insert(parent.to_owned());
+        self.names.insert(path.to_owned());
+        true
     }
 }
 
@@ -349,7 +484,7 @@ fn spread(into: &RwLock<Index>, starts: Vec<(u32, String)>, skip: &Skip, count: 
             held.busy += 1;
             drop(held);
             let mut inner = Vec::new();
-            if let Some(items) = list(&path, &mut buffer).filter(|items| !items.is_empty()) {
+            if let Some(items) = list(&path, &mut buffer, skip).filter(|items| !items.is_empty()) {
                 let mut index = into.write().unwrap();
                 for item in &items {
                     let Some(child) = index.add(id, item) else { break };
@@ -376,16 +511,20 @@ fn spread(into: &RwLock<Index>, starts: Vec<(u32, String)>, skip: &Skip, count: 
 }
 
 /// Reads these folders again and takes over what is different. Whether anything was.
-fn update(index: &RwLock<Index>, folders: &HashSet<String>, skip: &Skip) -> bool {
+fn update(index: &RwLock<Index>, batch: &Changes, skip: &Skip) -> bool {
     let known: HashMap<u32, &str> = {
         let index = index.read().unwrap();
         // A folder nobody knows is either skipped or comes along with its parent.
-        folders.iter().filter_map(|f| Some((index.folder(f)?, f.trim_end_matches('\\')))).collect()
+        batch
+            .folders
+            .iter()
+            .filter_map(|f| Some((index.folder(f)?, f.trim_end_matches('\\'))))
+            .collect()
     };
     let mut buffer = walk::buffer();
     let lists: Vec<(u32, &str, Vec<Item>)> = known
         .iter()
-        .filter_map(|(&id, &path)| Some((id, path, list(path, &mut buffer)?)))
+        .filter_map(|(&id, &path)| Some((id, path, list(path, &mut buffer, skip)?)))
         .collect();
     if lists.is_empty() {
         return false;
@@ -395,12 +534,17 @@ fn update(index: &RwLock<Index>, folders: &HashSet<String>, skip: &Skip) -> bool
     let mut touched = Vec::new();
     {
         let index = index.read().unwrap();
+        let replaced: HashSet<u32> = batch.names.iter().filter_map(|p| index.folder(p)).collect();
         let children = index.children(&lists.iter().map(|l| l.0).collect());
         for (id, path, items) in &lists {
             let mut before: HashMap<(&str, bool), u32> =
                 children[id].iter().map(|&c| ((index.name(c), index.is_dir(c)), c)).collect();
             for item in items {
                 match before.remove(&(item.name.as_str(), item.dir)) {
+                    Some(child) if item.dir && replaced.contains(&child) => {
+                        gone.push(child);
+                        new.push((*id, path, item));
+                    }
                     Some(child) if index.time(child) != item.time => {
                         touched.push((child, item.time));
                     }
@@ -447,7 +591,6 @@ mod tests {
     use super::*;
     use crate::model::index::Only;
     use crate::model::text::Needle;
-    use std::path::Path;
 
     /// A real folder, and an index that starts there as if it were a drive.
     struct Plot {
@@ -484,7 +627,11 @@ mod tests {
 
         fn update(&self, folder: &str) -> bool {
             let folder = self.root.join(folder).to_string_lossy().into_owned();
-            update(&self.index, &HashSet::from([folder]), &self.skip)
+            update(
+                &self.index,
+                &Changes { folders: HashSet::from([folder]), ..Default::default() },
+                &self.skip,
+            )
         }
 
         fn has(&self, name: &str) -> bool {
@@ -551,7 +698,11 @@ mod tests {
         plot.write(r"a\b\new.txt");
         plot.write(r"a\CACHEDIR.TAG");
         let path = |folder: &str| plot.root.join(folder).to_string_lossy().into_owned();
-        assert!(update(&plot.index, &HashSet::from([path("a"), path(r"a\b")]), &plot.skip));
+        assert!(update(
+            &plot.index,
+            &Changes { folders: HashSet::from([path("a"), path(r"a\b")]), ..Default::default() },
+            &plot.skip
+        ));
         assert!(plot.has("a") && !plot.has("old.txt") && !plot.has("new.txt"));
         let packed = plot.index.read().unwrap().packed();
         *plot.index.write().unwrap() = packed;
@@ -576,5 +727,77 @@ mod tests {
         assert!(skip.covers(r"C:\Users\me\AppData\Local\Temp\x"));
         assert!(!skip.covers(r"C:\work\Temp"));
         assert!(!skip.covers(r"C:\x\my node_modules notes"));
+    }
+
+    #[test]
+    fn startup_outcome_survives_the_first_scan_and_cold_scans_time_out() {
+        let start = Startup::default();
+        assert!(start.wait(false, Duration::ZERO).unwrap_err().contains("Timed out"));
+        start.set(Phase::Cached);
+        assert!(start.wait(false, Duration::ZERO).is_ok());
+        assert!(start.wait(true, Duration::ZERO).is_err());
+        start.set(Phase::Ready);
+        for full in [true, false] {
+            assert!(start.wait(full, Duration::ZERO).is_ok());
+        }
+        start.set(Phase::Failed("no worker".into()));
+        for full in [true, false] {
+            assert_eq!(start.wait(full, Duration::ZERO).unwrap_err(), "no worker");
+        }
+    }
+
+    #[test]
+    fn renames_can_replace_a_folder_before_notifications_are_applied() {
+        let plot = Plot::new("replace");
+        plot.write(r"live\inner\old.txt");
+        plot.write(r"staged\inner\replacement.txt");
+        plot.scan();
+        std::fs::rename(plot.root.join("live"), plot.root.join("old")).unwrap();
+        std::fs::rename(plot.root.join("staged"), plot.root.join("live")).unwrap();
+        // Temp may be excluded on this PC. Simulate the retained names from one watcher batch.
+        let batch = Changes {
+            folders: HashSet::from([plot.root.to_string_lossy().into_owned()]),
+            names: ["live", "old", "staged"]
+                .map(|name| plot.root.join(name).to_string_lossy().into_owned())
+                .into(),
+        };
+        assert!(update(&plot.index, &batch, &plot.skip));
+        assert!(plot.has("old.txt") && plot.has("replacement.txt"));
+        let index = plot.index.read().unwrap();
+        assert!(index.folder(&plot.root.join("staged").to_string_lossy()).is_none());
+        for (name, parent) in [("old.txt", "old"), ("replacement.txt", "live")] {
+            let hits = index.find(&Needle::new(name), Only::Files, 0, 50, &|| false).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                PathBuf::from(index.path(hits[0].id)),
+                plot.root.join(parent).join("inner").join(name)
+            );
+        }
+    }
+
+    #[test]
+    fn our_own_index_writes_cannot_schedule_another_save() {
+        let mut plot = Plot::new("feedback");
+        let path = plot.root.join("index.bin");
+        plot.skip = plot.skip.clone().with_cache(Some(&path));
+        plot.write("index.bin");
+        plot.write("index.bin.new");
+        plot.scan();
+        assert!(!plot.has("index.bin") && !plot.has("index.bin.new"));
+        for bytes in [&b"first"[..], b"again", b"third"] {
+            assert!(!unchanged(&path, bytes));
+            write_whole(&path, bytes).unwrap();
+            assert!(unchanged(&path, bytes));
+            assert!(!plot.update(""));
+        }
+        plot.write(r"neighbour\index.bin");
+        assert!(plot.update("") && plot.has("index.bin"));
+        let skip = Skip::default().with_cache(Some(Path::new(r"C:\portable\index.bin")));
+        let mut changes = Changes::default();
+        assert!(!changes.note(r"C:\portable\index.bin", &skip));
+        assert!(!changes.note(r"C:\PORTABLE\INDEX.BIN.NEW", &skip));
+        assert!(changes.folders.is_empty());
+        assert!(changes.note(r"C:\portable\notes.txt", &skip));
+        assert!(changes.note(r"C:\other\index.bin", &skip));
     }
 }

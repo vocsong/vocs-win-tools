@@ -3,11 +3,13 @@
 use super::config::{Config, Web};
 use super::files::{Files, Status};
 use super::index::Index;
-use super::query::{Hit, KnownApp, Scope, World, search};
+use super::query::{Hit, KnownApp, Scope, Target, World, as_path, browse, search};
 use super::usage::Usage;
 use crate::sys::{self, Com, apps, walk, winlist};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,7 @@ pub struct Asked {
 #[derive(Clone, Debug, Default)]
 pub struct Answer {
     pub to: Asked,
+    pub serial: u64,
     pub hits: Vec<Hit>,
     pub took: Duration,
 }
@@ -35,10 +38,17 @@ pub struct Engine {
     at_once: bool,
 }
 
-struct Shared {
-    /// What to look for next. Only the latest matters.
-    next: Mutex<Option<Asked>>,
+#[derive(Default)]
+struct Queue {
+    next: Mutex<Option<(u64, Asked)>>,
     called: Condvar,
+}
+
+struct Shared {
+    /// Directory I/O can stall on a disconnected share. Keep the newest request of each kind.
+    search: Queue,
+    browse: Queue,
+    presence: Presence,
     /// Goes up with every request, which stops the search before it.
     serial: AtomicU64,
     answer: Mutex<Arc<Answer>>,
@@ -62,8 +72,11 @@ impl Engine {
         let changed = wake.clone();
         let files = Files::start(config.skipped(), index, Arc::new(move || changed()));
         let engine = Self::with(files, usage, config.web, wake);
-        let shared = engine.shared.clone();
-        let _ = std::thread::Builder::new().name("search".into()).spawn(move || shared.serve());
+        for (name, paths) in [("search", false), ("browse", true)] {
+            let shared = engine.shared.clone();
+            let _ =
+                std::thread::Builder::new().name(name.into()).spawn(move || shared.serve(paths));
+        }
         engine
     }
 
@@ -81,8 +94,9 @@ impl Engine {
         Self {
             at_once: false,
             shared: Arc::new(Shared {
-                next: Mutex::default(),
-                called: Condvar::new(),
+                search: Queue::default(),
+                browse: Queue::default(),
+                presence: Presence::new(wake.clone(), |path| Path::new(&walk::long(path)).exists()),
                 serial: AtomicU64::new(0),
                 answer: Mutex::default(),
                 apps: RwLock::default(),
@@ -100,20 +114,31 @@ impl Engine {
     }
 
     /// The answer comes later, through `answer`.
-    pub fn ask(&self, asked: Asked) {
+    pub fn ask(&self, asked: Asked) -> u64 {
         if self.at_once {
-            self.answer_now(asked);
-            return;
+            return self.answer_now(asked).serial;
         }
-        self.shared.serial.fetch_add(1, Relaxed);
-        *self.shared.next.lock().unwrap() = Some(asked);
-        self.shared.called.notify_one();
+        let serial = self.shared.serial.fetch_add(1, Relaxed) + 1;
+        let paths = as_path(asked.text.trim_start(), &self.shared.home).is_some();
+        let queue = if paths { &self.shared.browse } else { &self.shared.search };
+        *queue.next.lock().unwrap() = Some((serial, asked));
+        queue.called.notify_one();
+        serial
     }
 
     /// Searches right here. For the terminal and for tests.
     pub fn answer_now(&self, asked: Asked) -> Arc<Answer> {
-        let answer = self.shared.find(asked, &|| false).expect("nobody stops it");
+        let serial = self.shared.serial.fetch_add(1, Relaxed) + 1;
+        let answer = self.shared.find(serial, asked, &|| false).expect("nobody stops it");
         *self.shared.answer.lock().unwrap() = answer.clone();
+        answer
+    }
+
+    /// The CLI has no next frame in which to remove a stale favourite. Give only the recent
+    /// picks in this answer a single shared deadline, after releasing all index and UI locks.
+    pub fn terminal_answer(&self, asked: Asked) -> Answer {
+        let mut answer = (*self.answer_now(asked)).clone();
+        self.shared.presence.confirm(&mut answer.hits, Duration::from_millis(150));
         answer
     }
 
@@ -127,13 +152,19 @@ impl Engine {
         self.shared.answer.lock().unwrap().clone()
     }
 
+    pub fn wait_ready(&self, full: bool, timeout: Duration) -> Result<(), String> {
+        self.shared.files.wait_ready(full, timeout)
+    }
+
     pub fn status(&self) -> Status {
         self.shared.files.status()
     }
 
     /// Another number whenever the same question may have another answer.
     pub fn revision(&self) -> u64 {
-        self.shared.files.revision() + self.shared.seen.load(Relaxed)
+        self.shared.files.revision()
+            + self.shared.seen.load(Relaxed)
+            + self.shared.presence.revision.load(Relaxed)
     }
 
     /// The program file with this name that has a window open.
@@ -214,28 +245,49 @@ impl Engine {
 }
 
 impl Shared {
-    fn serve(&self) {
+    fn serve(&self, paths: bool) {
+        let queue = if paths { &self.browse } else { &self.search };
         loop {
-            let asked = {
-                let mut next = self.next.lock().unwrap();
+            let (serial, asked) = {
+                let mut next = queue.next.lock().unwrap();
                 loop {
                     match next.take() {
                         Some(asked) => break asked,
-                        None => next = self.called.wait(next).unwrap(),
+                        None => next = queue.called.wait(next).unwrap(),
                     }
                 }
             };
-            let serial = self.serial.load(Relaxed);
             let stopped = || self.serial.load(Relaxed) != serial;
-            if let Some(answer) = self.find(asked, &stopped) {
-                *self.answer.lock().unwrap() = answer;
-                (self.wake)();
+            if !stopped()
+                && let Some(answer) = self.find(serial, asked, &stopped)
+            {
+                let mut latest = self.answer.lock().unwrap();
+                if !stopped() {
+                    *latest = answer;
+                    drop(latest);
+                    (self.wake)();
+                }
             }
         }
     }
 
-    fn find(&self, asked: Asked, stopped: &(dyn Fn() -> bool + Sync)) -> Option<Arc<Answer>> {
+    fn find(
+        &self,
+        serial: u64,
+        asked: Asked,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Arc<Answer>> {
         let begin = Instant::now();
+        if let Some(path) = as_path(asked.text.trim_start(), &self.home) {
+            // Never hold the index, app or window locks during filesystem calls.
+            let hits = browse(
+                &path,
+                asked.scope,
+                &|folder| walk::list(folder, &mut walk::buffer()),
+                &|folder| Path::new(&walk::long(folder)).exists(),
+            );
+            return Some(Arc::new(Answer { serial, to: asked, hits, took: begin.elapsed() }));
+        }
         let apps = self.apps.read().unwrap();
         let windows = self.windows.read().unwrap();
         let usage = self.usage.lock().unwrap().clone();
@@ -252,12 +304,12 @@ impl Shared {
                 },
                 now: sys::now(),
                 home: &self.home,
-                list: &|path| walk::list(path, &mut walk::buffer()),
-                exists: &|path| Path::new(&walk::long(path)).exists(),
+                list: &|_| None,
+                exists: &|path| self.presence.cached(path),
             };
             search(&world, &asked.text, asked.scope, stopped)
         })?;
-        Some(Arc::new(Answer { to: asked, hits, took: begin.elapsed() }))
+        Some(Arc::new(Answer { serial, to: asked, hits, took: begin.elapsed() }))
     }
 
     fn look_for_apps(&self) {
@@ -275,5 +327,143 @@ impl Shared {
         *self.apps.write().unwrap() = found.into_iter().map(KnownApp::from).collect();
         self.seen.fetch_add(1, Relaxed);
         (self.wake)();
+    }
+}
+
+/// A previously picked path is presumed available until a background check says otherwise.
+/// Even a drive letter may lead to a disconnected share, so all picks use this bounded queue.
+struct Presence {
+    paths: Arc<Mutex<HashMap<String, Check>>>,
+    queue: SyncSender<String>,
+    checked: Arc<Condvar>,
+    revision: Arc<AtomicU64>,
+}
+
+struct Check {
+    present: bool,
+    /// None while the check is queued or running.
+    checked: Option<Instant>,
+}
+
+impl Presence {
+    fn new(wake: Wake, exists: impl Fn(&str) -> bool + Send + 'static) -> Self {
+        let (queue, work) = sync_channel::<String>(600);
+        let this = Self {
+            paths: Arc::default(),
+            queue,
+            checked: Arc::default(),
+            revision: Arc::default(),
+        };
+        let checked = this.checked.clone();
+        let paths = this.paths.clone();
+        let revision = this.revision.clone();
+        let _ = std::thread::Builder::new().name("recent paths".into()).spawn(move || {
+            while let Ok(path) = work.recv() {
+                let present = exists(&path);
+                let previous = paths
+                    .lock()
+                    .unwrap()
+                    .insert(path, Check { present, checked: Some(Instant::now()) });
+                checked.notify_all();
+                if previous.is_some_and(|p| p.present != present) {
+                    revision.fetch_add(1, Relaxed);
+                    wake();
+                }
+            }
+        });
+        this
+    }
+
+    fn confirm(&self, hits: &mut Vec<Hit>, timeout: Duration) {
+        let (paths, _) = self
+            .checked
+            .wait_timeout_while(self.paths.lock().unwrap(), timeout, |paths| {
+                hits.iter().any(|hit| match &hit.target {
+                    Target::File { path, .. } => {
+                        paths.get(path).is_some_and(|p| p.checked.is_none())
+                    }
+                    _ => false,
+                })
+            })
+            .unwrap();
+        hits.retain(|hit| match &hit.target {
+            Target::File { path, .. } => {
+                paths.get(path).is_none_or(|p| p.present && p.checked.is_some())
+            }
+            _ => true,
+        });
+    }
+
+    fn cached(&self, path: &str) -> bool {
+        const TTL: Duration = Duration::from_secs(30);
+        let mut paths = self.paths.lock().unwrap();
+        let present = paths.get(path).is_none_or(|p| p.present);
+        if paths.get(path).is_some_and(|p| p.checked.is_none_or(|at| at.elapsed() < TTL)) {
+            return present;
+        }
+        if paths.len() >= 1200 {
+            paths.retain(|_, p| p.checked.is_none_or(|at| at.elapsed() < TTL));
+        }
+        if paths.len() < 1200 && self.queue.try_send(path.to_owned()).is_ok() {
+            paths.insert(path.to_owned(), Check { present, checked: None });
+        }
+        present
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::query::tests::pc;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn terminal_omits_stale_favourites() {
+        let pc = pc();
+        let mut engine = Engine::still(pc.apps, pc.index, pc.usage, Arc::new(|| {}));
+        Arc::get_mut(&mut engine.shared).unwrap().presence =
+            Presence::new(Arc::new(|| {}), |_| false);
+        engine.picked(r"file:C:\gone\lost-note.txt".into(), "lost-note");
+        let answer =
+            engine.terminal_answer(Asked { text: "lost-note".into(), scope: Scope::Files });
+        assert!(answer.hits.is_empty());
+    }
+
+    #[test]
+    fn a_blocked_recent_path_cannot_block_local_search_or_the_index_writer() {
+        let pc = pc();
+        let mut engine = Engine::still(pc.apps, pc.index, pc.usage, Arc::new(|| {}));
+        let (started, check) = channel();
+        let (release, wait) = channel();
+        let (changed, updated) = channel();
+        let limit = Duration::from_secs(5);
+        Arc::get_mut(&mut engine.shared).unwrap().presence = Presence::new(
+            Arc::new(move || {
+                let _ = changed.send(());
+            }),
+            move |path| {
+                assert_eq!(path, r"\\offline\share\notes.txt");
+                started.send(()).unwrap();
+                wait.recv_timeout(limit).unwrap();
+                false
+            },
+        );
+        engine.picked(r"file:\\offline\share\notes.txt".into(), "notes");
+        let (done, result) = channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                engine.answer_now(Asked::default());
+                engine.plant(|_| {});
+                let local = engine.answer_now(Asked { text: "notep".into(), scope: Scope::Apps });
+                done.send(local.hits[0].title.clone()).unwrap();
+            });
+            check.recv_timeout(limit).unwrap();
+            assert_eq!(result.recv_timeout(limit).unwrap(), "Notepad");
+            // There is no second frame in the CLI. It must omit the unresolved favourite.
+            assert!(engine.terminal_answer(Asked::default()).hits.is_empty());
+            release.send(()).unwrap();
+        });
+        updated.recv_timeout(limit).unwrap();
+        assert!(engine.answer_now(Asked::default()).hits.is_empty());
     }
 }

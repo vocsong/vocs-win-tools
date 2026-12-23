@@ -11,7 +11,6 @@ use crate::model::config::{Config, Theme};
 use crate::model::listing::Tool;
 use crate::model::manager::{Job, Manager, OWN, Places, State, Wake, Work};
 use crate::model::state::{Auto, Here, Status};
-use crate::sys::programs;
 use eframe::egui::{
     self, Align, Color32, ColorImage, Context, FontId, Frame, Label, Layout, Margin, Rect,
     RichText, ScrollArea, Sense, TextureHandle, TextureOptions, ThemePreference, Ui, UiBuilder,
@@ -42,6 +41,8 @@ pub struct App {
     manager: Manager,
     config: Config,
     saved: Config,
+    save_retry: Option<Instant>,
+    recovery: Option<String>,
     applied: Option<(Theme, bool, [&'static str; 2])>,
     icons: HashMap<&'static str, TextureHandle>,
     /// Tools whose news are shown though there is no update.
@@ -86,6 +87,8 @@ impl App {
         Self {
             manager,
             saved: config.clone(),
+            save_retry: None,
+            recovery: None,
             config,
             applied: None,
             icons: icons.collect(),
@@ -94,6 +97,14 @@ impl App {
             window: None,
             looked: Instant::now(),
             checked: Instant::now(),
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.window.is_some() && self.config != self.saved {
+            let _ = self.config.save(&self.manager.places().config);
         }
     }
 }
@@ -113,6 +124,12 @@ impl eframe::App for App {
 }
 
 impl App {
+    pub fn recovery_error(&mut self, error: std::io::Error) {
+        self.recovery = Some(format!(
+            "An interrupted change needs recovery. Close the tools and try again. {error}"
+        ));
+    }
+
     fn step(&mut self, ctx: &Context) {
         self.apply_config(ctx);
         if self.looked.elapsed() >= LOOK_EVERY {
@@ -127,14 +144,13 @@ impl App {
         if ctx.input(|i| i.viewport().minimized) != Some(true) {
             ctx.request_repaint_after(LOOK_EVERY);
         }
-        let replaced = std::mem::take(&mut self.manager.state().replaced);
+        let replaced = self.manager.state().replaced;
         if replaced && self.window.is_some() {
-            let program = self.manager.places().folder.join(format!("{OWN}.exe"));
-            let me = std::process::id().to_string();
-            match programs::start(&program, &[AFTER_FLAG, &me]) {
-                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                Err(why) => self.manager.stay(why),
-            }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if ctx.input(|i| i.viewport().close_requested())
+            && !self.manager.state().work.is_empty()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
     }
 
@@ -159,10 +175,16 @@ impl App {
             }
             self.applied = Some(wanted);
         }
-        if self.config != self.saved {
-            self.saved = self.config.clone();
-            if self.window.is_some() {
-                let _ = self.saved.save(&self.manager.places().config);
+        if self.config == self.saved {
+            self.save_retry = None;
+        } else if self.window.is_some() && self.save_retry.is_none_or(|t| Instant::now() >= t) {
+            if self.config.save(&self.manager.places().config).is_ok() {
+                self.saved = self.config.clone();
+                self.save_retry = None;
+            } else {
+                let delay = Duration::from_secs(5);
+                self.save_retry = Some(Instant::now() + delay);
+                ctx.request_repaint_after(delay);
             }
         }
     }
@@ -172,6 +194,25 @@ impl App {
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.page);
         let room = ui.max_rect().shrink2(vec2(22.0, 0.0));
         ui.scope_builder(UiBuilder::new().max_rect(room), |ui| {
+            if let Some(problem) = &self.recovery {
+                ui.colored_label(p.critical, problem);
+                if ui.button("Retry recovery").clicked() {
+                    self.recovery = None;
+                    if let Err(error) = crate::model::place::clean(&self.manager.places().folder) {
+                        self.recovery_error(error);
+                    } else {
+                        self.manager.ask(Job::Look);
+                    }
+                }
+                return;
+            }
+            if self.save_retry.is_some() {
+                ui.colored_label(p.critical, "Settings could not be saved. Retrying shortly.");
+            }
+            if self.manager.state().handoff() {
+                ui.label("The installer is updating. Wait for it to reopen before starting another change.");
+                ui.disable();
+            }
             if self.settings {
                 return settings::show(self, ui, p);
             }
@@ -338,13 +379,16 @@ impl App {
         let name = || row.tool.name.clone();
         ui.add_enabled_ui(row.work.is_none(), |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if row.status != Status::New {
+                if row.status != Status::New || row.here.incomplete {
                     self.menu(ui, row);
                 } else {
                     ui.add_space(28.0 + ui.spacing().item_spacing.x);
                 }
                 let job = match row.status {
-                    Status::New => primary(ui, "Install").clicked().then(|| Job::Install(name())),
+                    Status::New => {
+                        let label = if row.here.incomplete { "Repair" } else { "Install" };
+                        primary(ui, label).clicked().then(|| Job::Install(name()))
+                    }
                     Status::Update { .. } => {
                         primary(ui, "Update").clicked().then(|| Job::Install(name()))
                     }
@@ -365,10 +409,13 @@ impl App {
             ui.set_min_width(200.0);
             let job = |job: Job| self.manager.ask(job);
             let name = || tool.name.clone();
-            if row.status != Status::Fine && ui.button("Open").clicked() {
+            if row.here.installed.is_some()
+                && row.status != Status::Fine
+                && ui.button("Open").clicked()
+            {
                 job(Job::Open(name()));
             }
-            if tool.quiet.is_some() {
+            if row.here.installed.is_some() && tool.quiet.is_some() {
                 let on = row.here.auto == Auto::On;
                 if ui.selectable_label(on, "Start with Windows").clicked() {
                     job(Job::Auto(name(), !on));
@@ -394,6 +441,9 @@ impl App {
                 let version = row.here.installed.map(|v| v.to_string()).unwrap_or_default();
                 let text = format!("vocs win tools {version}");
                 ui.label(RichText::new(text).font(theme::small()).color(p.faint));
+                if let Some(problem) = &row.problem {
+                    ui.colored_label(p.critical, problem);
+                }
             });
             return;
         };

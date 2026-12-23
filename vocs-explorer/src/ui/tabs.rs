@@ -133,7 +133,7 @@ impl App {
     }
 
     /// Returns where the one is that maximises.
-    fn window_buttons(&self, ui: &mut Ui, p: &Palette, at: Rect, ours: &mut Vec<Rect>) -> Rect {
+    fn window_buttons(&mut self, ui: &mut Ui, p: &Palette, at: Rect, ours: &mut Vec<Rect>) -> Rect {
         let place = |i: f32| {
             Rect::from_min_size(at.min + vec2(i * BUTTON, 0.0), vec2(BUTTON, HEIGHT - 6.0))
         };
@@ -163,7 +163,7 @@ impl App {
         }
         let red = Color32::from_rgb(0xc4, 0x2b, 0x1c);
         if button(ui, place(2.0), glyph::CLOSE_WINDOW, "Close", false, red).clicked() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            self.closing = true;
         }
         ours.extend([place(0.0), place(2.0)]);
         place(1.0)

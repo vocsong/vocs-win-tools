@@ -94,6 +94,15 @@ impl<C: Copy + PartialEq + Hash + Debug> List<C> {
         }
     }
 
+    /// Switch datasets while preserving the filter and sort. Even the same
+    /// version can refer to different items (e.g. two processes while paused).
+    pub fn change_source(&mut self) {
+        self.made = None;
+        self.order.clear();
+        self.selected = None;
+        self.reveal = false;
+    }
+
     /// How many items match the search.
     pub fn matches(&self) -> usize {
         self.order.len()
@@ -101,7 +110,7 @@ impl<C: Copy + PartialEq + Hash + Debug> List<C> {
 
     fn arrange<T: Item<C>>(&mut self, items: &[T], version: u64) {
         let wanted = (version, self.search.clone(), self.sort);
-        if self.made.as_ref() == Some(&wanted) && self.order.len() <= items.len() {
+        if self.made.as_ref() == Some(&wanted) && self.order.iter().all(|&i| i < items.len()) {
             return;
         }
         let words: Vec<String> = self.search.split_whitespace().map(str::to_lowercase).collect();
@@ -308,6 +317,24 @@ mod tests {
         assert_eq!(sorted(('n', true)), [2, 0, 1, 3]);
         assert_eq!(sorted(('t', false)), [2, 0, 3, 1]);
         assert_eq!(sorted(('t', true)), [3, 0, 2, 1]);
+    }
+
+    #[test]
+    fn a_new_source_invalidates_filtered_indices_while_paused() {
+        let mut list = List::new("test", vec![Col::new('t', "Text", 80.0)], 't', false);
+        list.search = "open".into();
+        let mut rows = [("closed", 0.0); 6];
+        rows[5] = ("open", 42.0);
+        list.arrange(&rows, 1);
+        assert_eq!(list.order, [5]);
+        list.selected = Some(42);
+        list.change_source();
+        list.arrange(&[("open", 1.0)], 1);
+        assert_eq!(list.order, [0]);
+        assert!(list.selected.is_none());
+        list.change_source();
+        list.arrange(&[("closed", 1.0)], 1);
+        assert!(list.order.is_empty());
     }
 
     #[test]

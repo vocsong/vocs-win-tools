@@ -1,4 +1,4 @@
-//! Tells which folders on a drive changed.
+//! Tells which names on a drive changed.
 
 use super::{Handle, Wide};
 use std::collections::HashSet;
@@ -12,8 +12,8 @@ use windows::Win32::Storage::FileSystem::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Something came, went or got another name in this folder.
-    In(String),
+    /// A name was added or removed. Renaming reports both endpoints.
+    Name(String),
     /// Too much happened at once to tell. Anything on this drive may have changed.
     Lost(String),
     /// The drive went away, or cannot be followed.
@@ -63,21 +63,21 @@ fn follow(root: &str, to: &Sender<Change>) -> Option<()> {
             to.send(Change::Lost(root.to_owned())).ok()?;
             continue;
         }
-        for folder in folders(&buffer[..len as usize / 4]) {
-            to.send(Change::In(format!("{root}\\{folder}"))).ok()?;
+        for path in names(&buffer[..(len as usize).div_ceil(4)]) {
+            to.send(Change::Name(format!("{root}\\{path}"))).ok()?;
         }
     }
 }
 
-/// The folders named in a chain of `FILE_NOTIFY_INFORMATION`, each once.
-fn folders(data: &[u32]) -> HashSet<String> {
+/// The paths named in a chain of `FILE_NOTIFY_INFORMATION`, each once.
+fn names(data: &[u32]) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut at = 0;
     while let [next, _action, bytes, rest @ ..] = &data[at..] {
         let units = rest.iter().flat_map(|w| [*w as u16, (*w >> 16) as u16]);
         let path: Vec<u16> = units.take(*bytes as usize / 2).collect();
         let path = String::from_utf16_lossy(&path);
-        out.insert(path.rsplit_once('\\').map_or(String::new(), |(folder, _)| folder.to_owned()));
+        out.insert(path);
         if *next == 0 || at + *next as usize / 4 >= data.len() {
             break;
         }
@@ -101,10 +101,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         std::fs::write(folder.join(r"inner\a.txt"), "").unwrap();
         std::fs::rename(folder.join(r"inner\a.txt"), folder.join("b.txt")).unwrap();
-        let mut wanted = HashSet::from([format!(r"{root}\inner"), format!(r"{root}\")]);
+        let mut wanted = HashSet::from([format!(r"{root}\inner\a.txt"), format!(r"{root}\b.txt")]);
         let until = Instant::now() + Duration::from_secs(5);
         while !wanted.is_empty() && Instant::now() < until {
-            if let Ok(Change::In(path)) = changes.recv_timeout(Duration::from_millis(100)) {
+            if let Ok(Change::Name(path)) = changes.recv_timeout(Duration::from_millis(100)) {
                 wanted.remove(&path);
             }
         }

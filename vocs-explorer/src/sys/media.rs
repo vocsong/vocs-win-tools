@@ -53,6 +53,7 @@ pub struct Player {
     state: Arc<State>,
     bitmap: Option<(IWICBitmap, [u32; 2])>,
     stamp: i64,
+    wave_length: Option<f64>,
 }
 
 // SAFETY: the media engine may be used from any thread, and so may bitmaps from WIC.
@@ -61,6 +62,68 @@ unsafe impl Send for Player {}
 /// Larger films are made smaller. More would not be seen in a preview.
 const MOST: f32 = 1600.0;
 
+/// A PCM WAVE header describes length even when Windows has no playback
+/// device. Read only chunk headers and the format, never the sample data.
+fn pcm_length(path: &Path) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !path.extension()?.eq_ignore_ascii_case("wav") {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return None;
+    }
+    let end = 8 + u64::from(u32::from_le_bytes(header[4..8].try_into().ok()?));
+    if end > file.metadata().ok()?.len() {
+        return None;
+    }
+    let mut format = None;
+    let mut pos = 12;
+    // Limit seeks even if the input has millions of tiny chunks.
+    for _ in 0..128 {
+        if pos + 8 > end {
+            return None;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk).ok()?;
+        let len = u32::from_le_bytes(chunk[4..].try_into().ok()?);
+        pos += 8 + u64::from(len);
+        if pos > end {
+            return None;
+        }
+        match &chunk[..4] {
+            b"fmt " if len >= 16 => {
+                let mut fmt = [0; 16];
+                file.read_exact(&mut fmt).ok()?;
+                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                let rate = u32::from_le_bytes(fmt[4..8].try_into().ok()?);
+                let bytes = u32::from_le_bytes(fmt[8..12].try_into().ok()?);
+                let block = u16::from_le_bytes([fmt[12], fmt[13]]);
+                let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+                if fmt[..2] != [1, 0]
+                    || bytes == 0
+                    || !bits.is_multiple_of(8)
+                    || channels.checked_mul(bits / 8)? != block
+                    || rate.checked_mul(u32::from(block))? != bytes
+                {
+                    return None;
+                }
+                format = Some((bytes, u32::from(block)));
+            }
+            b"data" => {
+                let (bytes, block) = format?;
+                return len.is_multiple_of(block).then_some(f64::from(len) / f64::from(bytes));
+            }
+            _ => {}
+        }
+        pos += pos % 2; // RIFF chunks start at an even offset.
+    }
+    None
+}
+
 impl Player {
     pub fn open(path: &Path, volume: f32, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
         static STARTED: Once = Once::new();
@@ -68,6 +131,7 @@ impl Player {
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         });
         let _com = Com::free();
+        let wave_length = pcm_length(path);
         let state = Arc::new(State::default());
         let listener: IMFMediaEngineNotify =
             Listener { state: state.clone(), wake: Box::new(wake) }.into();
@@ -86,7 +150,7 @@ impl Player {
             engine.SetVolume(f64::from(volume))?;
             engine.SetSource(&BSTR::from(&*path.to_string_lossy()))?;
             engine.Load()?;
-            Ok(Self { engine, state, bitmap: None, stamp: i64::MIN })
+            Ok(Self { engine, state, bitmap: None, stamp: i64::MIN, wave_length })
         }
     }
 
@@ -99,7 +163,7 @@ impl Player {
         match self.state.error.load(Relaxed) {
             0 => None,
             5 => Some("This is protected against playing here."),
-            _ => Some("Windows has no codec for this."),
+            _ => Some("Windows could not play this media. Check the output device and codec."),
         }
     }
 
@@ -117,7 +181,7 @@ impl Player {
 
     pub fn duration(&self) -> f64 {
         let d = unsafe { self.engine.GetDuration() };
-        if d.is_finite() { d.max(0.0) } else { 0.0 }
+        if d.is_finite() && d > 0.0 { d } else { self.wave_length.unwrap_or(0.0) }
     }
 
     pub fn time(&self) -> f64 {
@@ -233,11 +297,35 @@ pub mod tests {
     }
 
     #[test]
+    fn wave_length_skips_metadata_and_rejects_invalid_formats() {
+        let s = Scratch::new("wave-length");
+        let mut bytes = tone();
+        bytes.splice(12..12, *b"JUNK\x01\0\0\0x\0");
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(pcm_length(&s.file("padded.WAV", &bytes)), Some(0.5));
+        assert_eq!(pcm_length(&s.file("short.wav", &bytes[..64])), None);
+        let mut invalid = tone();
+        invalid[28..32].fill(0);
+        assert_eq!(pcm_length(&s.file("bad-rate.wav", &invalid)), None);
+        invalid = tone();
+        invalid[20] = 2;
+        assert_eq!(pcm_length(&s.file("compressed.wav", &invalid)), None);
+    }
+
+    #[test]
     fn knows_the_length_of_a_sound() {
         let s = Scratch::new("media");
         let player = Player::open(&s.file("a.wav", &tone()), 0.0, || {}).unwrap();
         wait(&player);
-        assert_eq!(player.error(), None);
+        // Servers can read the file without being able to open an audio device.
+        // A playback error must remain visible even when duration is available.
+        if let Some(error) = player.error() {
+            assert!(!error.is_empty());
+            assert_eq!(player.wave_length, Some(0.5));
+        } else {
+            assert!(player.is_ready());
+        }
         assert!((player.duration() - 0.5).abs() < 0.05, "{}", player.duration());
         assert!(!player.has_video() && !player.is_playing());
         let bad = Player::open(&s.file("bad.mp4", b"no film"), 0.0, || {}).unwrap();

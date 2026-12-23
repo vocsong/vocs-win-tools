@@ -50,6 +50,8 @@ For plain words, a web search is always one of the choices. It learns, too: apps
 
 Right-click a row to open it, show it in its folder, copy its path, or make spotlight forget that you picked it.
 
+While a new search runs, clicking an old row or pressing its numbered shortcut has no effect. Enter can wait for the new search to finish.
+
 ## In the terminal: `vsp`
 
 ```powershell
@@ -58,7 +60,9 @@ vsp --files --paths tax  # only paths, one per line, for scripts
 vsp --time report        # also how long it took
 ```
 
-`vsp --help` lists the rest.
+`vsp --help` lists the rest. For a path such as `~\Downloads\`, `--files` shows only files. The `--folders` option includes the folder itself and its subfolders. App, window and settings filters return no results for paths.
+
+Searches can start from a saved index. The CLI allows up to 150 ms in total to confirm previously picked paths and omits any still unverified at that point. The `--index` option waits for a fresh scan. If the indexer fails to start or the wait reaches 15 minutes, `vsp` prints a diagnostic and exits with status 1.
 
 ## How fast is it?
 
@@ -69,7 +73,7 @@ On the developer's PC, with 2.1 million files and folders on four drives:
 - Reading all drives took **20 seconds**. That happens in the background, and a saved list is used until it's done.
 - It used no measurable processor time while waiting, and about **250 MB** of memory, a good part of it for the list of files.
 
-Windows Search took about 100 ms for the same words, though from a list of only 228,000 files, and it needs less memory while it waits: 145 MB. [How this was measured](../docs/performance.md).
+The Windows Search measurement included query submission and retrieval of up to eight rows from a different index of 228,000 files. Spotlight measured only internal search time, so these times cannot establish a speed ratio. Windows Search used 145 MB while waiting. [How this was measured](../docs/performance.md).
 
 `vsp --time` gives you the numbers for yours.
 
@@ -80,6 +84,7 @@ Windows Search took about 100 ms for the same words, though from a list of only 
 - **Folders open in [vocs-explorer](../vocs-explorer/)** if you have it. Open it once and press Win+Space while it's there, or keep both files in the same folder. From then on spotlight knows where it is. You can switch this off in Settings.
 - **It searches names, not what's inside files.**
 - **Network and USB drives are left out.** So is what's in folders like `node_modules` and `.git`. You can change that list in Settings.
+- **Recent files** use a background availability check, including paths on network shares. A disconnected item can remain visible until the check finishes. Local searches continue while it runs.
 - **What you type stays on your PC** unless you choose the web search or a web address, or type a network path such as `\\server\share\`, which asks that server what's there.
 - **Settings** and what you picked live in `%APPDATA%\vocs-spotlight`, the list of files in `%LOCALAPPDATA%\vocs-spotlight`. Set `VOCS_SPOTLIGHT_CONFIG` to keep them somewhere else.
 - **The glass** shows your screen as it was when the window opened, so a video behind it stands still. That picture stays in memory and is gone when the window closes. **Settings → Glass** switches it off.

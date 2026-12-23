@@ -60,8 +60,11 @@ impl App {
             let out = area.show_rows(ui, size::ROW, shown.hits.len(), |ui, rows| {
                 for i in rows {
                     let hit = &shown.hits[i];
-                    let (rect, r) = ui
-                        .allocate_exact_size(vec2(ui.available_width(), size::ROW), Sense::click());
+                    // A press and release can straddle an answer change. Never reuse an old
+                    // interaction ID for the new target occupying the same row.
+                    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), size::ROW));
+                    let id = ui.make_persistent_id((shown.serial, i, &hit.target));
+                    let r = ui.interact(rect, id, Sense::click());
                     let on = i == self.selected;
                     r.widget_info(|| {
                         let said = [&hit.title, &hit.detail, hit.target.kind()].map(str_of);
@@ -69,7 +72,11 @@ impl App {
                         WidgetInfo::selected(Role::ListBoxOption, true, on, said.join(", "))
                     });
                     // Only when the mouse moves. It may just lie there while somebody types.
-                    if r.hovered() && ui.input(|i| i.pointer.delta() != vec2(0.0, 0.0)) && !on {
+                    if self.current()
+                        && r.hovered()
+                        && ui.input(|i| i.pointer.delta() != vec2(0.0, 0.0))
+                        && !on
+                    {
                         self.selected = i;
                         self.armed = None;
                     }
@@ -87,6 +94,9 @@ impl App {
             let id = ui.make_persistent_id("results at");
             ui.data_mut(|d| d.insert_temp(id, out.state.clamped_offset().y));
         });
+        if !self.current() {
+            return;
+        }
         if let Some(i) = clicked {
             if i != self.selected {
                 self.armed = None;
@@ -139,6 +149,9 @@ impl App {
         };
         if let Some(problem) = &self.problem {
             return say(problem, p.critical);
+        }
+        if let Some(error) = &self.save_error {
+            return say(error, p.critical);
         }
         if let Some(asks) = self.armed.and_then(|c| c.asks()) {
             return say(asks, p.warning);

@@ -11,7 +11,7 @@ enum Test {
     Pattern(String),
     Extension(Vec<String>),
     Kind(Kind),
-    Size(u64, u64),
+    Size(std::ops::Bound<u64>, std::ops::Bound<u64>),
     Modified(i64, i64),
     Folder,
     File,
@@ -67,7 +67,10 @@ impl Query {
                     list.iter().any(|x| e.extension().eq_ignore_ascii_case(x)) && !e.is_folder()
                 }
                 Test::Kind(kind) => e.kind == *kind,
-                Test::Size(least, most) => !e.is_folder() && (*least..=*most).contains(&e.size),
+                Test::Size(least, most) => {
+                    use std::ops::RangeBounds;
+                    !e.is_folder() && (*least, *most).contains(&e.size)
+                }
                 Test::Modified(from, to) => (*from..*to).contains(&e.modified),
                 Test::Folder => e.is_folder(),
                 Test::File => !e.is_folder(),
@@ -129,13 +132,16 @@ fn filter(name: &str, value: &str) -> Option<Test> {
                 .map(Test::Kind),
         },
         "size" => {
+            use std::ops::Bound::{Excluded, Included, Unbounded};
             let (sign, number) = sign(value);
             let n = size(number)?;
+            let limit =
+                if value.as_bytes().get(1) == Some(&b'=') { Included(n) } else { Excluded(n) };
             Some(match sign {
-                '>' => Test::Size(n, u64::MAX),
-                '<' => Test::Size(0, n),
+                '>' => Test::Size(limit, Unbounded),
+                '<' => Test::Size(Unbounded, limit),
                 // About this much. Nobody knows sizes to the byte.
-                _ => Test::Size(n - n / 10, n + n / 10),
+                _ => Test::Size(Included(n - n / 10), Included(n.saturating_add(n / 10))),
             })
         }
         "date" | "modified" => dates(value),
@@ -162,6 +168,9 @@ fn size(text: &str) -> Option<u64> {
         "t" | "tb" => 1 << 40,
         _ => return None,
     };
+    if !text[..end].contains('.') {
+        return text[..end].parse::<u64>().ok()?.checked_mul(unit);
+    }
     Some((number * unit as f64) as u64)
 }
 
@@ -290,6 +299,20 @@ mod tests {
         let not = Query::parse("-text:todo");
         assert_eq!((not.text.as_deref(), not.without), (Some("todo"), true));
         assert_eq!(Query::parse("text:\"two words\"").text.as_deref(), Some("two words"));
+    }
+
+    #[test]
+    fn strict_and_inclusive_sizes() {
+        for size in [0, 10, u64::MAX] {
+            let mut e = Entry::new("a", 0);
+            e.size = size;
+            for op in [">", "<", ">=", "<="] {
+                assert_eq!(
+                    Query::parse(&format!("size:{op}{size}")).matches(&e),
+                    op.ends_with('=')
+                );
+            }
+        }
     }
 
     #[test]

@@ -179,7 +179,7 @@ pub fn search(
         return Some(if line.is_empty() { Vec::new() } else { vec![hit(line)] });
     }
     if let Some(path) = as_path(typed.trim_start(), world.home) {
-        return Some(browse(world, &path));
+        return Some(browse(&path, scope, world.list, world.exists));
     }
     let needle = Needle::new(text);
     let as_typed: String = needle.whole.iter().collect();
@@ -497,13 +497,24 @@ pub fn as_path(text: &str, home: &str) -> Option<String> {
 }
 
 /// What a path that is being typed may become.
-fn browse(world: &World<'_>, path: &str) -> Vec<Hit> {
+pub(super) fn browse(
+    path: &str,
+    scope: Scope,
+    list: &dyn Fn(&str) -> Option<Vec<Item>>,
+    exists: &dyn Fn(&str) -> bool,
+) -> Vec<Hit> {
+    if !matches!(scope, Scope::All | Scope::Files | Scope::Folders) {
+        return Vec::new();
+    }
     let (folder, start) = path.rsplit_once('\\').unwrap_or((path, ""));
     let folder = if folder.ends_with(':') { format!("{folder}\\") } else { folder.to_owned() };
     let needle = Needle::new(start);
     let mut hits = Vec::new();
     let base = folder.trim_end_matches('\\');
-    for item in (world.list)(&folder).unwrap_or_default() {
+    for item in list(&folder).unwrap_or_default() {
+        if (scope == Scope::Files && item.dir) || (scope == Scope::Folders && !item.dir) {
+            continue;
+        }
         let score = match needle.is_empty() {
             true => 0,
             false => match fit(&needle, &item.name).filter(|f| f.score > 500) {
@@ -520,7 +531,7 @@ fn browse(world: &World<'_>, path: &str) -> Vec<Hit> {
         b.score.cmp(&a.score).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
     // The folder itself comes first until something in it was asked for.
-    if start.is_empty() && (world.exists)(&folder) {
+    if scope != Scope::Files && start.is_empty() && exists(&folder) {
         hits.insert(0, file(folder, true, 0, &needle));
     }
     hits.truncate(200);
@@ -711,6 +722,35 @@ pub mod tests {
         assert_eq!(titles(r"C:\gone\"), [""; 0]);
         assert_eq!(as_path(r"\\nas", ""), None);
         assert_eq!(as_path("//nas/share/", "").as_deref(), Some(r"\\nas\share\"));
+    }
+
+    #[test]
+    fn paths_are_filtered_before_ranking_or_limiting() {
+        let pc = pc();
+        let path = r"C:\Users\me\";
+        let titles =
+            |scope| pc.search(path, scope).into_iter().map(|h| h.title).collect::<Vec<_>>();
+        assert_eq!(titles(Scope::Files), ["notes.txt"]);
+        assert_eq!(titles(Scope::Folders), ["me", "Downloads", ".cache"]);
+        for scope in [Scope::Apps, Scope::Settings, Scope::Windows] {
+            assert!(titles(scope).is_empty());
+        }
+        let crowded = |_: &str| {
+            Some(
+                (0..=210)
+                    .map(|i| Item {
+                        name: format!("{i}"),
+                        dir: i < 210,
+                        hidden: false,
+                        link: false,
+                        time: 0,
+                    })
+                    .collect(),
+            )
+        };
+        let hits = browse(path, Scope::Files, &crowded, &|_| panic!("folder outside scope"));
+        assert_eq!(hits[0].title, "210");
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]

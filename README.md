@@ -29,7 +29,7 @@ Each one stands alone. Take only what you want.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/performance-dark.svg">
-  <img alt="vocs-explorer against Windows' own tools: empties a recycle bin 18 times faster, finds a word inside files 15 times, finds files by name 11 times, adds up folders 10 times, lists a folder 3.3 times and opens a window 1.9 times faster." src="docs/performance-light.svg">
+  <img alt="vocs-explorer against Windows' own tools: deletes one 6,000-file tree 18 times faster than shell deletion, finds a word inside files 15 times, finds files by name 11 times, adds up folders 10 times, lists a folder 3.3 times and opens a window 1.9 times faster." src="docs/performance-light.svg">
 </picture>
 
 - **vocs-taskmgr** needed half the memory of the Windows Task Manager (100 MB against 208 MB) and a seventh of its processor time.

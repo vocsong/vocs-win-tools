@@ -51,11 +51,17 @@ static LIBRARY: LazyLock<Option<Library>> = LazyLock::new(|| unsafe {
     })
 });
 
-pub struct Database(Raw, &'static Library);
+pub struct Database {
+    raw: Raw,
+    library: &'static Library,
+    // Keep the file stable until SQLite has closed its last statement.
+    _guard: std::fs::File,
+    steps: Box<std::cell::Cell<u32>>,
+}
 
 impl Drop for Database {
     fn drop(&mut self) {
-        unsafe { (self.1.close)(self.0) };
+        unsafe { (self.library.close)(self.raw) };
     }
 }
 
@@ -72,9 +78,26 @@ const BLOB: c_int = 4;
 const NULL: c_int = 5;
 
 impl Database {
-    /// Without locks and without the usual helper files beside it, so looking leaves no trace.
+    /// immutable=1 suppresses helper files but also ignores the journal. Only use it while we
+    /// can guarantee a closed, stable file with no pending journal. Decline a live database.
     pub fn open(path: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
         let library = LIBRARY.as_ref()?;
+        let guard = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(super::long(path))
+            .ok()?;
+        for suffix in ["-wal", "-journal"] {
+            let mut side = super::long(path).into_os_string();
+            side.push(suffix);
+            match std::fs::metadata(side) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(m) if m.len() == 0 => {}
+                _ => return None,
+            }
+        }
         let mut uri = "file:///".to_owned();
         for b in path.to_string_lossy().replace('\\', "/").bytes() {
             match b {
@@ -92,26 +115,25 @@ impl Database {
         if db.is_null() {
             return None;
         }
-        let db = Self(db, library);
+        let db = Self { raw: db, library, _guard: guard, steps: Box::default() };
         // Gives up on queries that take forever, such as counting a table of many gigabytes.
         unsafe extern "system" fn enough(steps: Raw) -> c_int {
-            // SAFETY: the counter below is never freed.
-            unsafe {
-                *steps.cast::<u32>() += 1;
-                c_int::from(*steps.cast::<u32>() > 4000)
-            }
+            // SAFETY: the owning Database keeps this counter alive until sqlite3_close.
+            let counter = unsafe { &*steps.cast::<std::cell::Cell<u32>>() };
+            counter.set(counter.get().saturating_add(1));
+            c_int::from(counter.get() > 4000)
         }
-        let counter: &'static mut u32 = Box::leak(Box::new(0));
-        unsafe { (library.progress)(db.0, 10_000, Some(enough), (&raw mut *counter).cast()) };
+        let counter = std::ptr::from_ref(&*db.steps).cast_mut().cast();
+        unsafe { (library.progress)(db.raw, 10_000, Some(enough), counter) };
         (result == OK).then_some(db)
     }
 
     pub fn ask(&self, sql: &str, most: usize) -> Option<Rows> {
-        let l = self.1;
+        let l = self.library;
         let sql = CString::new(sql).ok()?;
         let mut query = std::ptr::null_mut();
         unsafe {
-            let made = (l.prepare)(self.0, sql.as_ptr(), -1, &mut query, std::ptr::null_mut());
+            let made = (l.prepare)(self.raw, sql.as_ptr(), -1, &mut query, std::ptr::null_mut());
             if made != OK || query.is_null() {
                 return None;
             }
@@ -133,8 +155,7 @@ impl Database {
                 };
                 rows.push((0..count).map(cell).collect());
             }
-            (l.finalize)(query);
-            Some(Rows { columns, rows })
+            ((l.finalize)(query) == OK).then_some(Rows { columns, rows })
         }
     }
 
@@ -164,6 +185,22 @@ pub mod tests {
             [(1,'\\u00fc',b'xyz'),(2,None,b'')])\nc.commit()\n";
         let ran = std::process::Command::new("python").arg("-c").arg(script).arg(&path).status();
         ran.is_ok_and(|s| s.success()).then_some(path)
+    }
+
+    #[test]
+    fn refuses_a_live_or_uncheckpointed_database() {
+        let s = Scratch::new("sqlite-live");
+        let Some(path) = sample(&s) else { return };
+        let writer = std::fs::File::options().write(true).open(&path).unwrap();
+        assert!(Database::open(&path).is_none());
+        drop(writer);
+        for suffix in ["-wal", "-journal"] {
+            let side = s.file(&format!("a b.db{suffix}"), b"pending");
+            assert!(Database::open(&path).is_none());
+            assert_eq!(std::fs::read_dir(s.path()).unwrap().count(), 2);
+            std::fs::remove_file(side).unwrap();
+        }
+        assert!(Database::open(&path).is_some());
     }
 
     #[test]

@@ -178,13 +178,18 @@ impl Config {
     }
 }
 
+pub(super) fn staging(path: &Path) -> PathBuf {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    temporary.into()
+}
+
 /// Writes beside it and swaps, so a crash or power cut never leaves half a file.
 pub fn write_whole(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".new");
+    let temporary = staging(path);
     std::fs::write(&temporary, data)?;
     std::fs::rename(&temporary, path)
 }

@@ -18,7 +18,7 @@ fn double(b: &[u8], at: usize) -> Option<f64> {
 }
 
 pub fn sheets(file: &[u8]) -> Option<Vec<Sheet>> {
-    let book = books(file)?.into_iter().next()?;
+    let book = book(file)?;
     let mut all = Globals::default();
     let mut parts = records(&book).peekable();
     while let Some((kind, data)) = parts.next() {
@@ -91,7 +91,12 @@ impl Globals {
         let mut out = Vec::new();
         // A formula whose text comes in the next record.
         let mut waiting = None;
+        let mut letters = 0;
         for (kind, data) in records(part) {
+            let before = out.len();
+            if letters > table::LETTERS || before > table::CELLS {
+                break;
+            }
             let (Some(row), Some(column)) = (le16(data, 0), le16(data, 2)) else { continue };
             let at = (u32::from(row), u32::from(column));
             let style = le16(data, 4).unwrap_or(0);
@@ -132,6 +137,7 @@ impl Globals {
                 _ => None,
             };
             out.extend(value.map(|v| (at.0, at.1, v)));
+            letters += out[before..].iter().map(|(.., text)| text.len()).sum::<usize>();
         }
         out
     }
@@ -271,8 +277,8 @@ fn records(b: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     })
 }
 
-/// The old Office files are little file systems. This finds the workbooks in one.
-fn books(b: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// The old Office files are little file systems. This finds the workbook in one.
+fn book(b: &[u8]) -> Option<Vec<u8>> {
     const NONE: u32 = 0xFFFF_FFFA;
     if !b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
         return None;
@@ -315,7 +321,6 @@ fn books(b: &[u8]) -> Option<Vec<Vec<u8>>> {
     let cutoff = le32(b, 56)?;
     let small = entries.first().and_then(|root| chain(start(root)?)).unwrap_or_default();
     let small_table = chain(le32(b, 60)?).unwrap_or_default();
-    let mut out = Vec::new();
     for e in &entries {
         let length = usize::from(le16(e, 64)?).min(64).saturating_sub(2);
         let name: Vec<u16> =
@@ -338,9 +343,9 @@ fn books(b: &[u8]) -> Option<Vec<Vec<u8>>> {
             data
         };
         data.truncate(size as usize);
-        out.push(data);
+        return Some(data);
     }
-    Some(out)
+    None
 }
 
 #[cfg(test)]
@@ -530,5 +535,22 @@ mod tests {
             (last[0].clone(), last[1].as_str(), last[2].as_str()),
             (format!("Brést {}", "899".repeat(90)), "224.75", "2026-03-01")
         );
+    }
+
+    #[test]
+    fn a_shared_text_is_not_repeated_without_end() {
+        let all = Globals { modern: true, strings: vec!["x".repeat(10_000)], ..Globals::default() };
+        let cells = all.cells(&record(0x00FD, &[0; 10]).repeat(20_000));
+        let text: usize = cells.iter().map(|(.., t)| t.len()).sum();
+        assert!(text <= 70 << 20, "{text} letters");
+    }
+
+    /// Many sheets can lead to the same place in the file, so this counts again and again.
+    #[test]
+    fn numbers_side_by_side_are_counted_too() {
+        let all = Globals { modern: true, ..Globals::default() };
+        let many = [&[0; 4][..], &[0; 6].repeat(255), &[0; 2]].concat();
+        let cells = all.cells(&record(0x00BD, &many).repeat(10_000));
+        assert!(cells.len() <= table::CELLS + 300, "{} cells", cells.len());
     }
 }

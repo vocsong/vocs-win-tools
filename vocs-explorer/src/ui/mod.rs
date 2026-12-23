@@ -365,6 +365,7 @@ impl App {
             }
             tab.rename_wanted = new;
             for tab in &mut self.tabs {
+                tab.forget(&done.gone);
                 tab.refresh(ctx);
             }
         }
@@ -738,8 +739,7 @@ impl App {
                 let on = !self.s.config.hidden_files;
                 self.s.config.hidden_files = on;
                 for tab in &mut self.tabs {
-                    tab.hidden = on;
-                    tab.restart_search();
+                    tab.show_hidden(on);
                 }
             }
             Do::Zoom(by) => {

@@ -1,10 +1,11 @@
 //! The text of documents: Word, PowerPoint, OpenDocument, e-books, RTF and mail. Not their layout.
 
 use super::rich::{self, Block, Span, base64, entities, plain};
+use super::table::{CELLS, LETTERS};
 use super::{Loaded, View, picture};
 use crate::model::format::{count, many};
 use crate::sys::long;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -265,16 +266,19 @@ fn word(zip: &mut Zip) -> Option<Vec<Block>> {
 /// relationship IDs, preserving the actual part path for each slide's pictures.
 fn slide_order(zip: &mut Zip) -> Option<Vec<String>> {
     let presentation = part_text(zip, "ppt/presentation.xml")?;
-    let doc = roxmltree::Document::parse(&presentation).ok()?;
+    let doc = super::elements(&presentation)?;
     let ids = doc.root_element().children().find(|n| n.has_tag_name("sldIdLst"))?;
     let targets = relations(zip, "ppt", "presentation.xml");
+    let mut seen = HashSet::new();
     ids.children()
         .filter(|n| n.has_tag_name("sldId"))
         .map(|slide| {
             // The unqualified numeric id is distinct from r:id.
             let id = slide.attributes().find(|a| a.name() == "id" && a.namespace().is_some())?;
             let target = targets.get(id.value())?;
-            zip.index_for_name(target).map(|_| target.clone())
+            zip.index_for_name(target)?;
+            // No slide is in it twice, or a small file could go on for ever.
+            seen.insert(target).then(|| target.clone())
         })
         .collect()
 }
@@ -290,9 +294,14 @@ fn slides(zip: &mut Zip) -> Option<(Vec<Block>, usize)> {
         numbers.into_iter().map(|n| format!("ppt/slides/slide{n}.xml")).collect()
     });
     let mut out = Vec::new();
-    let mut left = 60;
+    let (mut left, mut size) = (60, 0);
     for (i, path) in order.iter().enumerate() {
+        if size > LARGEST as usize {
+            out.push(Block::Note("The slides go on from here.".into()));
+            break;
+        }
         let text = part_text(zip, path)?;
+        size += text.len();
         let (folder, name) = path.rsplit_once('/')?;
         let files = relations(zip, folder, name);
         if i > 0 {
@@ -358,10 +367,14 @@ fn open_document(zip: &mut Zip) -> Option<Vec<Block>> {
     Some(out)
 }
 
-/// The sheets of an OpenDocument table. Cells and rows that say they are there many times are, but
-/// only as often as anyone would look at.
+/// How often a cell or a row is there that says it is there many times. Only as often as anyone
+/// would look at it, and as there is room for its text.
+fn often(times: u32, long: usize, used: usize) -> u32 {
+    times.min(1000).min((LETTERS.saturating_sub(used) / long.max(1)) as u32)
+}
+
+/// The sheets of an OpenDocument table.
 pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
-    const OFTEN: u32 = 1000;
     let mut zip =
         zip::ZipArchive::new(BufReader::new(std::fs::File::open(long(path)).ok()?)).ok()?;
     let text = part_text(&mut zip, "content.xml")?;
@@ -369,25 +382,33 @@ pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
     let mut name = String::new();
     let mut cells: Vec<(u32, u32, String)> = Vec::new();
     let mut line: Vec<(u32, String)> = Vec::new();
+    // How long all texts are together, in the table and in the row.
+    let (mut letters, mut long) = (0, 0);
     let (mut row, mut column, mut rows, mut times) = (0u32, 0u32, 1u32, 1u32);
     let mut now = String::new();
     let mut inside = false;
     let many =
         |tag: &str, name: &str| attribute(tag, name).and_then(|n| n.parse().ok()).unwrap_or(1);
-    let put = |now: &mut String, line: &mut Vec<(u32, String)>, column: &mut u32, times: u32| {
+    let put = |now: &mut String,
+               line: &mut Vec<(u32, String)>,
+               long: &mut usize,
+               column: &mut u32,
+               times: u32| {
         let text = std::mem::take(now);
         if !text.is_empty() && line.len() < 5000 {
-            line.extend((0..times.min(OFTEN)).map(|i| (*column + i, text.clone())));
+            let often = often(times, text.len(), *long);
+            *long += often as usize * text.len();
+            line.extend((0..often).map(|i| (*column + i, text.clone())));
         }
         *column = column.saturating_add(times);
     };
     xml(&text, |x| match x {
         Xml::Open("table", tag, _) => {
             name = entities(attribute(tag, "name").unwrap_or_default());
-            (row, cells) = (0, Vec::new());
+            (row, cells, letters) = (0, Vec::new(), 0);
         }
         Xml::Open("table-row", tag, _) => {
-            (rows, column) = (many(tag, "number-rows-repeated"), 0);
+            (rows, column, long) = (many(tag, "number-rows-repeated"), 0, 0);
             line.clear();
         }
         Xml::Open("table-cell" | "covered-table-cell", tag, single) => {
@@ -395,20 +416,21 @@ pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
             now.clear();
             inside = !single;
             if single {
-                put(&mut now, &mut line, &mut column, times);
+                put(&mut now, &mut line, &mut long, &mut column, times);
             }
         }
         Xml::Close("table-cell" | "covered-table-cell") => {
-            put(&mut now, &mut line, &mut column, times);
+            put(&mut now, &mut line, &mut long, &mut column, times);
             inside = false;
         }
         Xml::Open("p", ..) if inside && !now.is_empty() => now.push(' '),
         Xml::Text(text) if inside => now.push_str(entities(text).trim_matches(['\r', '\n'])),
         Xml::Close("table-row") => {
-            for i in 0..rows.min(OFTEN) {
-                if cells.len() > 2_000_000 {
+            for i in 0..often(rows, long, letters) {
+                if cells.len() > CELLS {
                     break;
                 }
+                letters += long;
                 cells.extend(line.iter().map(|(c, t)| (row.saturating_add(i), *c, t.clone())));
             }
             row = row.saturating_add(rows);
@@ -821,6 +843,46 @@ mod tests {
         assert_eq!(b[5], Block::Heading(2, plain("two")));
     }
 
+    /// A presentation with three slides that all say the same. `list` is what it says about them.
+    fn presentation(s: &Scratch, before: &str, list: [u8; 3], slide: &str) -> Zip {
+        let ids = r#"<p:sldId r:id="a"/><p:sldId r:id="b"/><p:sldId r:id="c"/>"#;
+        let text = format!(
+            r#"<p:presentation xmlns:p="urn:p" xmlns:r="urn:r">{before}<p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"#
+        );
+        let to = |(id, n)| format!(r#"<Relationship Id="{id}" Target="slides/slide{n}.xml"/>"#);
+        let links: String = ["a", "b", "c"].into_iter().zip(list).map(to).collect();
+        let parts = [
+            ("ppt/slides/slide1.xml", slide.as_bytes()),
+            ("ppt/slides/slide2.xml", slide.as_bytes()),
+            ("ppt/slides/slide3.xml", slide.as_bytes()),
+            ("ppt/presentation.xml", text.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", links.as_bytes()),
+        ];
+        let file = std::fs::File::open(pack(s, "a.pptx", &parts)).unwrap();
+        zip::ZipArchive::new(BufReader::new(file)).unwrap()
+    }
+
+    /// A few kilobytes can name the same slide a million times, or hold millions of elements.
+    #[test]
+    fn slides_are_not_listed_without_end() {
+        let s = Scratch::new("slide-list");
+        let many = "<a/>".repeat(3_000_000);
+        let found = [("", [3, 1, 2]), (&many[..], [3, 1, 2]), ("", [1, 1, 1])]
+            .map(|(before, list)| slide_order(&mut presentation(&s, before, list, "")))
+            .map(|order| order.map(|o| o.len()));
+        assert_eq!(found, [Some(3), None, None], "in order, with too much else, all the same");
+    }
+
+    #[test]
+    fn slides_stop_before_they_fill_the_memory() {
+        let s = Scratch::new("slide-size");
+        let long = format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>", "x".repeat(40 << 20));
+        let (blocks, all) = slides(&mut presentation(&s, "", [1, 2, 3], &long)).unwrap();
+        let letters = rich::words(&blocks).len();
+        assert!(all == 3 && letters < 90 << 20, "{letters} letters from {all} slides");
+        assert_eq!(blocks.last(), Some(&Block::Note("The slides go on from here.".into())));
+    }
+
     #[test]
     fn books_and_open_documents() {
         let s = Scratch::new("books");
@@ -845,8 +907,20 @@ mod tests {
             <table:table-row table:number-rows-repeated="4000000000"><table:table-cell table:number-columns-repeated="4000000000"><text:p>z</text:p></table:table-cell></table:table-row></table:table>"#;
         let sheets = tables(&pack(&s, "a.ods", &[("content.xml", text.as_bytes())])).unwrap();
         assert_eq!((sheets[0].name.as_str(), sheets.len()), ("A & B", 1));
-        assert_eq!(sheets[0].rows[0][..4], ["x", "7", "7", ""]);
+        assert_eq!([0, 1, 2, 3].map(|c| sheets[0].cell(0, c)), ["x", "7", "7", ""]);
         assert_eq!(sheets[0].rows[1][3], "z");
+        // A long one is not as often in it as it says, also on the way there.
+        assert_eq!([often(3, 9, 0), often(5000, 9, 0), often(5000, 0, 0)], [3, 1000, 1000]);
+        assert_eq!([often(5000, LETTERS / 2, 9), often(3, 1, LETTERS + 1)], [1, 0]);
+        for (rows, columns) in [(1, 1000), (1000, 1), (30, 30)] {
+            let text = format!(
+                r#"<table:table table:name="A"><table:table-row table:number-rows-repeated="{rows}"><table:table-cell table:number-columns-repeated="{columns}"><text:p>{}</text:p></table:table-cell></table:table-row></table:table>"#,
+                "x".repeat(200_000)
+            );
+            let sheets = tables(&pack(&s, "b.ods", &[("content.xml", text.as_bytes())])).unwrap();
+            let all = sheets[0].letters();
+            assert!(all > 60 << 20 && all < 130 << 20, "{all} letters in {rows} rows");
+        }
     }
 
     #[test]

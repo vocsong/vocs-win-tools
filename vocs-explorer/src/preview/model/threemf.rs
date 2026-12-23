@@ -2,7 +2,8 @@
 //! components. Resolve production-part references within this package only.
 
 use super::{LARGEST, Matrix, Raw, SAME, times};
-use roxmltree::{Document, Node, ParsingOptions};
+use crate::preview::elements;
+use roxmltree::Node;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
@@ -62,8 +63,7 @@ fn parse(
     objects: &mut HashMap<Key, Object>,
     build: Option<&mut Vec<Instance>>,
 ) -> Option<()> {
-    let opts = ParsingOptions { nodes_limit: 2_000_000, ..Default::default() };
-    let doc = Document::parse_with_options(text, opts).ok()?;
+    let doc = elements(text)?;
     let model = doc.root_element();
     let unit = match model.attribute("unit").unwrap_or("millimeter") {
         "micron" => 0.001,
@@ -130,7 +130,7 @@ pub(super) fn read(bytes: &[u8]) -> Option<Raw> {
     };
     let root = if has_rels {
         let text = read_part("_rels/.rels")?;
-        let doc = Document::parse(&text).ok()?;
+        let doc = elements(&text)?;
         let rel = doc.descendants().find(|node| {
             node.has_tag_name("Relationship")
                 && node.attribute("Type").is_some_and(|kind| kind.ends_with("/3dmodel"))

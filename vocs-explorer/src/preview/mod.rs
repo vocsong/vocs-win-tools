@@ -70,6 +70,13 @@ impl Loaded {
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// All elements of an XML file at once. A packed one of a few kilobytes can hold millions of them,
+/// and each takes up far more room than its few letters.
+fn elements(text: &str) -> Option<roxmltree::Document<'_>> {
+    let options = roxmltree::ParsingOptions { nodes_limit: 2_000_000, ..Default::default() };
+    roxmltree::Document::parse_with_options(text, options).ok()
+}
+
 /// Large pictures are shown this wide or high at most. That is enough to zoom in twice.
 pub const SHARP: u32 = 4096;
 

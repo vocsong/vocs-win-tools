@@ -253,10 +253,14 @@ impl Query {
             return Err("Unclosed quote in the process filter.".into());
         }
         let mut query = Self::parse_inner(input, true);
-        match query.problem.take() {
-            Some(problem) => Err(problem),
-            None => Ok(query),
+        if let Some(problem) = query.problem.take() {
+            return Err(problem);
         }
+        // Everything that was not left out would end.
+        if query.any_of.iter().any(|terms| terms.iter().all(|t| t.negate)) {
+            return Err("This only says what to leave out. Say what to end as well.".into());
+        }
+        Ok(query)
     }
 
     fn parse_inner(input: &str, strict: bool) -> Self {
@@ -469,6 +473,18 @@ mod tests {
         assert!(Query::parse("cpu>lots").problem.is_some());
         assert!(Query::parse("age>5g").problem.is_some());
         assert!(Query::parse("node").problem.is_none());
+    }
+
+    /// Everything else would end, as with `vtm kill -9`, which means something else on other systems.
+    #[test]
+    fn leaving_something_out_is_not_enough_to_end_the_rest() {
+        for invalid in ["-9", "-node", "!node -python", "node | -python", "-python or node"] {
+            assert!(Query::for_termination(invalid).is_err(), "{invalid}");
+        }
+        for valid in ["node -python", "-python node", "node -a | python -b", "--port"] {
+            assert_eq!(Query::for_termination(valid).err(), None, "{valid}");
+        }
+        assert!(Query::parse("-node").problem.is_none(), "fine for looking at the list");
     }
 
     #[test]

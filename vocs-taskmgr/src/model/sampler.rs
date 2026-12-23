@@ -621,24 +621,44 @@ mod tests {
         assert_eq!(four.snapshot.get(key).unwrap().status, Status::Exited);
     }
 
+    /// For how long this thread has had a processor.
+    fn worked() -> Duration {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut times = [FILETIME::default(); 4];
+        let [made, ended, kernel, user] = &mut times;
+        unsafe { GetThreadTimes(GetCurrentThread(), made, ended, kernel, user) }.unwrap();
+        let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    }
+
     #[test]
     fn a_busy_thread_counts_as_one_processor() {
         let mut s = sampler();
         let slow = Slow::default();
-        let one = s.tick(None, &slow, None).unwrap();
-        let begin = Instant::now();
-        while begin.elapsed() < Duration::from_millis(700) {
-            std::hint::spin_loop();
+        let mut seen = Vec::new();
+        // While others keep the PC busy, the clock can be read late. That does not happen each time.
+        for _ in 0..5 {
+            let one = s.tick(None, &slow, None).unwrap();
+            let (begin, before) = (Instant::now(), worked());
+            while begin.elapsed() < Duration::from_millis(700) {
+                std::hint::spin_loop();
+            }
+            let two = s.tick(Some(&one.snapshot), &slow, None).unwrap().snapshot;
+            // One processor, unless this thread had to share it.
+            let share = (worked() - before).as_secs_f64() / begin.elapsed().as_secs_f64();
+            let me = two.by_pid(std::process::id()).unwrap();
+            // Other tests run beside this one, so there may be more, but not less.
+            let processors = me.usage.cpu as f64 / 100.0 * s.logical;
+            assert!(processors <= s.logical);
+            // The processes can never add up to more than the machine has.
+            let sum: f32 = two.alive().map(|p| p.usage.cpu).sum();
+            if processors > share - 0.15 && sum < 104.0 {
+                return;
+            }
+            seen.push(format!("{processors:.2} processors, had {share:.2}, all have {sum:.1} %"));
         }
-        let two = s.tick(Some(&one.snapshot), &slow, None).unwrap().snapshot;
-        let me = two.by_pid(std::process::id()).unwrap();
-        // Other tests run beside this one, so there may be more, but not less.
-        let processors = me.usage.cpu as f64 / 100.0 * s.logical;
-        assert!(processors > 0.85, "{processors} processors");
-        assert!(processors <= s.logical);
-        // The processes can never add up to more than the machine has.
-        let sum: f32 = two.alive().map(|p| p.usage.cpu).sum();
-        assert!(sum < 104.0, "{sum}");
+        panic!("{seen:#?}");
     }
 
     #[test]

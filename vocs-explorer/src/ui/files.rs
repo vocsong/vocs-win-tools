@@ -157,8 +157,9 @@ fn lines(ui: &mut Ui, p: &Palette, view: Rect, tab: &mut Tab, s: &mut Shared, be
     ui.set_height(tab.len() as f32 * ROW + gap + 8.0);
     let top = ui.min_rect().top();
     let left = ui.min_rect().left();
-    let y_of = |i: usize| i as f32 * ROW + if i >= tab.here { gap } else { 0.0 };
-    let place = |i: usize| Rect::from_min_size(pos2(left, top + y_of(i)), vec2(width, ROW));
+    let here = tab.here;
+    let y_of = move |i: usize| i as f32 * ROW + if i >= here { gap } else { 0.0 };
+    let place = move |i: usize| Rect::from_min_size(pos2(left, top + y_of(i)), vec2(width, ROW));
     if std::mem::take(&mut tab.reveal)
         && let Some(i) = tab.focus.as_ref().and_then(|f| tab.row_of(f))
     {
@@ -175,8 +176,10 @@ fn lines(ui: &mut Ui, p: &Palette, view: Rect, tab: &mut Tab, s: &mut Shared, be
     }
     let all: Vec<(usize, Rect)> = (first.min(last)..last).map(|i| (i, place(i))).collect();
     frame(ui, p, tab, behind, pos2(left, top), |r| {
-        let from = (r.top() / ROW).max(0.0) as usize;
-        from..((r.bottom() / ROW) as usize + 1)
+        // The line in between takes up as much room as a row, so this looks at one more.
+        let from = ((r.top() - gap) / ROW).max(0.0) as usize;
+        let touched = move |i: &usize| y_of(*i) < r.bottom() && y_of(*i) + ROW > r.top();
+        (from..(r.bottom() / ROW) as usize + 1).filter(touched)
     });
     for (i, rect) in all {
         let e = tab.item(i).clone();

@@ -53,21 +53,43 @@ fn fill(pattern: &str, name: &str, n: usize) -> String {
     out + rest
 }
 
-/// Why Windows would refuse this name.
-pub fn problem(name: &str) -> Option<&'static str> {
+const SIGNS: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+/// Names of devices, also with an ending.
+fn is_reserved(name: &str) -> bool {
     const RESERVED: [&str; 4] = ["con", "prn", "aux", "nul"];
     let stem = name.split('.').next().unwrap_or_default().to_lowercase();
-    let numbered =
-        |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+    let number = |n: &str| matches!(n, "¹" | "²" | "³") || matches!(n.as_bytes(), [b'1'..=b'9']);
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(number);
+    RESERVED.contains(&stem.as_str()) || numbered("com") || numbered("lpt")
+}
+
+/// The nearest name that Windows takes. Other systems allow nearly everything, and after a colon
+/// Windows would write beside the contents of another file.
+pub fn allowed(name: &str) -> String {
+    let fine = |c: char| !c.is_control() && !SIGNS.contains(&c);
+    let mut out: String = name.chars().map(|c| if fine(c) { c } else { '_' }).collect();
+    if out.ends_with(['.', ' ']) {
+        out.pop();
+        out.push('_');
+    }
+    if is_reserved(&out) {
+        out.insert(out.find('.').unwrap_or(out.len()), '_');
+    }
+    out
+}
+
+/// Why Windows would refuse this name.
+pub fn problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("A name is needed")
-    } else if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+    } else if name.contains(SIGNS) {
         Some("A name cannot have \\ / : * ? \" < > |")
     } else if name.chars().any(|c| c.is_control()) {
         Some("A name cannot have control characters")
     } else if name.ends_with(['.', ' ']) {
         Some("A name cannot end with a dot or a space")
-    } else if RESERVED.contains(&stem.as_str()) || numbered("com") || numbered("lpt") {
+    } else if is_reserved(name) {
         Some("Windows keeps this name for itself")
     } else if name.encode_utf16().count() > 255 {
         Some("The name is too long")
@@ -118,6 +140,24 @@ mod tests {
         assert_eq!(rule.apply(&[("IMG_v1.2".into(), true)]), ["Photo v1.2"]);
         let odd = Rule { pattern: "{what} {name} {".into(), ..Rule::new() };
         assert_eq!(odd.apply(&files(&["a.b"])), ["{what} a {.b"]);
+    }
+
+    #[test]
+    fn a_name_from_elsewhere_becomes_one_that_windows_takes() {
+        for (name, near) in [
+            ("a b.txt", "a b.txt"),
+            ("what?.txt", "what_.txt"),
+            ("a.txt:Zone.Identifier", "a.txt_Zone.Identifier"),
+            ("NUL.tar.gz", "NUL_.tar.gz"),
+            ("com1", "com1_"),
+            ("LPT².txt", "LPT²_.txt"),
+            ("end. ", "end._"),
+            ("...", ".._"),
+            ("a\tb", "a_b"),
+        ] {
+            assert_eq!(allowed(name), near);
+            assert_eq!(problem(near), None, "{near}");
+        }
     }
 
     #[test]

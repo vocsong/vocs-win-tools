@@ -367,10 +367,14 @@ fn open_document(zip: &mut Zip) -> Option<Vec<Block>> {
     Some(out)
 }
 
-/// The sheets of an OpenDocument table. Cells and rows that say they are there many times are, but
-/// only as often as anyone would look at.
+/// How often a cell or a row is there that says it is there many times. Only as often as anyone
+/// would look at it, and as there is room for its text.
+fn often(times: u32, long: usize, used: usize) -> u32 {
+    times.min(1000).min((LETTERS.saturating_sub(used) / long.max(1)) as u32)
+}
+
+/// The sheets of an OpenDocument table.
 pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
-    const OFTEN: u32 = 1000;
     let mut zip =
         zip::ZipArchive::new(BufReader::new(std::fs::File::open(long(path)).ok()?)).ok()?;
     let text = part_text(&mut zip, "content.xml")?;
@@ -392,8 +396,7 @@ pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
                times: u32| {
         let text = std::mem::take(now);
         if !text.is_empty() && line.len() < 5000 {
-            let room = (LETTERS.saturating_sub(*long) / text.len()) as u32;
-            let often = times.min(OFTEN).min(room);
+            let often = often(times, text.len(), *long);
             *long += often as usize * text.len();
             line.extend((0..often).map(|i| (*column + i, text.clone())));
         }
@@ -423,8 +426,8 @@ pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
         Xml::Open("p", ..) if inside && !now.is_empty() => now.push(' '),
         Xml::Text(text) if inside => now.push_str(entities(text).trim_matches(['\r', '\n'])),
         Xml::Close("table-row") => {
-            for i in 0..rows.min(OFTEN) {
-                if cells.len() > CELLS || letters > LETTERS {
+            for i in 0..often(rows, long, letters) {
+                if cells.len() > CELLS {
                     break;
                 }
                 letters += long;
@@ -906,7 +909,9 @@ mod tests {
         assert_eq!((sheets[0].name.as_str(), sheets.len()), ("A & B", 1));
         assert_eq!([0, 1, 2, 3].map(|c| sheets[0].cell(0, c)), ["x", "7", "7", ""]);
         assert_eq!(sheets[0].rows[1][3], "z");
-        // A long one is not as often in it as it says.
+        // A long one is not as often in it as it says, also on the way there.
+        assert_eq!([often(3, 9, 0), often(5000, 9, 0), often(5000, 0, 0)], [3, 1000, 1000]);
+        assert_eq!([often(5000, LETTERS / 2, 9), often(3, 1, LETTERS + 1)], [1, 0]);
         for (rows, columns) in [(1, 1000), (1000, 1), (30, 30)] {
             let text = format!(
                 r#"<table:table table:name="A"><table:table-row table:number-rows-repeated="{rows}"><table:table-cell table:number-columns-repeated="{columns}"><text:p>{}</text:p></table:table-cell></table:table-row></table:table>"#,

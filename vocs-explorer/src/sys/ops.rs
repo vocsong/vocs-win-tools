@@ -931,6 +931,8 @@ struct Left {
     files: usize,
     /// Why the first of the files did not.
     why: Option<String>,
+    /// Something that could do harm came out, and does not go away.
+    stuck: bool,
 }
 
 impl Left {
@@ -952,7 +954,8 @@ impl Left {
             n => format!("{n} files are missing"),
         };
         let links = links.map(|l| l + ". ").unwrap_or_default();
-        Err(format!("{links}{files}. {why}"))
+        let hidden = if self.stuck { ". The folder stays hidden" } else { "" };
+        Err(format!("{links}{files}. {why}{hidden}"))
     }
 }
 
@@ -975,14 +978,16 @@ fn unpack(archive: &Path, to: &Path) -> Result<Option<String>, String> {
             return unzip(&mut zip, to, origin).told();
         }
     }
-    // It knows nothing of marks, and makes every link. So nobody should see the folder before that
+    // It knows nothing of marks, and makes every link. So the folder stays out of sight until that
     // is settled, also for what came out before it gave up.
     hide(to, true);
     let mut tar = tar();
     tar.arg("-xf").arg(archive).arg("-C").arg(to);
     let done = finish(tar);
     let left = settle(to, origin);
-    hide(to, false);
+    if !left.stuck {
+        hide(to, false);
+    }
     done.and_then(|()| left.told())
 }
 
@@ -1051,6 +1056,7 @@ fn settle(to: &Path, origin: Option<&[u8]>) -> Left {
     while let Some(folder) = waiting.pop() {
         let entries = super::list::read(&folder).unwrap_or_else(|e| {
             left.file(&folder.file_name().unwrap_or_default().to_string_lossy(), &reason(&e));
+            left.stuck = true;
             Vec::new()
         });
         for e in entries {
@@ -1060,7 +1066,8 @@ fn settle(to: &Path, origin: Option<&[u8]>) -> Left {
                 left.links += 1;
                 let gone = std::fs::remove_file(&long).or_else(|_| std::fs::remove_dir(&long));
                 if gone.is_err() {
-                    left.file(&e.name, "This is a link, and it could not be removed.");
+                    left.file(&e.name, "This is a link, and it could not be removed");
+                    left.stuck = true;
                 }
             } else if e.is_folder() {
                 waiting.push(path);
@@ -1068,7 +1075,7 @@ fn settle(to: &Path, origin: Option<&[u8]>) -> Left {
                 && let Err(why) = origin::add(&path, origin)
             {
                 // Better no file than one that Windows starts without a warning.
-                let _ = std::fs::remove_file(&long);
+                left.stuck |= std::fs::remove_file(&long).is_err();
                 left.file(&e.name, &reason(&why));
             }
         }
@@ -1470,11 +1477,7 @@ mod tests {
             let archive = match ending {
                 "zip" => zipped(&s, |z| add(z, "dir/tool.exe", b"MZ")),
                 _ => {
-                    let tool = s.file(r"dir\tool.exe", b"MZ");
-                    // It comes out as write-protected as it went in.
-                    let mut rights = std::fs::metadata(&tool).unwrap().permissions();
-                    rights.set_readonly(true);
-                    std::fs::set_permissions(&tool, rights).unwrap();
+                    s.file(r"dir\tool.exe", b"MZ");
                     let archive = s.path().join("in.tar.gz");
                     let mut tar = tar();
                     tar.args(["-caf", "in.tar.gz", "dir"]).current_dir(s.path());

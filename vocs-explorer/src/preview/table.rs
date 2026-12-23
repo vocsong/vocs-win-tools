@@ -31,7 +31,10 @@ pub const LETTERS: usize = 64 << 20;
 
 impl Sheet {
     fn new(name: String, mut columns: Vec<String>, mut rows: Vec<Vec<String>>) -> Self {
-        rows.iter_mut().for_each(|r| r.truncate(WIDEST));
+        for row in rows.iter_mut().filter(|r| r.len() > WIDEST) {
+            row.truncate(WIDEST);
+            row.shrink_to_fit();
+        }
         let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns.len()).min(WIDEST);
         columns.resize(width, String::new());
         let numbers = (0..width)
@@ -573,6 +576,9 @@ mod tests {
         assert_eq!((s.rows.len(), s.columns.len()), (4_000, 1_001));
         let cells: usize = s.rows.iter().map(Vec::len).sum();
         assert!(cells <= 5_001, "{cells} cells");
+        // Nor does what is cut off stay in the memory.
+        let s = csv(&format!("a\n{}", ",".repeat(1_000_000)), Some(',')).unwrap();
+        assert!(s.rows[0].len() == WIDEST && s.rows[0].capacity() < 2 * WIDEST);
     }
 
     /// Cells can share a text, so a small file can say the same long one again and again.

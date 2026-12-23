@@ -372,10 +372,11 @@ fn glb_up_to(b: &[u8], most: usize) -> Option<Raw> {
         Some(n.into_iter().map(|n| if kind == 5125 { n.to_bits() } else { n as u32 }).collect())
     };
     let scene = &json["scenes"][json["scene"].as_u64().unwrap_or(0) as usize]["nodes"];
-    let mut nodes: Vec<(u64, Matrix, u8)> =
-        scene.as_array()?.iter().filter_map(|n| Some((n.as_u64()?, SAME, 0))).collect();
     // Each part counts as often as it is used.
     const PARTS: usize = 500_000;
+    let nodes = scene.as_array()?.iter().take(PARTS);
+    let mut nodes: Vec<(u64, Matrix, u8)> =
+        nodes.filter_map(|n| Some((n.as_u64()?, SAME, 0))).collect();
     let mut seen = 0;
     while let Some((i, above, depth)) = nodes.pop() {
         seen += 1;
@@ -420,7 +421,7 @@ fn glb_up_to(b: &[u8], most: usize) -> Option<Raw> {
         let matrix = times(&above, &own);
         // Files that go round in circles would never end.
         if depth < 32 && nodes.len() < 100_000 {
-            let children = node["children"].as_array().into_iter().flatten();
+            let children = node["children"].as_array().into_iter().flatten().take(PARTS);
             nodes.extend(children.filter_map(|c| Some((c.as_u64()?, matrix, depth + 1))));
         }
         let Some(mesh) = node["mesh"].as_u64() else { continue };

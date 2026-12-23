@@ -1,10 +1,13 @@
 //! Where a file came from. Windows writes that down beside the contents of what was downloaded, and
 //! warns before such a program starts.
 
-use super::long;
+use super::{Wide, long};
 use std::io::Result;
 use std::path::{Path, PathBuf};
-use windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    FILE_WRITE_ATTRIBUTES, GetVolumeInformationW, GetVolumePathNameW,
+};
+use windows::core::PCWSTR;
 
 /// Another stream of the same file.
 fn beside(path: &Path) -> PathBuf {
@@ -18,12 +21,19 @@ pub fn read(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(beside(path)).ok()
 }
 
-/// Whether files in this folder can keep it. Those on a stick often cannot, and then there is
-/// nothing to be done.
+/// Whether the drive of this folder can keep it. Those of sticks often cannot, and then there is
+/// nothing to be done. If nobody can tell, it is worth a try.
 pub fn is_kept_in(folder: &Path) -> bool {
-    let kept = std::fs::write(beside(folder), b"").is_ok();
-    let _ = std::fs::remove_file(beside(folder));
-    kept
+    const NAMED_STREAMS: u32 = 0x0004_0000;
+    let name = Wide::new(long(folder));
+    let (mut root, mut can) = ([0u16; 1024], 0);
+    let asked = unsafe {
+        GetVolumePathNameW(name.as_pcwstr(), &mut root).and_then(|()| {
+            let root = PCWSTR(root.as_ptr());
+            GetVolumeInformationW(root, None, None, None, Some(&mut can), None)
+        })
+    };
+    asked.is_err() || can & NAMED_STREAMS != 0
 }
 
 pub fn write(path: &Path, origin: &[u8]) -> Result<()> {
@@ -80,7 +90,7 @@ mod tests {
         write(&file, b"[ZoneTransfer]\r\nZoneId=1\r\n").unwrap();
         assert!(read(&file).is_some() && !is_foreign(&file));
         assert_eq!(std::fs::read(&file).unwrap(), b"one", "the contents stay as they are");
-        assert!(is_kept_in(s.path()) && !beside(s.path()).exists());
+        assert!(is_kept_in(s.path()) && is_kept_in(Path::new(r"C:\not\there")));
     }
 
     #[test]

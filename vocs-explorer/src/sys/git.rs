@@ -3,7 +3,7 @@
 use super::origin;
 use std::collections::{BTreeSet, HashMap};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,11 +22,9 @@ pub struct Status {
 
 /// `None` outside of a repository, without Git, and where only looking could do harm.
 pub fn status(folder: &Path) -> Option<Status> {
-    // Do not start a program for every folder there is.
-    let own = folder.ancestors().map(|p| p.join(".git")).find(|p| p.symlink_metadata().is_ok())?;
-    look_first(&own)?;
-    let mut status = git(folder);
-    for name in filters(folder)? {
+    let repository = Repository::of(folder)?;
+    let mut status = repository.git();
+    for name in repository.filters()? {
         for off in ["clean=", "smudge=", "process=", "required=false"] {
             status.arg("-c").arg(format!("filter.{name}.{off}"));
         }
@@ -40,55 +38,115 @@ pub fn status(folder: &Path) -> Option<Status> {
     if !out.status.success() {
         return None;
     }
-    let prefix = git(folder).args(["rev-parse", "--show-prefix"]).output().ok()?;
+    let prefix = repository.git().args(["rev-parse", "--show-prefix"]).output().ok()?;
     let prefix = String::from_utf8_lossy(&prefix.stdout).trim_end_matches(['\r', '\n']).to_owned();
     Some(parse(&String::from_utf8_lossy(&out.stdout), &prefix))
 }
 
-/// Looking at a folder must not lock it, and not run programs that its settings name.
-fn git(folder: &Path) -> Command {
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let mut git = Command::new("git");
-    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"]).arg(folder);
-    // Git would fetch what is missing in it, by a program and from a place that it names.
-    git.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none");
-    git.creation_flags(NO_WINDOW).stdin(Stdio::null()).stderr(Stdio::null());
-    git
+/// One that was looked at before Git does.
+struct Repository<'a> {
+    folder: &'a Path,
+    /// The working tree.
+    top: &'a Path,
+    place: PathBuf,
+    /// Where the first working tree has the rest, if this is a second one.
+    shared: PathBuf,
 }
 
-/// Everybody can put a repository into a folder. If its files lead to a server, Windows would sign
-/// in there by itself as soon as Git looks. `None` for those, and for what was downloaded.
-fn look_first(own: &Path) -> Option<()> {
-    let near = |path: &str| (!is_away(path)).then(|| path.trim().to_owned());
-    let mut place = own.to_owned();
-    if !own.symlink_metadata().ok()?.is_dir() {
-        // A second working tree has a file here, which says where its repository is.
-        place = own.with_file_name(near(note(own)?.trim().strip_prefix("gitdir:")?)?);
-    }
-    // There, another one says where the first working tree has the rest.
-    let shared = place.join(near(&note(&place.join("commondir"))?)?);
-    // Objects of another repository can be anywhere, and that one can name the next.
-    if !note(&shared.join("objects/info/alternates"))?.trim().is_empty() {
-        return None;
-    }
-    let settings = [shared.join("config"), place.join("config.worktree")];
-    for path in &settings {
-        if origin::is_foreign(path) || leads_away(&note(path)?) {
+impl<'a> Repository<'a> {
+    /// Everybody can put a repository into a folder. If its files lead to a server, Windows would
+    /// sign in there by itself as soon as Git looks. `None` for those, and for what was downloaded.
+    fn of(folder: &'a Path) -> Option<Self> {
+        let near =
+            |path: &str| (!is_away(path)).then(|| path.trim_end_matches(['\r', '\n']).to_owned());
+        // Do not start a program for every folder there is.
+        let top = folder.ancestors().find(|p| p.join(".git").symlink_metadata().is_ok())?;
+        let mut place = top.join(".git");
+        if !place.symlink_metadata().ok()?.is_dir() {
+            // A second working tree has a file here, which says where its repository is.
+            place = top.join(near(note(&place)?.strip_prefix("gitdir: ")?)?);
+        }
+        let shared = place.join(near(&note(&place.join("commondir"))?)?);
+        // Objects of another repository can be anywhere, and that one can name the next.
+        if !note(&shared.join("objects/info/alternates"))?.trim().is_empty() {
             return None;
         }
+        for settings in [shared.join("config"), place.join("config.worktree")] {
+            if leads_away(&note(&settings)?) {
+                return None;
+            }
+        }
+        Some(Self { folder, top, place, shared })
     }
-    (!origin::is_foreign(own)).then_some(())
+
+    /// Looking at a folder must not lock it, and not run programs that its settings name.
+    fn git(&self) -> Command {
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let mut git = Command::new("git");
+        git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"]).arg(self.folder);
+        // Left to itself, Git could find another one, which nobody has looked at.
+        git.arg("--git-dir").arg(&self.place).arg("--work-tree").arg(self.top);
+        match self.shared == self.place {
+            true => git.env_remove("GIT_COMMON_DIR"),
+            false => git.env("GIT_COMMON_DIR", &self.shared),
+        };
+        // It would fetch what is missing in it, by a program and from a place that it names.
+        git.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none");
+        git.creation_flags(NO_WINDOW).stdin(Stdio::null()).stderr(Stdio::null());
+        git
+    }
+
+    /// The names of all filters. They are programs, which Git runs to compare files. Those that are
+    /// there for everything are no better: Git LFS runs what the repository names. `None` if they
+    /// cannot all be switched off.
+    fn filters(&self) -> Option<BTreeSet<String>> {
+        let named = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
+        let out = self.git().args(named).output().ok()?;
+        match out.status.code() {
+            Some(0) => {}
+            // There are none.
+            Some(1) => return Some(BTreeSet::new()),
+            _ => return None,
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        let mut names = BTreeSet::new();
+        for setting in text.split_terminator('\0') {
+            let name = setting.strip_prefix("filter.")?.rsplit_once('.')?.0;
+            // Git would take what comes after the sign for the value.
+            if name.contains('=') {
+                return None;
+            }
+            names.insert(name.to_owned());
+        }
+        Some(names)
+    }
 }
 
-/// A short text in a repository, or nothing if it is not there. `None` if it is anything else, such
-/// as a link.
+/// A short text in a repository, or nothing if it is not there. `None` if it is anything else, or
+/// was downloaded.
 fn note(path: &Path) -> Option<String> {
     const LONGEST: u64 = 1 << 20;
-    let Ok(is) = path.symlink_metadata() else { return Some(String::new()) };
-    if !is.is_file() || is.len() > LONGEST {
+    if is_linked_away(path, 8) {
         return None;
     }
-    std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    let Ok(is) = path.symlink_metadata() else { return Some(String::new()) };
+    if !is.is_file() || is.len() > LONGEST || origin::is_foreign(path) {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    // Git reads a path only up to there.
+    (!bytes.contains(&0)).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Whether a link on the way there leads to a server. To look at the link itself asks nobody.
+fn is_linked_away(path: &Path, links: u8) -> bool {
+    let mut way: Vec<&Path> = path.ancestors().collect();
+    way.reverse();
+    way.into_iter().any(|p| {
+        let Ok(to) = std::fs::read_link(p) else { return false };
+        let to = p.parent().unwrap_or(p).join(to);
+        links == 0 || is_away(&to.to_string_lossy()) || is_linked_away(&to, links - 1)
+    })
 }
 
 /// `\\server\share`, however it is written.
@@ -109,31 +167,6 @@ fn leads_away(settings: &str) -> bool {
         signs.any(|(i, _)| is_away(&line[i + 1..]) && !line[..i].trim_end().ends_with("url"))
     };
     text.lines().any(|line| line.contains("[include") || away(line))
-}
-
-/// The names of all filters. They are programs, which Git runs to compare files. Those that are
-/// there for everything are no better: Git LFS runs what the repository names. `None` if they
-/// cannot all be switched off.
-fn filters(folder: &Path) -> Option<BTreeSet<String>> {
-    let named = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
-    let out = git(folder).args(named).output().ok()?;
-    match out.status.code() {
-        Some(0) => {}
-        // There are none.
-        Some(1) => return Some(BTreeSet::new()),
-        _ => return None,
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    let mut names = BTreeSet::new();
-    for setting in text.split_terminator('\0') {
-        let name = setting.strip_prefix("filter.")?.rsplit_once('.')?.0;
-        // Git would take what comes after the sign for the value.
-        if name.contains('=') {
-            return None;
-        }
-        names.insert(name.to_owned());
-    }
-    Some(names)
 }
 
 fn parse(text: &str, prefix: &str) -> Status {
@@ -333,7 +366,7 @@ mod tests {
         let write = |at: &Path, name: &str, text: &str| {
             std::fs::write(at.join(name), text).unwrap();
         };
-        let ways: [(&str, Prepare<'_>); 5] = [
+        let ways: [(&str, Prepare<'_>); 8] = [
             ("the files", &|at| git(at, &["config", "core.worktree", SERVER])),
             ("what to leave out", &|at| git(at, &["config", "core.excludesFile", SERVER])),
             ("more settings", &|at| git(at, &["config", "include.path", SERVER])),
@@ -342,14 +375,35 @@ mod tests {
                 std::fs::rename(at.join(".git"), at.join("elsewhere")).unwrap();
                 write(at, ".git", &format!("gitdir: {SERVER}"));
             }),
+            // Few may make a link, so where that does not work, this is only one more like above.
+            ("a link", &|at| {
+                let info = at.join(".git/objects/info");
+                std::fs::remove_dir_all(&info).unwrap();
+                if std::os::windows::fs::symlink_dir(SERVER.replace('/', "\\"), &info).is_err() {
+                    std::fs::create_dir(&info).unwrap();
+                    write(at, ".git/objects/info/alternates", SERVER);
+                }
+            }),
+            // Git passes by what is no repository, and takes the settings of the next one.
+            ("the one above", &|at| {
+                git(at, &["config", "core.excludesFile", SERVER]);
+                std::fs::create_dir_all(at.join("in/.git")).unwrap();
+            }),
+            ("a name with a space", &|at| {
+                git(at, &["config", "core.excludesFile", SERVER]);
+                std::fs::create_dir(at.join("in")).unwrap();
+                std::fs::rename(at.join(".git"), at.join(" elsewhere")).unwrap();
+                write(at, ".git", "gitdir:  elsewhere\n");
+            }),
         ];
         let look = |(way, prepare): (&'static str, Prepare<'_>)| {
             let s = Scratch::new("git-server");
             let at = s.path().join("downloaded");
             repository(&at);
             prepare(&at);
+            let inside = Some(at.join("in")).filter(|p| p.exists());
             let begin = std::time::Instant::now();
-            let marks = status(&at).is_some();
+            let marks = status(&inside.unwrap_or(at)).is_some();
             (way, begin.elapsed() > Duration::from_secs(10), marks)
         };
         // Side by side, as each would wait for a long time.
@@ -377,5 +431,15 @@ mod tests {
         std::fs::write(two.join("new.txt"), "new").unwrap();
         assert_eq!(status(&at).unwrap().changes.get("readme.txt"), Some(&Change::Changed));
         assert_eq!(status(&two).unwrap().changes.get("new.txt"), Some(&Change::New));
+        assert_eq!(status(&two).unwrap().branch, "two");
+        // In a folder inside of it, only what is in there counts.
+        let deep = two.join("a b/c");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("d.txt"), "one").unwrap();
+        git(&two, &["add", "."]);
+        git(&two, &["commit", "-q", "-m", "two"]);
+        std::fs::write(deep.join("d.txt"), "another").unwrap();
+        assert_eq!(status(&deep).unwrap().changes.get("d.txt"), Some(&Change::Changed));
+        assert_eq!(status(&two).unwrap().changes.get("a b"), Some(&Change::Changed));
     }
 }

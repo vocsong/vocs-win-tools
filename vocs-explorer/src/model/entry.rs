@@ -193,6 +193,10 @@ impl Entry {
         self.attributes & OFFLINE != 0
     }
 
+    pub fn is_database(&self) -> bool {
+        ["db", "db3", "sqlite", "sqlite3"].iter().any(|x| self.extension().eq_ignore_ascii_case(x))
+    }
+
     pub fn extension(&self) -> &str {
         if self.is_folder() { "" } else { extension(&self.name) }
     }

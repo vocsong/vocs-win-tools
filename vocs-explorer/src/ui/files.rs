@@ -449,6 +449,7 @@ fn frame<I: IntoIterator<Item = usize>>(
         let key = tab.item(i).key();
         tab.selected.insert(key);
     }
+    tab.reconcile_focus();
     let painter =
         ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("frame")));
     let painter = painter.with_clip_rect(ui.clip_rect());

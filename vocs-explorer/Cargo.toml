@@ -28,6 +28,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rayon = "1"
 memchr = "2"
+# Already used by resvg. Read package relationships and 3MF objects with namespaces.
+roxmltree = "0.21"
 # Pictures that Windows cannot decode by itself.
 image = { version = "0.25.10", default-features = false, features = [
     "exr", "ff", "gif", "hdr", "pnm", "png", "qoi", "tga", "webp", "jpeg",

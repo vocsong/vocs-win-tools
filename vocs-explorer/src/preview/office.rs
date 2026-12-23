@@ -261,25 +261,47 @@ fn word(zip: &mut Zip) -> Option<Vec<Block>> {
     Some(with_pictures(zip, paragraphs(&text), &files, &mut 40))
 }
 
+/// Slide part names persist when PowerPoint reorders the deck. Follow the presentation's
+/// relationship IDs, preserving the actual part path for each slide's pictures.
+fn slide_order(zip: &mut Zip) -> Option<Vec<String>> {
+    let presentation = part_text(zip, "ppt/presentation.xml")?;
+    let doc = roxmltree::Document::parse(&presentation).ok()?;
+    let ids = doc.root_element().children().find(|n| n.has_tag_name("sldIdLst"))?;
+    let targets = relations(zip, "ppt", "presentation.xml");
+    ids.children()
+        .filter(|n| n.has_tag_name("sldId"))
+        .map(|slide| {
+            // The unqualified numeric id is distinct from r:id.
+            let id = slide.attributes().find(|a| a.name() == "id" && a.namespace().is_some())?;
+            let target = targets.get(id.value())?;
+            zip.index_for_name(target).map(|_| target.clone())
+        })
+        .collect()
+}
+
 fn slides(zip: &mut Zip) -> Option<(Vec<Block>, usize)> {
-    let mut numbers: Vec<usize> = zip
-        .file_names()
-        .filter_map(|n| n.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?.parse().ok())
-        .collect();
-    numbers.sort_unstable();
+    let order = slide_order(zip).unwrap_or_else(|| {
+        // Legacy exports can omit presentation.xml or its relationships.
+        let mut numbers: Vec<usize> = zip
+            .file_names()
+            .filter_map(|n| n.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?.parse().ok())
+            .collect();
+        numbers.sort_unstable();
+        numbers.into_iter().map(|n| format!("ppt/slides/slide{n}.xml")).collect()
+    });
     let mut out = Vec::new();
     let mut left = 60;
-    for (i, n) in numbers.iter().enumerate() {
-        let name = format!("slide{n}.xml");
-        let Some(text) = part_text(zip, &format!("ppt/slides/{name}")) else { continue };
-        let files = relations(zip, "ppt/slides", &name);
+    for (i, path) in order.iter().enumerate() {
+        let text = part_text(zip, path)?;
+        let (folder, name) = path.rsplit_once('/')?;
+        let files = relations(zip, folder, name);
         if i > 0 {
             out.push(Block::Rule);
         }
         out.push(Block::Note(format!("Slide {}", i + 1)));
         out.extend(with_pictures(zip, paragraphs(&text), &files, &mut left));
     }
-    (!numbers.is_empty()).then_some((out, numbers.len()))
+    (!order.is_empty()).then_some((out, order.len()))
 }
 
 fn open_document(zip: &mut Zip) -> Option<Vec<Block>> {
@@ -786,6 +808,17 @@ mod tests {
         assert_eq!(b[1], Block::Heading(2, plain("two")));
         assert_eq!(b[2], Block::Item(1, "•".into(), plain("text")));
         assert_eq!(b[5], Block::Heading(2, plain("ten")));
+
+        let reordered = pack(&s,"reordered.pptx",&[
+            ("ppt/slides/slide10.xml", ten.as_bytes()),
+            ("ppt/slides/slide2.xml", two.as_bytes()),
+            ("ppt/presentation.xml", br#"<p:presentation xmlns:p="urn:powerpoint" xmlns:r="urn:relations"><p:sldIdLst><p:sldId id="257" r:id="first"/><p:sldId id="256" r:id="next"/></p:sldIdLst></p:presentation>"#),
+            ("ppt/_rels/presentation.xml.rels",br#"<Relationships><Relationship Id="first" Target="slides/slide10.xml"/><Relationship Id="next" Target="/ppt/slides/slide2.xml"/></Relationships>"#),
+        ]);
+        let b = blocks(load(&reordered, "pptx").unwrap());
+        assert_eq!(b[0], Block::Note("Slide 1".into()));
+        assert_eq!(b[1], Block::Heading(2, plain("ten")));
+        assert_eq!(b[5], Block::Heading(2, plain("two")));
     }
 
     #[test]

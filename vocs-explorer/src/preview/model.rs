@@ -3,7 +3,7 @@
 use crate::sys::long;
 use crate::sys::wic::Pixels;
 use rayon::prelude::*;
-use std::io::Read;
+mod threemf;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,7 +27,7 @@ pub fn load(path: &Path, ending: &str) -> Option<Mesh> {
         "obj" => obj(&bytes)?,
         "ply" => ply(&bytes)?,
         "glb" => glb(&bytes)?,
-        "3mf" => threemf(&bytes)?,
+        "3mf" => threemf::read(&bytes)?,
         _ => return None,
     };
     Mesh::new(points, triangles, matches!(ending, "obj" | "glb"))
@@ -429,34 +429,6 @@ fn glb(b: &[u8]) -> Option<Raw> {
     Some((points, triangles))
 }
 
-/// The format of 3D printers. Copies and their places are kept, colours are not.
-fn threemf(b: &[u8]) -> Option<Raw> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(b)).ok()?;
-    let names: Vec<String> =
-        zip.file_names().filter(|n| n.ends_with(".model")).map(str::to_owned).collect();
-    let (mut points, mut triangles) = (Vec::new(), Vec::new());
-    for name in names {
-        let mut text = String::new();
-        zip.by_name(&name).ok()?.take(LARGEST).read_to_string(&mut text).ok()?;
-        let mut base = 0;
-        let value = |tag: &str, name: &str| -> Option<f32> {
-            let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
-            tag[at..].split('"').next()?.parse().ok()
-        };
-        for tag in text.split('<').skip(1) {
-            if tag.starts_with("vertices") {
-                base = points.len() as u32;
-            } else if tag.starts_with("vertex ") {
-                points.push([value(tag, "x")?, value(tag, "y")?, value(tag, "z")?]);
-            } else if tag.starts_with("triangle ") {
-                let i = |n| value(tag, n).map(|v| base + v as u32);
-                triangles.push([i("v1")?, i("v2")?, i("v3")?]);
-            }
-        }
-    }
-    Some((points, triangles))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,8 +466,8 @@ mod tests {
 
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file("3D/3dmodel.model", zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(br#"<vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="0" z="10"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles>"#).unwrap();
-        is_corner(threemf(zip.finish().unwrap().get_ref()));
+        zip.write_all(br#"<model><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="0" z="10"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#).unwrap();
+        is_corner(threemf::read(zip.finish().unwrap().get_ref()));
 
         let mut json = br#"{"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"scale":[2,2,2]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3},{"bufferView":1,"componentType":5123,"count":3}],"bufferViews":[{"byteLength":36},{"byteOffset":36,"byteLength":6}]}"#.to_vec();
         json.resize(json.len().next_multiple_of(4), b' ');

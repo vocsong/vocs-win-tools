@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    GetFileInformationByHandle,
+    GetFileInformationByHandle, MoveFileW,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
@@ -132,8 +132,11 @@ pub struct Done {
     /// What is there now, to be selected.
     pub made: Vec<PathBuf>,
     pub undo: Option<Undo>,
-    /// The user stopped it or left something out.
-    pub stopped: bool,
+    status: Status,
+    /// Confirmed top-level outcomes. Shell callbacks also include children.
+    completed: usize,
+    /// Replaced items and unverified merges cannot be reversed.
+    pub limited_undo: bool,
     /// Where each file was, and where it went.
     went: Vec<(PathBuf, PathBuf)>,
     /// Files that have another mark since they went there.
@@ -144,12 +147,27 @@ pub struct Done {
 enum What {
     New,
     Recycled,
+    Erased,
 }
 
-/// What happened, and whether the user stopped it.
-type Ran = Result<(Vec<(What, PathBuf, PathBuf)>, bool), String>;
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Status {
+    stopped: bool,
+    skipped: bool,
+    failed: bool,
+}
 
-type Log = Arc<Mutex<Vec<(What, PathBuf, PathBuf)>>>;
+impl Status {
+    fn merge(&mut self, other: Self) {
+        self.stopped |= other.stopped;
+        self.skipped |= other.skipped;
+        self.failed |= other.failed;
+    }
+}
+
+type Changes = Vec<(What, PathBuf, PathBuf)>;
+type Ran = Result<(Changes, Status), String>;
+type Log = Arc<Mutex<(Changes, Status)>>;
 
 /// Writes down what really happened.
 #[implement(IFileOperationProgressSink)]
@@ -167,10 +185,22 @@ fn path_of(item: &Ref<IShellItem>) -> Option<PathBuf> {
 
 impl Sink_Impl {
     fn note(&self, what: What, from: &Ref<IShellItem>, hr: HRESULT, new: &Ref<IShellItem>) {
-        if hr.is_ok()
-            && let (Some(from), Some(new)) = (path_of(from), path_of(new))
-        {
-            self.0.lock().unwrap().push((what, from, new));
+        use windows::Win32::UI::Shell::COPYENGINE_S_USER_IGNORED;
+        let (from, new) = (path_of(from), path_of(new));
+        let mut log = self.0.lock().unwrap();
+        if hr.is_err() {
+            log.1.failed = true;
+        } else if hr == COPYENGINE_S_USER_IGNORED {
+            log.1.skipped = true;
+        } else if let Some(from) = from {
+            if let Some(new) = new {
+                log.0.push((what, from, new));
+            } else if what == What::Recycled && hr.0 == 0 {
+                // A permanent deletion has no recycle-bin destination.
+                log.0.push((What::Erased, from, PathBuf::new()));
+            } else {
+                log.1.skipped = true;
+            }
         }
     }
 }
@@ -308,12 +338,17 @@ fn batch(
         let result = op.PerformOperations();
         let stopped = op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool());
         let _ = op.Unadvise(cookie);
-        let done = std::mem::take(&mut *log.lock().unwrap());
-        match result {
-            // Stopping it by hand is not a failure, and neither is one that got somewhere.
-            Err(e) if !stopped && done.is_empty() => Err(e.message()),
-            result => Ok((done, stopped || result.is_err())),
+        let (done, mut status) = std::mem::take(&mut *log.lock().unwrap());
+        status.stopped = stopped;
+        if let Err(e) = result
+            && !stopped
+        {
+            if done.is_empty() {
+                return Err(e.message());
+            }
+            status.failed = true;
         }
+        Ok((done, status))
     }
 }
 
@@ -349,7 +384,7 @@ impl Op {
                 if beside {
                     flags |= FOF_RENAMEONCOLLISION;
                 }
-                let (log, stopped) = batch(owner, flags, |op| {
+                let (log, status) = batch(owner, flags, |op| {
                     let to = item(&to)?;
                     for path in &items {
                         unsafe { op.CopyItem(&item(path)?, &to, None, None) }
@@ -357,13 +392,7 @@ impl Op {
                     }
                     Ok(())
                 })?;
-                let made: Vec<PathBuf> = log.into_iter().map(|(.., new)| new).collect();
-                // Files inside a copied folder are told one by one. The folder is enough.
-                let made = outermost(made, &to);
-                let new: Vec<PathBuf> =
-                    made.iter().filter(|m| !before.contains(&lower(m))).cloned().collect();
-                let undo = (!new.is_empty()).then(|| Undo::new(How::Remove(new)));
-                Ok(Done { made, undo, stopped, ..Done::default() })
+                Ok(transferred(log, status, &to, &before, false))
             }
             Self::Move { items, to } => {
                 refuse_into_itself(&items, &to)?;
@@ -373,7 +402,7 @@ impl Op {
                     return Ok(Done::default());
                 }
                 let before = already_there(&items, &to);
-                let (log, stopped) = batch(owner, FOF_ALLOWUNDO, |op| {
+                let (log, status) = batch(owner, FOF_ALLOWUNDO, |op| {
                     let to = item(&to)?;
                     for path in &items {
                         unsafe { op.MoveItem(&item(path)?, &to, None, None) }
@@ -381,33 +410,26 @@ impl Op {
                     }
                     Ok(())
                 })?;
-                let moved: Vec<(PathBuf, PathBuf)> = log
-                    .into_iter()
-                    .filter(|(_, from, _)| items.contains(from))
-                    .map(|(_, from, new)| (new, from))
-                    .collect();
-                let made = moved.iter().map(|(new, _)| new.clone()).collect();
-                let went = moved.iter().map(|(new, from)| (from.clone(), new.clone())).collect();
-                let mut moved = moved;
-                moved.retain(|(new, _)| !before.contains(&lower(new)));
-                let undo = (!moved.is_empty()).then(|| Undo::new(How::MoveBack(moved)));
-                Ok(Done { made, undo, stopped, went, ..Done::default() })
+                Ok(transferred(log, status, &to, &before, true))
             }
             Self::Recycle(items) => {
                 let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
-                let (log, stopped) = delete(owner, flags, &items)?;
+                let (log, status) = delete(owner, flags, &items)?;
+                let completed = log.iter().filter(|(_, from, _)| items.contains(from)).count();
                 let gone: Vec<(PathBuf, PathBuf)> = log
                     .into_iter()
                     .filter(|(what, from, _)| *what == What::Recycled && items.contains(from))
                     .map(|(_, from, new)| (new, from))
                     .collect();
                 let went = gone.iter().map(|(new, from)| (from.clone(), new.clone())).collect();
+                let limited_undo = gone.len() < completed;
                 let undo = (!gone.is_empty()).then(|| Undo::new(How::Restore(gone)));
-                Ok(Done { undo, stopped, went, ..Done::default() })
+                Ok(Done { undo, status, went, completed, limited_undo, ..Done::default() })
             }
             Self::Erase(items) => {
-                let (_, stopped) = delete(owner, FOF_NOCONFIRMATION, &items)?;
-                Ok(Done { stopped, ..Done::default() })
+                let (log, status) = delete(owner, FOF_NOCONFIRMATION, &items)?;
+                let completed = log.iter().filter(|(_, from, _)| items.contains(from)).count();
+                Ok(Done { status, completed, ..Done::default() })
             }
             Self::Rename(list) => rename_all(owner, list),
             Self::NewFolder(path) => {
@@ -432,11 +454,7 @@ impl Op {
             }
             Self::Compress { items, archive } => {
                 let folder = items.first().and_then(|i| i.parent()).ok_or(CANCELLED)?;
-                let packed = pack(&items, folder, &archive);
-                if let Err(e) = packed {
-                    let _ = std::fs::remove_file(long(&archive));
-                    return Err(e);
-                }
+                pack(&items, folder, &archive)?;
                 let made = vec![archive];
                 Ok(Done {
                     undo: Some(Undo::new(How::Remove(made.clone()))),
@@ -463,20 +481,58 @@ impl Op {
     }
 
     /// For a message: "Moved 3 items".
-    pub fn told(&self) -> String {
+    pub fn told(&self, done: &Done) -> (bool, String) {
+        let requested = match self {
+            Self::Copy { items, .. }
+            | Self::Move { items, .. }
+            | Self::Recycle(items)
+            | Self::Erase(items) => Some(items.len()),
+            Self::Rename(list) => Some(list.len()),
+            _ => None,
+        };
         let count = |n: usize| crate::model::format::many(n as u64, "item", "items");
-        match self {
-            Self::Copy { items, .. } => format!("Copied {}", count(items.len())),
-            Self::Move { items, .. } => format!("Moved {}", count(items.len())),
-            Self::Recycle(items) => format!("Moved {} to the recycle bin", count(items.len())),
-            Self::Erase(items) => format!("Deleted {} for good", count(items.len())),
-            Self::Rename(list) => format!("Renamed {}", count(list.len())),
+        let mut text = match self {
+            Self::Copy { .. } => format!("Copied {}", count(done.completed)),
+            Self::Move { .. } => format!("Moved {}", count(done.completed)),
+            Self::Recycle(_) if !done.limited_undo => {
+                format!("Moved {} to the recycle bin", count(done.completed))
+            }
+            Self::Recycle(_) => format!("Removed {}", count(done.completed)),
+            Self::Erase(_) => format!("Deleted {} for good", count(done.completed)),
+            Self::Rename(_) => format!("Renamed {}", count(done.completed)),
             Self::NewFolder(_) => "Made a folder".into(),
             Self::NewFile(..) => "Made a file".into(),
             Self::Compress { .. } => "Compressed".into(),
             Self::Extract { .. } => "Extracted".into(),
             Self::Undo(_) => "Undone".into(),
+        };
+        let pending = requested.unwrap_or_default().saturating_sub(done.completed);
+        let partial = done.status != Status::default() || pending > 0;
+        if partial {
+            if matches!(self, Self::Undo(_)) {
+                text = "Undo incomplete".into();
+            }
+            if pending > 0 {
+                text.push_str(&format!(". {} outstanding", count(pending)));
+            }
+            if done.status.stopped {
+                text.push_str(". Stopped");
+            }
+            if done.status.failed {
+                text.push_str(". An operation failed");
+            }
+            if done.status.skipped {
+                text.push_str(". Some items were skipped");
+            }
         }
+        if done.limited_undo {
+            text.push_str(if done.undo.is_some() {
+                ". Only new items can be undone"
+            } else {
+                ". This cannot be undone"
+            });
+        }
+        (!partial && !done.limited_undo, text)
     }
 }
 
@@ -488,9 +544,11 @@ impl How {
                 Ok(Done { undo: None, ..done })
             }
             Self::MoveBack(list) => {
-                let (log, stopped) = batch(owner, FOF_ALLOWUNDO, |op| {
+                let (log, status) = batch(owner, FOF_ALLOWUNDO, |op| {
                     for (now, was) in &list {
                         let folder = was.parent().ok_or(CANCELLED)?;
+                        // A successful folder merge may have removed the original parent.
+                        std::fs::create_dir_all(long(folder)).map_err(|e| reason(&e))?;
                         let name = Wide::new(was.file_name().ok_or(CANCELLED)?);
                         unsafe { op.MoveItem(&item(now)?, &item(folder)?, name.as_pcwstr(), None) }
                             .map_err(|e| e.message())?;
@@ -499,12 +557,12 @@ impl How {
                 })?;
                 let made = log.iter().map(|(.., new)| new.clone()).collect();
                 let went = log.into_iter().map(|(_, from, new)| (from, new)).collect();
-                Ok(Done { made, stopped, went, ..Done::default() })
+                Ok(Done { made, status, went, ..Done::default() })
             }
             Self::Remove(items) => {
                 let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
-                let (_, stopped) = delete(owner, flags, &items)?;
-                Ok(Done { stopped, ..Done::default() })
+                let (_, status) = delete(owner, flags, &items)?;
+                Ok(Done { status, ..Done::default() })
             }
             Self::Restore(list) => {
                 // All or nothing, as far as that can be known.
@@ -583,13 +641,29 @@ fn rename_all(owner: Owner, list: Vec<(PathBuf, String)>) -> Result<Done, String
     // `a` to `b` while `b` becomes `c`: go through names that nobody has.
     let crossed = list.len() > 1 && list.iter().any(|x| old.contains(&lower(&target(x))));
     let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut stopped;
+    let mut status;
     if crossed {
-        let between = |i: usize| format!("~vocs {} {i}", std::process::id());
-        let first: Vec<_> =
-            list.iter().enumerate().map(|(i, (p, _))| (p.clone(), between(i))).collect();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let targets: HashSet<_> = list.iter().map(|x| lower(&target(x))).collect();
+        let first: Vec<_> = list
+            .iter()
+            .map(|(p, _)| {
+                loop {
+                    let name = format!(
+                        "~vocs {} {}",
+                        std::process::id(),
+                        NEXT.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let staged = p.with_file_name(&name);
+                    if !targets.contains(&lower(&staged)) && !staged.exists() {
+                        break (p.clone(), name);
+                    }
+                }
+            })
+            .collect();
         let (log, s) = step(&first)?;
-        stopped = s;
+        status = s;
         let parked: Vec<(&(PathBuf, String), PathBuf)> =
             list.iter().filter_map(|x| Some((x, find(&log, &x.0)?))).collect();
         // With one of them left where it was, the others would run into it. Then none is renamed.
@@ -597,29 +671,29 @@ fn rename_all(owner: Owner, list: Vec<(PathBuf, String)>) -> Result<Done, String
         if parked.len() == list.len() {
             let second: Vec<_> = parked.iter().map(|(x, p)| (p.clone(), x.1.clone())).collect();
             if let Ok((log, s)) = step(&second) {
-                stopped |= s;
+                status.merge(s);
                 there
                     .extend(parked.iter().filter_map(|(x, p)| Some((x.0.clone(), find(&log, p)?))));
             }
         }
-        // Nobody should ever find a file under a name that was only meant for a moment.
-        for (x, p) in &parked {
-            if there.iter().any(|(from, _)| *from == x.0) {
-                continue;
-            }
-            stopped = true;
-            let folder = x.0.parent().unwrap_or(Path::new(""));
-            let name = x.0.file_name().unwrap_or_default().to_string_lossy();
-            let free = rename::free(&name, p.is_dir(), |n| folder.join(n).exists());
-            std::fs::rename(long(p), long(&folder.join(free))).map_err(|e| reason(&e))?;
+        if there.len() != list.len() {
+            // First return any committed names to their staging slots. Otherwise a partially
+            // completed swap could occupy another item's original name during rollback.
+            let journal: Vec<_> = parked
+                .into_iter()
+                .map(|(x, stage)| {
+                    let committed =
+                        there.iter().find(|(from, _)| *from == x.0).map(|(_, to)| to.clone());
+                    (x.0.clone(), stage, committed)
+                })
+                .collect();
+            rollback_rename(journal)?;
+            return Err("The rename stopped. The original names were restored.".into());
         }
         renamed.extend(there);
-        if renamed.is_empty() {
-            return Err("One of them is in use, so none was renamed.".into());
-        }
     } else {
         let (log, s) = step(&list)?;
-        stopped = s;
+        status = s;
         renamed.extend(list.iter().filter_map(|x| Some((x.0.clone(), find(&log, &x.0)?))));
     }
     let made: Vec<PathBuf> = renamed.iter().map(|(_, new)| new.clone()).collect();
@@ -630,18 +704,120 @@ fn rename_all(owner: Owner, list: Vec<(PathBuf, String)>) -> Result<Done, String
         })
         .collect();
     let undo = (!made.is_empty()).then(|| Undo::new(How::Rename(back)));
-    Ok(Done { made, undo, stopped, went: renamed, ..Done::default() })
+    Ok(Done { completed: made.len(), made, undo, status, went: renamed, ..Done::default() })
+}
+
+/// Both paths are in the same folder. Never overwrite a name another writer just took.
+fn move_new(from: &Path, to: &Path) -> Result<(), String> {
+    let from = Wide::new(long(from));
+    let to = Wide::new(long(to));
+    unsafe { MoveFileW(from.as_pcwstr(), to.as_pcwstr()) }.map_err(|e| e.message())
+}
+
+fn rollback_rename(mut journal: Vec<(PathBuf, PathBuf, Option<PathBuf>)>) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for (_, stage, committed) in &mut journal {
+        if let Some(path) = committed {
+            if move_new(path, stage).is_ok() {
+                *committed = None;
+            } else {
+                failed.push(path.clone());
+            }
+        }
+    }
+    for (original, stage, committed) in journal {
+        if committed.is_none() && move_new(&stage, &original).is_err() {
+            failed.push(stage);
+        }
+    }
+    if let Some(path) = failed.first() {
+        return Err(format!(
+            "Could not restore {} name(s). Check {}.",
+            failed.len(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn lower(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-/// What these would be put together with, or replace. Taking that back would also take what was
-/// there before, so it is left out when undoing.
-fn already_there(items: &[PathBuf], to: &Path) -> HashSet<String> {
-    let targets = items.iter().filter_map(|i| Some(to.join(i.file_name()?)));
-    targets.filter(|t| t.symlink_metadata().is_ok()).map(|t| lower(&t)).collect()
+/// Only descend through overlapping directories. A missing child of a merged directory is
+/// independently undoable, while an existing folder and anything we could not inspect are not.
+fn already_there(items: &[PathBuf], to: &Path) -> HashMap<String, bool> {
+    let mut existed = HashMap::new();
+    let mut pending: Vec<_> =
+        items.iter().filter_map(|p| Some((p.clone(), to.join(p.file_name()?)))).collect();
+    while let Some((from, dest)) = pending.pop() {
+        let key = lower(&dest);
+        match std::fs::symlink_metadata(long(&dest)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                existed.insert(key, false);
+            }
+            Ok(meta) if meta.is_dir() && !meta.is_symlink() && from != dest => {
+                existed.insert(key, true);
+                if let Ok(entries) = super::list::read(&from) {
+                    pending.extend(
+                        entries
+                            .into_iter()
+                            .filter(|e| !e.link)
+                            .map(|e| (e.path(&from), e.path(&dest))),
+                    );
+                }
+            }
+            _ => {
+                existed.insert(key, true);
+            }
+        }
+    }
+    existed
+}
+
+fn transferred(
+    mut log: Changes,
+    status: Status,
+    to: &Path,
+    before: &HashMap<String, bool>,
+    moving: bool,
+) -> Done {
+    let mut made = Vec::new();
+    let mut reversible = Vec::new();
+    let mut covered = HashSet::new();
+    let mut limited_undo = false;
+    let mut went = Vec::new();
+    // Shell callbacks can arrive in either order. Record a newly created subtree only once.
+    log.sort_by_key(|(_, _, dest)| dest.components().count());
+    for (_, from, dest) in log {
+        let top = dest.parent() == Some(to);
+        if top {
+            made.push(dest.clone());
+        }
+        if moving {
+            went.push((from.clone(), dest.clone()));
+        }
+        if dest.ancestors().any(|p| covered.contains(&lower(p))) {
+            continue;
+        }
+        let key = lower(&dest);
+        let new = before.get(&key).map_or(top, |existed| !existed);
+        if new {
+            covered.insert(key);
+            reversible.push((dest, from));
+        } else if !dest.is_dir() {
+            limited_undo = true;
+        }
+    }
+    limited_undo |= reversible.is_empty() && !made.is_empty();
+    let undo = (!reversible.is_empty()).then(|| {
+        Undo::new(if moving {
+            How::MoveBack(reversible)
+        } else {
+            How::Remove(reversible.into_iter().map(|(p, _)| p).collect())
+        })
+    });
+    Done { completed: made.len(), made, undo, went, status, limited_undo, ..Done::default() }
 }
 
 fn refuse_into_itself(items: &[PathBuf], to: &Path) -> Result<(), String> {
@@ -649,10 +825,6 @@ fn refuse_into_itself(items: &[PathBuf], to: &Path) -> Result<(), String> {
         Some(i) => Err(format!("{} cannot go into itself.", i.display())),
         None => Ok(()),
     }
-}
-
-fn outermost(paths: Vec<PathBuf>, folder: &Path) -> Vec<PathBuf> {
-    paths.into_iter().filter(|p| p.parent() == Some(folder)).collect()
 }
 
 /// What went wrong, without the number at the end.
@@ -672,31 +844,55 @@ pub fn reason(e: &std::io::Error) -> String {
 
 /// Always a zip, as everyone can open those.
 fn pack(items: &[PathBuf], folder: &Path, archive: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (staged, file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let staged = archive.with_file_name(format!("~vocs-{}-{id}.tmp", std::process::id()));
+        match std::fs::File::create_new(long(&staged)) {
+            Ok(file) => break (staged, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(reason(&e)),
+        }
+    };
+    // MoveFileW never replaces the destination. Only the staging file belongs to us.
+    let result = write_zip(items, folder, file).and_then(|()| move_new(&staged, archive));
+    if result.is_err() {
+        let _ = std::fs::remove_file(long(&staged));
+    }
+    result
+}
+
+fn write_zip(items: &[PathBuf], folder: &Path, file: std::fs::File) -> Result<(), String> {
+    use std::io::Write;
     use zip::write::{SimpleFileOptions, ZipWriter};
     let io = |e: std::io::Error| reason(&e);
     let bad = |e: zip::result::ZipError| e.to_string();
-    let file = std::fs::File::create_new(long(archive)).map_err(io)?;
     let mut zip = ZipWriter::new(std::io::BufWriter::new(file));
     let mut waiting: Vec<PathBuf> = items.iter().rev().cloned().collect();
     while let Some(path) = waiting.pop() {
         let name = path.strip_prefix(folder).map_err(|_| "They are in different folders.")?;
         let name = name.to_string_lossy().replace('\\', "/");
-        let Some(e) = super::list::one(&path) else { continue };
+        let source_error = |e: std::io::Error| format!("{}: {}", path.display(), reason(&e));
+        let e = super::list::one(&long(&path))
+            .ok_or_else(|| format!("Cannot read {}", path.display()))?;
         let options = SimpleFileOptions::default()
             .large_file(e.size > 0xF000_0000)
             .last_modified_time(zip_time(e.modified));
         if e.is_folder() {
             zip.add_directory(name, options).map_err(bad)?;
             // A link can lead back up, which would never end.
-            let inside = super::list::read(&path).map_err(io)?;
+            let inside = super::list::read(&path).map_err(source_error)?;
             waiting.extend(inside.iter().rev().filter(|i| !i.link).map(|i| i.path(&path)));
         } else {
             zip.start_file(name, options).map_err(bad)?;
-            let mut from = std::fs::File::open(long(&path)).map_err(io)?;
-            std::io::copy(&mut from, &mut zip).map_err(io)?;
+            let mut from = std::fs::File::open(long(&path)).map_err(source_error)?;
+            std::io::copy(&mut from, &mut zip).map_err(source_error)?;
         }
     }
-    zip.finish().map_err(bad)?;
+    let mut writer = zip.finish().map_err(bad)?;
+    writer.flush().map_err(io)?;
+    writer.get_ref().sync_all().map_err(io)?;
     Ok(())
 }
 
@@ -796,6 +992,8 @@ mod tests {
             assert_eq!(text(&to.join(r"dir\new.txt")), "new");
             back(&done);
             assert_eq!(text(&old), "old", "copy: {copy}");
+            assert!(!to.join(r"dir\new.txt").exists());
+            assert_eq!(text(&s.path().join(r"dir\new.txt")), "new");
             assert!(!to.join("fresh.txt").exists() && fresh.exists());
         }
     }
@@ -928,6 +1126,23 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_swap_restores_original_names() {
+        let s = Scratch::new("swap-rollback");
+        // A has reached B. B is still parked.
+        let a = s.path().join("a");
+        let b = s.file("b", b"first");
+        let x = s.path().join("park-a");
+        let y = s.file("park-b", b"second");
+        rollback_rename(vec![
+            (a.clone(), x.clone(), Some(b.clone())),
+            (b.clone(), y.clone(), None),
+        ])
+        .unwrap();
+        assert_eq!((text(&a), text(&b)), ("first".into(), "second".into()));
+        assert!(!x.exists() && !y.exists());
+    }
+
+    #[test]
     fn a_name_that_is_taken_is_refused() {
         let s = Scratch::new("taken");
         let (a, b) = (s.file("a.txt", b"one"), s.file("b.txt", b"two"));
@@ -961,6 +1176,40 @@ mod tests {
         assert!(s.path().join("n").is_dir());
         back(&done);
         assert!(!s.path().join("n").exists());
+    }
+
+    #[test]
+    fn partial_work_is_reported_as_such() {
+        let op = Op::Copy { items: vec!["source".into(); 10], to: "to".into() };
+        let done = Done {
+            completed: 1,
+            status: Status { stopped: true, ..Status::default() },
+            ..Done::default()
+        };
+        let (good, text) = op.told(&done);
+        assert!(
+            !good && text.contains("Copied 1 item") && text.contains("9 items outstanding"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn zip_collision_and_missing_input_leave_no_partial_output() {
+        let s = Scratch::new("zip-collision");
+        let input = s.file("input", b"one");
+        let archive = s.file("out.zip", b"sentinel");
+        let op = |source| Op::Compress { items: vec![source], archive: archive.clone() };
+        assert!(op(input.clone()).run(QUIET).is_err());
+        assert_eq!(text(&archive), "sentinel");
+        std::fs::remove_file(&archive).unwrap();
+        assert!(op(s.path().join("gone")).run(QUIET).unwrap_err().contains("gone"));
+        assert_eq!(std::fs::read_dir(s.path()).unwrap().count(), 1);
+        let a = op(input.clone());
+        let b = op(input);
+        let first = std::thread::spawn(move || a.run(QUIET));
+        let second = b.run(QUIET);
+        assert_ne!(first.join().unwrap().is_ok(), second.is_ok());
+        assert_eq!(zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap().len(), 1);
     }
 
     #[test]

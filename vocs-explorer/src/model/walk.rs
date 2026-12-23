@@ -47,6 +47,7 @@ pub enum Found {
     Done {
         seen: usize,
         more: bool,
+        partial: bool,
     },
 }
 
@@ -56,6 +57,7 @@ struct Search {
     cancel: Cancel,
     out: Sender<Found>,
     wake: Box<dyn Fn() + Send + Sync>,
+    partial: AtomicBool,
     seen: AtomicUsize,
     found: AtomicUsize,
 }
@@ -76,12 +78,17 @@ pub fn search(
         cancel,
         out,
         wake: Box::new(wake),
+        partial: AtomicBool::new(false),
         seen: AtomicUsize::new(0),
         found: AtomicUsize::new(0),
     };
     POOL.scope(|scope| s.folder(scope, root.to_owned(), None));
     let more = s.found.load(Relaxed) > MOST_FOUND;
-    let _ = s.out.send(Found::Done { seen: s.seen.load(Relaxed), more });
+    let _ = s.out.send(Found::Done {
+        seen: s.seen.load(Relaxed),
+        more,
+        partial: s.partial.load(Relaxed),
+    });
     (s.wake)();
 }
 
@@ -95,14 +102,20 @@ impl Search {
             return;
         }
         // No permission is no reason to stop looking elsewhere.
-        let Ok(entries) = list::read(&path) else { return };
+        let Ok(entries) = list::read(&path) else {
+            self.partial.store(true, Relaxed);
+            return;
+        };
         self.seen.fetch_add(entries.len(), Relaxed);
         let mut hits = Vec::new();
         for mut e in entries {
             if e.is_hidden() && !self.hidden {
                 continue;
             }
-            if e.is_folder() && !e.link {
+            if e.is_offline() && (e.is_folder() || self.query.text.is_some()) {
+                self.partial.store(true, Relaxed);
+            }
+            if e.is_folder() && !e.link && !e.is_offline() {
                 let deeper: Arc<str> = match &below {
                     Some(b) => format!("{b}\\{}", e.name).into(),
                     None => e.name.clone(),
@@ -208,7 +221,10 @@ impl Scale {
 pub struct Measured {
     pub weight: Weight,
     pub files: u64,
+    /// Logical bytes, independently of allocation, compression and hydration.
+    pub logical: u64,
     pub folders: u64,
+    pub partial: bool,
     /// The direct children. Those that take up the most on this PC come first.
     pub children: Vec<(Entry, Weight)>,
     /// What each kind takes up on this PC.
@@ -220,14 +236,16 @@ pub struct Measured {
 struct Sums {
     weight: Scale,
     files: AtomicU64,
+    logical: AtomicU64,
     folders: AtomicU64,
+    partial: AtomicBool,
     kinds: Mutex<HashMap<Kind, u64>>,
 }
 
 /// Tells `out` about the state of things a few times a second, and once at the end.
 pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
     let Ok(entries) = weighed(root, cancel) else {
-        out(Measured { done: true, ..Measured::default() });
+        out(Measured { done: true, partial: true, ..Measured::default() });
         return;
     };
     let sums = Sums::default();
@@ -245,7 +263,9 @@ pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
         out(Measured {
             weight: sums.weight.read(),
             files: sums.files.load(Relaxed),
+            logical: sums.logical.load(Relaxed),
             folders: sums.folders.load(Relaxed),
+            partial: sums.partial.load(Relaxed),
             children: list,
             kinds,
             done,
@@ -261,17 +281,22 @@ pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
         }
     };
     let add = |list: &[Entry], own: Option<&Scale>| {
+        if list.iter().any(|e| e.is_folder() && e.is_offline()) {
+            sums.partial.store(true, Relaxed);
+        }
         let mut kinds: HashMap<Kind, u64> = HashMap::new();
-        let (mut sum, mut files) = (Weight::default(), 0);
+        let (mut sum, mut files, mut logical) = (Weight::default(), 0, 0);
         for e in list.iter().filter(|e| !e.is_folder()) {
             let w = Weight::of(e);
             sum.disk += w.disk;
             sum.cloud += w.cloud;
             files += 1;
+            logical += e.size;
             *kinds.entry(e.kind).or_default() += w.disk;
         }
         sums.weight.add(sum);
         sums.files.fetch_add(files, Relaxed);
+        sums.logical.fetch_add(logical, Relaxed);
         sums.folders.fetch_add(list.len() as u64 - files, Relaxed);
         if let Some(own) = own {
             own.add(sum);
@@ -283,10 +308,10 @@ pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
     };
     let here: Vec<Entry> = children.iter().map(|(e, _)| e.clone()).collect();
     add(&here, None);
-    let work = Below { cancel, add: &add, tick: &tick };
+    let work = Below { cancel, add: &add, tick: &tick, partial: &sums.partial };
     POOL.scope(|scope| {
         for (e, own) in &children {
-            if e.is_folder() && !e.link {
+            if e.is_folder() && !e.link && !e.is_offline() {
                 let path = root.join(&*e.name);
                 let work = &work;
                 scope.spawn(move |scope| work.folder(scope, path, own));
@@ -304,6 +329,7 @@ struct Below<'a> {
     cancel: &'a Cancel,
     add: &'a (dyn Fn(&[Entry], Option<&Scale>) + Sync),
     tick: &'a (dyn Fn() + Sync),
+    partial: &'a AtomicBool,
 }
 
 impl Below<'_> {
@@ -311,10 +337,13 @@ impl Below<'_> {
         if self.cancel.is_cancelled() {
             return;
         }
-        let Ok(entries) = weighed(&path, self.cancel) else { return };
+        let Ok(entries) = weighed(&path, self.cancel) else {
+            self.partial.store(true, Relaxed);
+            return;
+        };
         (self.add)(&entries, Some(own));
         (self.tick)();
-        for e in entries.iter().filter(|e| e.is_folder() && !e.link) {
+        for e in entries.iter().filter(|e| e.is_folder() && !e.link && !e.is_offline()) {
             let path = path.join(&*e.name);
             scope.spawn(move |scope| self.folder(scope, path, own));
         }

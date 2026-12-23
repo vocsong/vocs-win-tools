@@ -106,6 +106,8 @@ fn user() -> Option<String> {
 /// Counts up while someone watches.
 #[derive(Debug, Default)]
 pub struct Tally {
+    /// Top-level recycle records, including empty directories.
+    pub items: AtomicU64,
     pub files: AtomicU64,
     pub size: AtomicU64,
     /// Could not be deleted.
@@ -280,7 +282,7 @@ fn inside(folder: HANDLE) -> Option<Vec<Found>> {
     }
 }
 
-/// Counts what is in there, and remembers it. Folders do not count, only the files in them.
+/// Counts top-level recycle records separately from the files they contain.
 pub fn count(bins: Vec<Bin>, tally: &Tally) -> Contents {
     let work = Work { pool: &POOL, tally, delete: false, old_way: false };
     let mut contents = Contents::default();
@@ -290,6 +292,7 @@ pub fn count(bins: Vec<Bin>, tally: &Tally) -> Contents {
             work.failed();
             continue;
         };
+        tally.items.fetch_add(thrown.len() as u64, Relaxed);
         work.all(folder, &thrown);
         contents.bins.push((bin, thrown));
     }
@@ -703,6 +706,20 @@ pub mod tests {
             .arg(to)
             .output();
         assert!(made.unwrap().status.success());
+    }
+
+    #[test]
+    fn empty_directory_is_still_a_recycled_item() {
+        let s = Scratch::new("empty-directory");
+        let bin = pretend(&s);
+        throw_away(&bin, "AAA", &[]);
+        std::fs::create_dir(bin.folder.join("$RAAA")).unwrap();
+        let tally = Tally::default();
+        let contents = count(vec![bin.clone()], &tally);
+        assert_eq!(tally.now(), (0, 0));
+        assert_eq!(tally.items.load(Relaxed), 1);
+        empty(&contents, &Tally::default());
+        assert!(names(&bin).is_empty());
     }
 
     #[test]

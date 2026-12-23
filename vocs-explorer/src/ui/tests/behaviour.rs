@@ -598,3 +598,37 @@ fn many_large_photos_do_not_fill_the_memory() {
     // Going back to the last one still costs nothing.
     assert!(stage.app().look.weights().0 >= each * 9 / 10);
 }
+
+#[test]
+fn failed_settings_save_can_be_retried_without_another_edit() {
+    let scratch = small("save-retry");
+    let mut stage = Stage::new(SIZE, scratch.path(), |_| {});
+    let blocker = scratch.file("blocked", b"file");
+    let path = blocker.join("config.json");
+    let app = stage.app();
+    app.config_path = Some(path.clone());
+    app.s.config.preview = !app.saved.preview;
+    app.write_config();
+    assert_ne!(app.saved.preview, app.s.config.preview);
+    std::fs::remove_file(blocker).unwrap();
+    app.write_config();
+    assert_eq!(Config::load(&path).preview, app.s.config.preview);
+}
+
+#[test]
+fn deselecting_the_focused_file_reconciles_preview_and_rename() {
+    let scratch = small("deselect");
+    for view in [View::List, View::Tiles] {
+        let mut stage = Stage::new(SIZE, scratch.path(), |c| c.preview = true);
+        stage.app().set_view(view);
+        stage.select("b2.txt");
+        let row = stage.tab().row_of(&Entry::new("b10.txt", 0).key()).unwrap();
+        stage.tab().toggle(row);
+        stage.tab().toggle(row);
+        stage.settle();
+        assert_eq!(stage.app().look.shown_name().as_deref(), Some("b2.txt"));
+        assert_eq!(stage.tab().chosen_paths(), [scratch.path().join("b2.txt")]);
+        stage.key(Key::F2);
+        assert_eq!(stage.app().s.renaming.as_ref().unwrap().path, scratch.path().join("b2.txt"));
+    }
+}

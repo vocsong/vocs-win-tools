@@ -50,6 +50,7 @@ pub fn csv(text: &str, separator: Option<char>) -> Option<Sheet> {
         [',', ';', '\t', '|'].into_iter().rev().max_by_key(|c| times(*c)).expect("not empty")
     });
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut records = 0usize;
     let (mut row, mut cell) = (Vec::new(), String::new());
     let mut quoted = false;
     let mut letters = text.chars().peekable();
@@ -71,25 +72,32 @@ pub fn csv(text: &str, separator: Option<char>) -> Option<Sheet> {
             '\n' => {
                 row.push(std::mem::take(&mut cell));
                 if row.len() > 1 || !row[0].is_empty() {
-                    rows.push(std::mem::take(&mut row));
+                    records += 1;
+                    if rows.len() <= MOST {
+                        rows.push(std::mem::take(&mut row));
+                    }
                 }
                 row.clear();
-                if rows.len() > MOST {
-                    break;
-                }
             }
             c if c == separator => row.push(std::mem::take(&mut cell)),
             c => cell.push(c),
         }
     }
     if !cell.is_empty() || !row.is_empty() {
+        records += 1;
         row.push(cell);
-        rows.push(row);
+        if rows.len() <= MOST {
+            rows.push(row);
+        }
     }
     let first = rows.first()?;
     let named = rows.len() > 1 && first.iter().all(|c| !is_number(c.trim()));
     let columns = if named { rows.remove(0) } else { Vec::new() };
-    Some(Sheet::new(String::new(), columns, rows))
+    let total = records - usize::from(named);
+    rows.truncate(MOST);
+    let mut sheet = Sheet::new(String::new(), columns, rows);
+    sheet.total = (total > MOST).then_some(total as u64);
+    Some(sheet)
 }
 
 /// Puts a sheet together from its cells. The library would make room for everything between the
@@ -399,6 +407,18 @@ pub fn numpy(path: &Path) -> Option<(Sheet, Facts)> {
 mod tests {
     use super::*;
     use crate::sys::testing::Scratch;
+
+    #[test]
+    fn csv_counts_records_past_the_retention_limit() {
+        for header in ["", "a,b\n"] {
+            for n in [MOST - 1, MOST, MOST + 1] {
+                let text = format!("{header}{}1,\"two\nlines\"", "1,2\n".repeat(n - 1));
+                let sheet = csv(&text, None).unwrap();
+                assert_eq!(sheet.rows.len(), n.min(MOST));
+                assert_eq!(sheet.total, (n > MOST).then_some(n as u64));
+            }
+        }
+    }
 
     #[test]
     fn csv_handles_quotes_and_guesses_the_separator() {

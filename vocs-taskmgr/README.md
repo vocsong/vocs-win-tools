@@ -98,7 +98,7 @@ vtm insights             # watch for 30 seconds, then say what's wrong
 vtm ps --json            # for scripts
 ```
 
-For process termination, blank filters, unfinished predicates and empty alternatives are rejected even with `--yes`. Preview your filter with `vtm ps` before using it in a script.
+For process termination, blank filters, unfinished predicates, empty alternatives and filters that only leave something out, such as `-chrome`, are rejected even with `--yes`. Preview your filter with `vtm ps` before using it in a script.
 
 Quote anything with `<`, `>` or `|`, or your shell will take it for itself. `vtm help` lists every command.
 

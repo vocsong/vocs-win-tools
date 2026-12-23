@@ -253,10 +253,14 @@ impl Query {
             return Err("Unclosed quote in the process filter.".into());
         }
         let mut query = Self::parse_inner(input, true);
-        match query.problem.take() {
-            Some(problem) => Err(problem),
-            None => Ok(query),
+        if let Some(problem) = query.problem.take() {
+            return Err(problem);
         }
+        // Everything that was not left out would end.
+        if query.any_of.iter().any(|terms| terms.iter().all(|t| t.negate)) {
+            return Err("This only says what to leave out. Say what to end as well.".into());
+        }
+        Ok(query)
     }
 
     fn parse_inner(input: &str, strict: bool) -> Self {

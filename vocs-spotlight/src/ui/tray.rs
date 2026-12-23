@@ -3,6 +3,7 @@
 use crate::model::engine::Wake;
 use crate::sys::Wide;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -12,11 +13,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, FindWindowExW,
-    GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, HWND_MESSAGE, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LoadImageW, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, PostMessageW,
-    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LoadImageW, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -43,6 +43,10 @@ static LOST: Mutex<bool> = Mutex::new(false);
 
 pub fn ask(what: Asked) {
     ASKED.lock().unwrap().push(what);
+    repaint();
+}
+
+fn repaint() {
     if let Some(wake) = &*WAKE.lock().unwrap() {
         wake();
     }
@@ -53,7 +57,10 @@ unsafe extern "system" fn receive(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
         FROM_ICON if l.0 as u32 == WM_LBUTTONUP => ask(Asked::Toggle),
         FROM_ICON if l.0 as u32 == WM_RBUTTONUP => unsafe { menu(hwnd) },
         SHOW_YOURSELF => ask(Asked::Show),
-        m if m != 0 && m == *EXPLORER_STARTED.lock().unwrap() => *LOST.lock().unwrap() = true,
+        m if m != 0 && m == *EXPLORER_STARTED.lock().unwrap() => {
+            *LOST.lock().unwrap() = true;
+            repaint();
+        }
         _ => return unsafe { DefWindowProcW(hwnd, message, w, l) },
     }
     LRESULT(0)
@@ -86,8 +93,47 @@ unsafe fn menu(hwnd: HWND) {
 pub struct Tray {
     hwnd: HWND,
     icon: Option<HICON>,
-    /// What the icon says now.
-    text: String,
+    registration: Registration,
+}
+
+#[derive(Default)]
+struct Registration {
+    text: Option<String>,
+    retry: Option<Instant>,
+}
+
+impl Registration {
+    fn update(
+        &mut self,
+        text: &str,
+        lost: bool,
+        now: Instant,
+        send: impl Fn(bool) -> bool,
+    ) -> Option<Duration> {
+        if lost {
+            *self = Self::default();
+        }
+        if let Some(at) = self.retry
+            && now < at
+        {
+            return Some(at - now);
+        }
+        if self.text.as_deref() == Some(text) {
+            return None;
+        }
+        // An add can also fail if the previous modify failed transiently but Explorer kept the icon.
+        let add = self.text.is_none();
+        if send(add) || (add && send(false)) {
+            self.text = Some(text.to_owned());
+            self.retry = None;
+            None
+        } else {
+            self.text = None;
+            let delay = Duration::from_secs(2);
+            self.retry = Some(now + delay);
+            Some(delay)
+        }
+    }
 }
 
 impl Tray {
@@ -95,7 +141,8 @@ impl Tray {
     pub fn new(name: &str, wake: Wake) -> Option<Self> {
         *WAKE.lock().unwrap() = Some(wake);
         unsafe {
-            *EXPLORER_STARTED.lock().unwrap() = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+            *EXPLORER_STARTED.lock().unwrap() = taskbar;
             let module: HINSTANCE = GetModuleHandleW(None).ok()?.into();
             let class = WNDCLASSW {
                 lpfnWndProc: Some(receive),
@@ -114,7 +161,8 @@ impl Tray {
                 0,
                 0,
                 0,
-                Some(HWND_MESSAGE),
+                // Hidden top-level windows receive TaskbarCreated. Message-only windows do not.
+                None,
                 None,
                 Some(module),
                 None,
@@ -122,7 +170,10 @@ impl Tray {
             .ok()?;
             // A copy without administrator rights may still wake one that has them.
             let _ = ChangeWindowMessageFilterEx(hwnd, SHOW_YOURSELF, MSGFLT_ALLOW, None);
-            Some(Self { hwnd, icon: None, text: String::new() })
+            if taskbar != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, taskbar, MSGFLT_ALLOW, None);
+            }
+            Some(Self { hwnd, icon: None, registration: Registration::default() })
         }
     }
 
@@ -131,16 +182,12 @@ impl Tray {
     }
 
     /// Shows the icon, or updates what it says.
-    pub fn show(&mut self, text: &str) {
+    pub fn show(&mut self, text: &str) -> Option<Duration> {
         let lost = std::mem::take(&mut *LOST.lock().unwrap());
-        if self.icon.is_some() && !lost && self.text == text {
-            return;
-        }
-        let new = self.icon.is_none() || lost;
         if self.icon.is_none() {
             self.icon = program_icon();
         }
-        let Some(icon) = self.icon else { return };
+        let Some(icon) = self.icon else { return Some(Duration::from_secs(2)) };
         let mut data = self.data();
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = FROM_ICON;
@@ -148,10 +195,9 @@ impl Tray {
         for (to, from) in data.szTip.iter_mut().zip(text.encode_utf16().take(127)) {
             *to = from;
         }
-        unsafe {
-            let _ = Shell_NotifyIconW(if new { NIM_ADD } else { NIM_MODIFY }, &data);
-        }
-        text.clone_into(&mut self.text);
+        self.registration.update(text, lost, Instant::now(), |add| unsafe {
+            Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &data).as_bool()
+        })
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
@@ -191,7 +237,7 @@ fn program_icon() -> Option<HICON> {
 pub fn wake_other(name: &str) -> bool {
     let title = Wide::new(name);
     unsafe {
-        let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, title.as_pcwstr()) else {
+        let Ok(hwnd) = FindWindowExW(None, None, CLASS, title.as_pcwstr()) else {
             return false;
         };
         let mut pid = 0;
@@ -205,6 +251,21 @@ pub fn wake_other(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_restart_retries_until_registration_succeeds() {
+        let mut r = Registration::default();
+        let now = Instant::now();
+        assert!(r.update("icon", false, now, |add| add).is_none());
+        let delay = r.update("icon", true, now, |_| false).unwrap();
+        assert!(r.text.is_none());
+        assert_eq!(r.update("icon", false, now, |_| panic!("too soon")), Some(delay));
+        assert!(r.update("icon", false, now + delay, |add| add).is_none());
+        assert_eq!(r.text.as_deref(), Some("icon"));
+        assert!(r.update("icon", false, now + delay, |_| panic!("already added")).is_none());
+        assert!(r.update("changed", false, now + delay, |_| false).is_some());
+        assert!(r.text.is_none());
+    }
 
     #[test]
     fn a_second_copy_reaches_the_first() {

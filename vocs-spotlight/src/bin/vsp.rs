@@ -47,18 +47,17 @@ fn main() {
     let config = Config::path().map(|p| Config::load(&p)).unwrap_or_default();
     let begin = Instant::now();
     let engine = Engine::start(&config, true, Arc::new(|| {}));
+    // Normal searches can use the saved index immediately. --index always waits for this scan.
+    if let Err(error) = engine.wait_ready(index, Duration::from_secs(15 * 60)) {
+        eprintln!("vsp: {error}");
+        std::process::exit(1);
+    }
     if index {
-        wait(&engine, |e| e.status().scanning.is_some());
-        wait(&engine, |e| e.status().scanning.is_none());
         println!("{} files and folders in {:.1?}", count(engine.status().count), begin.elapsed());
         engine.close();
         return;
     }
-    // Either from disk, which is quick, or from the drives.
-    wait(&engine, |e| e.status().scanning.is_some());
     if engine.status().first {
-        eprintln!("Reading all drives for the first time…");
-        wait(&engine, |e| e.status().scanning.is_none());
         engine.close();
     }
     engine.refresh_now();
@@ -72,11 +71,5 @@ fn main() {
     }
     if time {
         eprintln!("{:.2?} in {} files", answer.took, count(engine.status().count));
-    }
-}
-
-fn wait(engine: &Engine, until: impl Fn(&Engine) -> bool) {
-    while !until(engine) {
-        std::thread::sleep(Duration::from_millis(5));
     }
 }

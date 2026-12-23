@@ -85,6 +85,8 @@ pub struct App {
     config_path: Option<PathBuf>,
     /// As it is on disk.
     saved: Config,
+    save_error: Option<String>,
+    applied_skip: Vec<String>,
     applied: Option<(Theme, f32, bool, [&'static str; 2])>,
 
     page: Page,
@@ -93,13 +95,17 @@ pub struct App {
     scope: Scope,
     shown: Arc<Answer>,
     asked: Question,
+    /// Distinguishes repeated requests for the same text, including A → B → A.
+    serial: u64,
+    /// Which rows the user could see when pressing a numbered shortcut.
+    rendered: Option<u64>,
     asked_at: Option<Instant>,
     /// What was known when it was asked.
     revision: u64,
     selected: usize,
     /// Move the list so that the selected row can be seen.
     reveal: bool,
-    /// Pressed before the answer was there.
+    /// An explicit Enter for the pending query. A row action must never be deferred.
     waiting: Option<How>,
     /// A command that waits for a second Enter.
     armed: Option<Command>,
@@ -179,6 +185,8 @@ impl App {
         Self {
             engine,
             saved: config.clone(),
+            save_error: None,
+            applied_skip: config.skip.clone(),
             config,
             config_path,
             applied: None,
@@ -188,6 +196,8 @@ impl App {
             scope: Scope::All,
             shown: Arc::default(),
             asked: Question::default(),
+            serial: 0,
+            rendered: None,
             asked_at: None,
             revision: 0,
             selected: 0,
@@ -281,8 +291,11 @@ impl App {
         self.follow_changes(ctx);
         self.take_answer(ctx);
         self.follow_window(ctx);
-        if let Some(tray) = &mut self.tray {
-            tray.show(&format!("vocs spotlight ({})", self.config.hotkey.name()));
+        if let Some(tray) = &mut self.tray
+            && let Some(delay) =
+                tray.show(&format!("vocs spotlight ({})", self.config.hotkey.name()))
+        {
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -295,6 +308,8 @@ impl App {
         self.engine.refresh();
         self.page = Page::Search;
         self.problem = None;
+        self.waiting = None;
+        self.rendered = None;
         self.armed = None;
         if self.closed.is_none_or(|at| at.elapsed() > KEEP_TEXT) {
             self.text.clear();
@@ -379,7 +394,9 @@ impl App {
 
     fn has_list(&self) -> bool {
         let typed = !self.text.trim().is_empty() || self.recents || self.scope != Scope::All;
-        (typed && !self.shown.hits.is_empty()) || self.problem.is_some()
+        (typed && !self.shown.hits.is_empty())
+            || self.problem.is_some()
+            || self.save_error.is_some()
     }
 
     fn follow_window(&mut self, ctx: &egui::Context) {
@@ -452,18 +469,22 @@ impl App {
     }
 
     fn save_config(&mut self) {
+        if self.config.skip != self.applied_skip {
+            self.engine.rescan(&self.config);
+            self.applied_skip.clone_from(&self.config.skip);
+        }
+        self.save_error = None;
         if self.config == self.saved {
             return;
         }
-        if self.config.skip != self.saved.skip {
-            self.engine.rescan(&self.config);
-        }
-        self.saved = self.config.clone();
         if let Some(path) = &self.config_path
-            && let Err(e) = self.saved.save(path)
+            && let Err(e) = self.config.save(path)
         {
-            self.problem = Some(format!("Settings could not be saved: {e}"));
+            // Retry at the next close or on exit, even if nothing else changes.
+            self.save_error = Some(format!("Could not save settings. Will retry on close. {e}"));
+            return;
         }
+        self.saved.clone_from(&self.config);
     }
 
     fn ask(&mut self) {
@@ -474,7 +495,7 @@ impl App {
         if let Some(path) = self.engine.running(launch::EXPLORER) {
             self.config.explorer = Some(path);
         }
-        self.engine.ask(self.asked.clone());
+        self.serial = self.engine.ask(self.asked.clone());
     }
 
     /// Asks again when there is something new to find, and all the time during the first scan.
@@ -485,7 +506,7 @@ impl App {
             return;
         }
         let first = status.first && status.scanning.is_some();
-        if first || self.revision != self.engine.revision() {
+        if self.current() && (first || self.revision != self.engine.revision()) {
             match self.asked_at.is_none_or(|at| at.elapsed() >= AGAIN) {
                 true => self.ask(),
                 false => ctx.request_repaint_after(AGAIN),
@@ -498,18 +519,33 @@ impl App {
 
     fn take_answer(&mut self, ctx: &egui::Context) {
         let answer = self.engine.answer();
-        if Arc::ptr_eq(&answer, &self.shown) || answer.to != self.asked {
+        if Arc::ptr_eq(&answer, &self.shown)
+            || answer.to != self.asked
+            || answer.serial != self.serial
+        {
             return;
         }
         // The same question again. What is selected must not become something else under the finger.
         let selected = self.hit().filter(|_| self.shown.to == answer.to).map(|h| h.target.clone());
         let still = selected.and_then(|t| answer.hits.iter().position(|h| h.target == t));
         self.shown = answer;
+        // A background check may have finished while the answer was pending. Revisit its
+        // revision even if this was the final wake from any worker.
+        if self.revision != self.engine.revision() {
+            ctx.request_repaint();
+        }
         self.reveal |= still.is_some_and(|row| row != self.selected);
         self.selected = still.unwrap_or(self.selected).min(self.shown.hits.len().saturating_sub(1));
-        if let Some(how) = self.waiting.take() {
+        if let Some(how) = self.waiting.take()
+            && self.open
+            && self.page == Page::Search
+        {
             self.act(ctx, how);
         }
+    }
+
+    fn current(&self) -> bool {
+        self.shown.serial == self.serial && self.shown.to == self.asked
     }
 
     fn hit(&self) -> Option<&Hit> {
@@ -518,11 +554,7 @@ impl App {
 
     /// Does it to the selected result.
     fn act(&mut self, ctx: &egui::Context, how: How) {
-        if self.shown.to != self.asked {
-            self.waiting = Some(how);
-            return;
-        }
-        if !self.has_list() {
+        if !self.current() || !self.has_list() {
             return;
         }
         let Some(hit) = self.hit().cloned() else { return };
@@ -658,11 +690,21 @@ impl App {
             Page::Search => {
                 let enter = self.keys(ui.ctx());
                 self.bar(ui, p);
-                if let Some(how) = enter {
-                    self.act(ui.ctx(), how);
+                if let Some(how) = enter
+                    && self.open
+                    && self.page == Page::Search
+                {
+                    if self.current() {
+                        self.act(ui.ctx(), how);
+                    } else if self.shown.to != self.asked || self.shown.hits.is_empty() {
+                        // Only defer Enter for a new query. A refresh may remove a selected row.
+                        self.waiting = Some(how);
+                    }
                 }
+                self.rendered = None;
                 if self.has_list() {
                     self.results(ui, p);
+                    self.rendered = Some(self.shown.serial);
                 }
             }
             Page::Settings => {
@@ -698,7 +740,11 @@ impl App {
             Key::Num8,
         ];
         for (i, key) in NUMBERS.into_iter().enumerate() {
-            if pressed(Modifiers::COMMAND, key) && i < self.shown.hits.len() {
+            if pressed(Modifiers::COMMAND, key)
+                && self.current()
+                && self.rendered == Some(self.serial)
+                && i < self.shown.hits.len()
+            {
                 self.select(i);
                 self.act(ctx, How::Open);
             }
@@ -728,6 +774,7 @@ impl App {
             }
         }
         if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.waiting = None;
             self.page = Page::Settings;
         }
         if pressed(Modifiers::NONE, Key::Escape) {
@@ -780,11 +827,11 @@ impl App {
     fn tab(&mut self, ctx: &egui::Context, back: bool) {
         if query_path(&self.text) {
             // What is shown may still be about another folder.
-            if self.shown.to != self.asked {
+            if !self.current() {
                 return;
             }
             // The first row is the folder itself when nothing after it is typed.
-            let whole = self.text.ends_with(['\\', '/', '~']);
+            let whole = self.scope != Scope::Files && self.text.ends_with(['\\', '/', '~']);
             let at = if whole && self.selected == 0 { 1 } else { self.selected };
             if let Some(Hit { target: Target::File { path, dir }, .. }) = self.shown.hits.get(at) {
                 let end = if *dir && !path.ends_with('\\') { "\\" } else { "" };

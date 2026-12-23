@@ -1,9 +1,17 @@
 //! What takes up room and could be given back. It only adds up sizes.
 
-use super::{Wide, system_drive, windows_folder};
+use super::spots::{self, Group, Spot};
+use super::{Wide, sweep, system_drive};
+use crate::model::cleanup::Large;
+use std::collections::HashSet;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
+    FOLDERID_Videos, SHQUERYRBINFO, SHQueryRecycleBinW,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -26,42 +34,19 @@ pub struct Place {
 }
 
 /// How long one place may take.
-const PATIENCE: Duration = Duration::from_millis(2500);
+pub const PATIENCE: Duration = Duration::from_millis(2500);
 
 /// Everything worth mentioning, the largest first.
 pub fn places() -> Vec<Place> {
     let of = |var: &str, rest: &str| std::env::var_os(var).map(|base| Path::new(&base).join(rest));
-    let windows = PathBuf::from(windows_folder());
     let drive = PathBuf::from(format!("{}\\", system_drive()));
     let folders = [
-        ("Temporary files", std::env::var_os("TEMP").map(PathBuf::from), Kind::Safe),
-        ("Temporary files of Windows", Some(windows.join("Temp")), Kind::Safe),
-        ("Downloaded updates", Some(windows.join(r"SoftwareDistribution\Download")), Kind::Safe),
         ("The previous version of Windows", Some(drive.join("Windows.old")), Kind::Safe),
-        ("Crash reports", of("ProgramData", r"Microsoft\Windows\WER"), Kind::Safe),
-        ("Crash reports of programs", of("LOCALAPPDATA", "CrashDumps"), Kind::Safe),
-        ("Reports of drivers that hung", Some(windows.join("LiveKernelReports")), Kind::Safe),
-        ("Cache of the graphics driver", of("LOCALAPPDATA", r"NVIDIA\DXCache"), Kind::Safe),
-        (
-            "Cache of Chrome",
-            of("LOCALAPPDATA", r"Google\Chrome\User Data\Default\Cache"),
-            Kind::Safe,
-        ),
-        (
-            "Cache of Edge",
-            of("LOCALAPPDATA", r"Microsoft\Edge\User Data\Default\Cache"),
-            Kind::Safe,
-        ),
-        ("Cache of npm", of("LOCALAPPDATA", "npm-cache"), Kind::Safe),
-        ("Cache of pip", of("LOCALAPPDATA", r"pip\Cache"), Kind::Safe),
-        ("Cache of NuGet", of("USERPROFILE", r".nuget\packages"), Kind::Safe),
-        ("Cache of Gradle", of("USERPROFILE", r".gradle\caches"), Kind::Safe),
-        ("Cache of Hugging Face", of("USERPROFILE", r".cache\huggingface"), Kind::Yours),
         ("Downloads", of("USERPROFILE", "Downloads"), Kind::Yours),
         ("Disks of Docker", of("LOCALAPPDATA", r"Docker\wsl"), Kind::Yours),
     ];
     let mut out: Vec<Place> = std::thread::scope(|scope| {
-        let running: Vec<_> = folders
+        let mut running: Vec<_> = folders
             .into_iter()
             .filter_map(|(name, path, kind)| Some((name, path?, kind)))
             .map(|(name, path, kind)| {
@@ -71,27 +56,101 @@ pub fn places() -> Vec<Place> {
                 })
             })
             .collect();
+        // As the page Clean up counts them, so that both say the same.
+        let spots = Spot::ALL.into_iter().filter(|s| *s != Spot::RecycleBin);
+        running.extend(spots.map(|spot| scope.spawn(move || place(spot))));
         running.into_iter().filter_map(|thread| thread.join().ok()).collect()
     });
-    for (name, file, kind) in [
-        ("The last large crash dump", windows.join("MEMORY.DMP"), Kind::Safe),
-        ("For sleeping without power", drive.join("hiberfil.sys"), Kind::System),
-        ("Page file", drive.join("pagefile.sys"), Kind::System),
+    for (name, file) in [
+        ("For sleeping without power", drive.join("hiberfil.sys")),
+        ("Page file", drive.join("pagefile.sys")),
     ] {
         let bytes = file_size(&file);
-        out.push(Place { name, path: file, kind, bytes, partly: false });
+        out.push(Place { name, path: file, kind: Kind::System, bytes, partly: false });
     }
-    let bin = recycle_bin();
+    let (name, bytes) = (Spot::RecycleBin.name(), recycle_bin(""));
     let path = PathBuf::from("shell:RecycleBinFolder");
-    out.push(Place { name: "Recycle bin", path, kind: Kind::Yours, bytes: bin, partly: false });
+    out.push(Place { name, path, kind: Kind::Yours, bytes, partly: false });
     const WORTH: u64 = 200 << 20;
     out.retain(|p| p.bytes >= WORTH);
     out.sort_by_key(|p| std::cmp::Reverse(p.bytes));
     out
 }
 
+fn place(spot: Spot) -> Place {
+    let begin = Instant::now();
+    let parts = spot.parts();
+    let size = sweep::measure(&parts, &|| begin.elapsed() < PATIENCE, &AtomicU64::new(0));
+    Place {
+        name: spot.name(),
+        path: parts.into_iter().next().map(|p| p.folder).unwrap_or_default(),
+        kind: if spot.group() == Group::Yours { Kind::Yours } else { Kind::Safe },
+        bytes: size.bytes,
+        partly: size.partly,
+    }
+}
+
+/// From here on a file is large.
+pub const LARGE: u64 = 500 << 20;
+
+/// The largest files in the folders where people keep theirs. `go` says whether to go on.
+pub fn large_files(go: &dyn Fn() -> bool) -> Vec<Large> {
+    let folders = [
+        FOLDERID_Downloads,
+        FOLDERID_Desktop,
+        FOLDERID_Documents,
+        FOLDERID_Videos,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+    ];
+    // What is deleted there is deleted in the cloud and on every other PC too.
+    let clouds: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+        .iter()
+        .filter_map(|var| std::env::var_os(var).map(PathBuf::from))
+        .collect();
+    large_in(folders.iter().filter_map(spots::known).collect(), &clouds, LARGE, go)
+}
+
+fn large_in(
+    mut open: Vec<PathBuf>,
+    clouds: &[PathBuf],
+    least: u64,
+    go: &dyn Fn() -> bool,
+) -> Vec<Large> {
+    const MOST: usize = 100;
+    // Offline, or fetched from somewhere as soon as it is read. Either takes up no room here.
+    const ELSEWHERE: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000;
+    let mut out: Vec<Large> = Vec::new();
+    // One of these folders can be in another one.
+    let mut seen = HashSet::new();
+    open.retain(|folder| super::local::path(folder));
+    while let Some(folder) = open.pop().filter(|_| go()) {
+        let known = !seen.insert(folder.to_string_lossy().to_lowercase());
+        if known || clouds.iter().any(|cloud| folder.starts_with(cloud)) {
+            continue;
+        }
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                open.push(entry.path());
+            } else if kind.is_file()
+                && let Ok(m) = entry.metadata()
+                && m.file_size() >= least
+                && m.file_attributes() & ELSEWHERE == 0
+            {
+                let path = entry.path().to_string_lossy().into_owned();
+                let (size, at) = (m.file_size(), m.last_write_time() as i64);
+                out.push(Large { path, bytes: size, size, at });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    out.truncate(MOST);
+    out
+}
+
 /// Files that Windows keeps open cannot be asked, but their folder knows their size.
-fn file_size(path: &Path) -> u64 {
+pub fn file_size(path: &Path) -> u64 {
     let Some((folder, name)) = path.parent().zip(path.file_name()) else { return 0 };
     let mut files = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let found = files.find(|f| f.file_name().eq_ignore_ascii_case(name));
@@ -99,7 +158,7 @@ fn file_size(path: &Path) -> u64 {
 }
 
 /// Never follows links, and stops when it takes too long.
-fn size_of_folder(path: &Path, patience: Duration) -> (u64, bool) {
+pub fn size_of_folder(path: &Path, patience: Duration) -> (u64, bool) {
     let begin = Instant::now();
     let mut total = 0;
     let mut open = vec![path.to_owned()];
@@ -120,16 +179,17 @@ fn size_of_folder(path: &Path, patience: Duration) -> (u64, bool) {
     (total, false)
 }
 
-fn recycle_bin() -> u64 {
+/// What is in the recycle bin of a drive such as `C:\\`, or of all of them without one.
+pub fn recycle_bin(drive: &str) -> u64 {
     let mut info =
         SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-    // Without a path it is about all drives.
-    let read = unsafe { SHQueryRecycleBinW(Wide::new("").as_pcwstr(), &mut info) };
+    let read = unsafe { SHQueryRecycleBinW(Wide::new(drive).as_pcwstr(), &mut info) };
     if read.is_ok() { info.i64Size as u64 } else { 0 }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::sweep::testing::Scratch;
     use super::*;
 
     #[test]
@@ -144,5 +204,21 @@ mod tests {
         assert!(size_of_folder(&folder, Duration::ZERO).1, "says that it gave up");
         assert_eq!(size_of_folder(&folder.join("none"), PATIENCE), (0, false));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn large_files_of_this_pc_and_not_of_the_cloud() {
+        let s = Scratch::new("large");
+        s.file("small.bin", 1);
+        s.file("film.bin", 80);
+        s.file(r"deep\er\game.bin", 200);
+        s.file(r"cloud\film.bin", 300);
+        let folders = || vec![s.0.clone(), s.0.join("deep")];
+        let clouds = [s.0.join("cloud")];
+        let found = large_in(folders(), &clouds, 50 << 10, &|| true);
+        let names: Vec<&str> = found.iter().map(|f| f.path.rsplit('\\').next().unwrap()).collect();
+        assert_eq!(names, ["game.bin", "film.bin"], "each once, the largest first");
+        assert_eq!(found[0].size, 200 << 10);
+        assert!(large_in(folders(), &clouds, 50 << 10, &|| false).is_empty());
     }
 }

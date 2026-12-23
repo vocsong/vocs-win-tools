@@ -1,6 +1,8 @@
 //! What can be done about something with a click. Most of it only opens the right page. The rest
 //! says exactly what it is going to change before it does.
 
+use super::cleanup::Plan;
+use super::format::{bytes, plural};
 use crate::sys::autostart::Source;
 use crate::sys::power::BALANCED;
 use crate::sys::windows_folder;
@@ -13,6 +15,8 @@ pub enum Fix {
     Do(Action),
     /// A test in this app.
     Try(Trial),
+    /// The page of this app where somebody chooses what to remove.
+    CleanUp,
     /// Does the check-up again with administrator rights, which shows more.
     AsAdmin,
 }
@@ -23,6 +27,7 @@ impl Fix {
             Self::Open(page) => page.label(),
             Self::Do(action) => action.button().into(),
             Self::Try(trial) => trial.button().into(),
+            Self::CleanUp => "Choose what to remove".into(),
             Self::AsAdmin => "Check as administrator".into(),
         }
     }
@@ -186,6 +191,7 @@ pub enum Action {
     CheckWindows,
     RepairWindows,
     CheckVolume(String),
+    CleanUp(Plan),
 }
 
 impl Action {
@@ -209,6 +215,7 @@ impl Action {
             Self::CheckWindows => "Check Windows' files…",
             Self::RepairWindows => "Repair Windows' files…",
             Self::CheckVolume(_) => "Check the file system…",
+            Self::CleanUp(_) => "Clean up…",
         }
     }
 
@@ -234,6 +241,12 @@ impl Action {
             Self::CheckWindows => "Check the files of Windows?".into(),
             Self::RepairWindows => "Repair the files of Windows?".into(),
             Self::CheckVolume(letter) => format!("Check the file system of {letter}?"),
+            Self::CleanUp(plan) if plan.spots.is_empty() => {
+                let files = plural(plan.files.len(), "file", "files");
+                format!("Move {files} to the recycle bin?")
+            }
+            Self::CleanUp(plan) if plan.bytes == 0 => "Clean this up?".into(),
+            Self::CleanUp(plan) => format!("Clean up {}?", bytes(plan.bytes)),
         }
     }
 
@@ -288,6 +301,17 @@ impl Action {
                 "Looks for errors while Windows runs, and repairs what it can. The drive stays \
                  usable. Takes a few minutes, or longer with many files."
             }
+            Self::CleanUp(plan) if plan.spots.is_empty() => {
+                "You can still take them back from there. The room is only free once you empty the \
+                 recycle bin."
+            }
+            Self::CleanUp(plan) if plan.files.is_empty() => {
+                "This is deleted for good, and does not go to the recycle bin. What is in use stays."
+            }
+            Self::CleanUp(_) => {
+                "The places are deleted for good. Your large files only go to the recycle bin, and \
+                 give room once you empty it. What is in use stays."
+            }
         }
     }
 
@@ -317,6 +341,21 @@ impl Action {
             },
             Self::Proxy(on) => vec![format!("{settings}, ProxyEnable: {}", u8::from(*on))],
             Self::StartService { name, .. } => vec![format!("Service {name}: start")],
+            Self::CleanUp(plan) => {
+                let spots = plan.spots.iter().map(|spot| {
+                    let parts = spot.parts();
+                    let places: Vec<String> = parts
+                        .iter()
+                        .map(|p| p.folder.join(p.only.unwrap_or_default()).display().to_string())
+                        .collect();
+                    match places.is_empty() {
+                        true => format!("{}: all of it", spot.name()),
+                        false => format!("{}: {}", spot.name(), places.join(", ")),
+                    }
+                });
+                let files = plan.files.iter().map(|f| format!("To the recycle bin: {}", f.path));
+                spots.chain(files).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -358,13 +397,17 @@ impl Action {
                 system("sfc.exe", &["/scannow"]),
             ],
             Self::CheckVolume(letter) => vec![system("chkdsk.exe", &[letter, "/scan"])],
-            Self::Startup { .. } | Self::Proxy(_) | Self::StartService { .. } => Vec::new(),
+            Self::Startup { .. }
+            | Self::Proxy(_)
+            | Self::StartService { .. }
+            | Self::CleanUp(_) => Vec::new(),
         }
     }
 
     pub fn needs_admin(&self) -> bool {
         match self {
             Self::Startup { source, .. } => source.for_everyone(),
+            Self::CleanUp(plan) => plan.spots.iter().any(|s| s.for_everyone()),
             Self::Plan { .. }
             | Self::Proxy(_)
             | Self::UpdateSignatures
@@ -407,6 +450,7 @@ impl Action {
                 | Self::CheckWindows
                 | Self::RepairWindows
                 | Self::CheckVolume(_)
+                | Self::CleanUp(_)
         )
     }
 
@@ -433,6 +477,11 @@ impl Action {
             Self::CheckWindows => "The files of Windows were checked".into(),
             Self::RepairWindows => "The files of Windows were repaired".into(),
             Self::CheckVolume(letter) => format!("The file system of {letter} was checked"),
+            Self::CleanUp(plan) => match (plan.bytes, plan.files.len()) {
+                (0, 0) => "Cleaned up".into(),
+                (0, n) => format!("Moved {} to the recycle bin", plural(n, "file", "files")),
+                (n, _) => format!("Cleaned up {}", bytes(n)),
+            },
         }
     }
 
@@ -451,6 +500,7 @@ impl Action {
             Self::Device { id, .. } => {
                 id.contains('\\') && !id.starts_with(['/', '-']) && !id.contains(['"', '\n', '\r'])
             }
+            Self::CleanUp(plan) => plan.is_sound(),
             Self::Startup { id, .. } | Self::StartService { name: id, .. } => {
                 !id.contains(['\0', '\n', '\r'])
             }
@@ -461,7 +511,9 @@ impl Action {
 
 #[cfg(test)]
 pub mod testing {
+    use super::super::cleanup::Large;
     use super::*;
+    use crate::sys::spots::Spot;
 
     /// One of each kind.
     pub fn every_action() -> Vec<Action> {
@@ -493,6 +545,11 @@ pub mod testing {
             Action::CheckWindows,
             Action::RepairWindows,
             Action::CheckVolume("C:".into()),
+            Action::CleanUp(Plan {
+                spots: vec![Spot::Temporary, Spot::Updates, Spot::RecycleBin],
+                files: vec![Large { path: r"C:\Films\a.mkv".into(), ..Large::default() }],
+                bytes: 5 << 30,
+            }),
         ]
     }
 }

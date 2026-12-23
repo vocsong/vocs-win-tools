@@ -36,6 +36,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 # Same version eframe already pulls in, so it is compiled once.
 windows = { version = "0.62.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Devices_Properties",
@@ -88,6 +90,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# For answering calls from Windows. Part of `windows` anyway.
+windows-core = "0.62.2"
 
 [dev-dependencies]
 # Runs the real pages without a window, for tests.

@@ -54,6 +54,11 @@ impl Dialog {
         Self { action, stage: Stage::Over(result, lines), hidden: false }
     }
 
+    #[cfg(test)]
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
     /// What goes on behind the pages, and how far it is.
     pub fn in_background(&self) -> Option<(String, Option<f32>)> {
         match &self.stage {
@@ -95,6 +100,11 @@ impl Dialog {
         let Stage::Running(w) = &self.stage else { return true };
         let Some(result) = w.done() else { return true };
         let lines = w.lines();
+        if let Action::CleanUp(plan) = &mut self.action {
+            plan.bytes = w.freed();
+            // Also after a no, as some of it may be gone.
+            shell.cleaned = true;
+        }
         if result.is_ok() {
             shell.doctor.changed(self.action.clone());
             // What this was about should be gone now.
@@ -161,11 +171,8 @@ impl Dialog {
         ui.add(Label::new(self.action.explain()).wrap());
         ui.add_space(2.0);
         ui.label(RichText::new("Exactly this").font(theme::small()).color(p.dim));
-        console(ui, |ui| {
-            for line in self.action.exactly() {
-                ui.add(Label::new(RichText::new(line).monospace()).wrap());
-            }
-        });
+        // Many files may have been chosen, and the buttons have to stay in view.
+        output(ui, &self.action.exactly(), false);
         if self.action.needs_admin() && !is_elevated() {
             sign(ui, glyph::SHIELD, p.accent, "Windows will ask for administrator rights.");
         }
@@ -209,7 +216,7 @@ impl Dialog {
             let share = w.percent().unwrap_or(0.0) / 100.0;
             meter(ui, share, p.accent, ui.available_width(), "Progress");
         });
-        output(ui, &w.lines());
+        output(ui, &w.lines(), true);
         buttons(ui, |ui| {
             let aside = ui.button("Go on in the background").clicked();
             ui.add_enabled_ui(!w.is_stopping(), |ui| {
@@ -229,7 +236,7 @@ impl Dialog {
             Err(text) => sign(ui, glyph::WARNING, p.serious, text),
         }
         if !lines.is_empty() {
-            output(ui, lines);
+            output(ui, lines, true);
         }
         // Whether something is damaged only stands in the lines above, in the language of Windows.
         let next = (self.action == Action::CheckWindows).then_some(Action::RepairWindows);
@@ -275,10 +282,10 @@ fn console(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn output(ui: &mut Ui, lines: &[String]) {
+fn output(ui: &mut Ui, lines: &[String], last_first: bool) {
     let room = (ui.ctx().viewport_rect().height() - 300.0).clamp(80.0, 260.0);
     console(ui, |ui| {
-        let area = ScrollArea::vertical().max_height(room).stick_to_bottom(true);
+        let area = ScrollArea::vertical().max_height(room).stick_to_bottom(last_first);
         area.auto_shrink([false, true]).show(ui, |ui| {
             for line in lines {
                 ui.add(Label::new(RichText::new(line).monospace()).wrap().selectable(true));

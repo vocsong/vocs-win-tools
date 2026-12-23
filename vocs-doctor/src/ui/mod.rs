@@ -1,6 +1,7 @@
 //! The window: pages on the left, and what they show on a sheet with round corners.
 
 mod chrome;
+mod cleanup;
 mod dialogs;
 mod everything;
 mod findings;
@@ -22,6 +23,7 @@ use crate::model::doctor::Doctor;
 use crate::model::finding::Finding;
 use crate::model::fix::{Fix, Trial};
 use crate::sys::act;
+use cleanup::CleanUp;
 use dialogs::Dialog;
 use eframe::egui::{self, Key, Modifiers, ThemePreference, Ui, ViewportCommand};
 use notes::Notes;
@@ -42,20 +44,29 @@ pub enum Page {
     Overview,
     Timeline,
     Tests,
+    CleanUp,
     Everything,
     Pc,
     Settings,
 }
 
 impl Page {
-    const ALL: [Self; 6] =
-        [Self::Overview, Self::Timeline, Self::Tests, Self::Everything, Self::Pc, Self::Settings];
+    const ALL: [Self; 7] = [
+        Self::Overview,
+        Self::Timeline,
+        Self::Tests,
+        Self::CleanUp,
+        Self::Everything,
+        Self::Pc,
+        Self::Settings,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Overview => "Check-up",
             Self::Timeline => "Timeline",
             Self::Tests => "Tests",
+            Self::CleanUp => "Clean up",
             Self::Everything => "All checks",
             Self::Pc => "This PC",
             Self::Settings => "Settings",
@@ -67,6 +78,7 @@ impl Page {
             Self::Overview => glyph::HEALTH,
             Self::Timeline => glyph::TIMELINE,
             Self::Tests => glyph::TESTS,
+            Self::CleanUp => glyph::CLEAN_UP,
             Self::Everything => glyph::CHECKS,
             Self::Pc => glyph::PC,
             Self::Settings => glyph::SETTINGS,
@@ -82,6 +94,8 @@ pub struct Shell {
     pub dialog: Option<Dialog>,
     /// Somewhere another page wants to take the user.
     pub go: Option<Go>,
+    /// Something was cleaned up, so what is known about it is old.
+    pub cleaned: bool,
     /// Where results and settings are kept.
     pub home: Option<PathBuf>,
 }
@@ -89,6 +103,7 @@ pub struct Shell {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Go {
     Test(Trial),
+    CleanUp,
     /// The finding with this id, on the first page.
     Finding(String),
     /// A copy of this app with administrator rights, which takes over.
@@ -113,6 +128,7 @@ impl Shell {
             },
             Fix::Try(trial) => self.go = Some(Go::Test(*trial)),
             Fix::AsAdmin => self.go = Some(Go::Administrator),
+            Fix::CleanUp => self.go = Some(Go::CleanUp),
         }
     }
 
@@ -136,6 +152,7 @@ pub struct App {
     overview: overview::Overview,
     timeline: timeline::Timeline,
     trials: Trials,
+    cleanup: CleanUp,
     everything: everything::Everything,
     window: Option<Window>,
     config_path: Option<PathBuf>,
@@ -174,6 +191,7 @@ impl App {
         let mut app = Self::with(&cc.egui_ctx, doctor, config);
         app.config_path = home.as_deref().map(|h| h.join("config.json"));
         app.shell.home = home;
+        app.cleanup.by_itself = true;
         app.window = window;
         app
     }
@@ -186,6 +204,7 @@ impl App {
             overview: overview::Overview::default(),
             timeline: timeline::Timeline::default(),
             trials: Trials::default(),
+            cleanup: CleanUp::default(),
             everything: everything::Everything::default(),
             window: None,
             config_path: None,
@@ -198,6 +217,7 @@ impl App {
                 notes: Notes::default(),
                 dialog: None,
                 go: None,
+                cleaned: false,
                 home: None,
             },
         }
@@ -229,6 +249,7 @@ impl App {
             self.shell.notes.problem(problem);
         }
         self.trials.step(&mut self.shell);
+        self.cleanup.step(&mut self.shell, ctx);
         if let Some((at, maximized)) = self.window.and_then(Window::placement) {
             self.shell.config.window = Some(at);
             self.shell.config.maximized = maximized;
@@ -268,6 +289,7 @@ impl App {
             Page::Overview => self.overview.show(ui, shell),
             Page::Timeline => self.timeline.show(ui, shell),
             Page::Tests => self.trials.show(ui, shell),
+            Page::CleanUp => self.cleanup.show(ui, shell),
             Page::Everything => self.everything.show(ui, shell),
             Page::Pc => pc::show(ui, shell),
             Page::Settings => settings::show(ui, shell),
@@ -280,6 +302,7 @@ impl App {
                 self.page = Page::Tests;
                 self.trials.reveal = Some(*trial);
             }
+            Go::CleanUp => self.page = Page::CleanUp,
             Go::Finding(id) => {
                 self.page = Page::Overview;
                 self.overview.reveal(id);
@@ -347,8 +370,8 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let pressed = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
-        const NUMBERS: [Key; 6] =
-            [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        const NUMBERS: [Key; 7] =
+            [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7];
         for (key, page) in NUMBERS.into_iter().zip(Page::ALL) {
             if pressed(Modifiers::COMMAND, key) {
                 self.page = page;

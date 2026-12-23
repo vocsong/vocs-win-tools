@@ -2,9 +2,11 @@
 //! dialog that would change something.
 
 use super::*;
+use crate::model::cleanup::Plan;
 use crate::model::fix::Action;
 use crate::model::happenings::What;
 use crate::sys::act::Watched;
+use crate::sys::spots::Spot;
 use crate::ui::dialogs::Dialog;
 use eframe::egui::Rect;
 
@@ -288,7 +290,9 @@ fn a_report_can_be_copied() {
 #[test]
 fn keys_switch_pages_check_and_resize() {
     let mut s = demo_pc();
-    for (key, page) in [(Key::Num2, Page::Timeline), (Key::Num6, Page::Settings)] {
+    for (key, page) in
+        [(Key::Num2, Page::Timeline), (Key::Num4, Page::CleanUp), (Key::Num7, Page::Settings)]
+    {
         s.press(CTRL, key);
         assert_eq!(s.app().page, page);
     }
@@ -324,6 +328,162 @@ fn only_an_administrator_sees_everything() {
     assert!(s.says("Only an administrator can see this."));
 }
 
+fn cleaning() -> Stage {
+    let mut s = demo_pc();
+    s.go(Page::CleanUp);
+    s
+}
+
+/// The single things that are ticked, in the order of the page.
+fn ticked(s: &Stage) -> Vec<String> {
+    let boxes = s.0.query_all_by_role(Role::CheckBox).map(|n| n.accesskit_node());
+    let on = boxes.filter(|n| n.toggled() == Some(egui::accesskit::Toggled::True));
+    let groups = ["Safe to remove", "Has to be downloaded again", "Only you know"];
+    on.filter_map(|n| n.label()).filter(|l| !groups.iter().any(|g| l.starts_with(g))).collect()
+}
+
+/// Everything that the open dialog would remove.
+fn asked(s: &mut Stage) -> String {
+    let dialog = s.app().shell.dialog.as_ref().expect("a dialog is open");
+    dialog.action().exactly().join("\n")
+}
+
+#[test]
+fn only_what_is_safe_is_ticked_at_first() {
+    let mut s = cleaning();
+    let safe = [
+        "Temporary files, 21.0 GB",
+        "Downloaded updates, 6.00 GB",
+        "Cache of the graphics driver, 3.00 GB",
+        "Cache of Chrome, 1.27 GB",
+        "Crash dumps of programs, 420 MB",
+    ];
+    assert_eq!(ticked(&s), safe);
+    assert!(s.says("Clean up 31.7 GB…") && s.says("61.0 GB free") && s.says("→ 92.7 GB"));
+    s.click("Clean up 31.7 GB…");
+    let all = asked(&mut s);
+    for no in ["Edge", "npm", "Recycle", "iso", r"C:\Windows\Temp"] {
+        assert!(!all.contains(no), "{no} in {all}");
+    }
+}
+
+#[test]
+fn every_tick_shows_at_once_what_it_gives() {
+    let mut s = cleaning();
+    s.click("Cache of npm, 7.00 GB");
+    assert!(s.says("Clean up 38.7 GB…") && s.says("→ 99.7 GB") && s.says("Goes 38.7 GB"));
+    s.click("Temporary files, 21.0 GB");
+    assert!(s.says("Clean up 17.7 GB…"));
+    // The box of a group ticks the rest of it, and then takes all of it away.
+    s.click("Safe to remove, 32.6 GB");
+    assert!(s.says("Clean up 38.7 GB…"));
+    s.click("Safe to remove, 32.6 GB");
+    assert_eq!(ticked(&s), ["Cache of npm, 7.00 GB"]);
+    s.click("Untick all");
+    assert!(ticked(&s).is_empty() && s.mentions("Nothing is ticked") && !s.mentions("→"));
+    s.click("Clean up…");
+    assert!(s.app().shell.dialog.is_none(), "there is nothing to do");
+}
+
+#[test]
+fn what_an_open_browser_needs_cannot_be_ticked() {
+    let mut s = cleaning();
+    let row = s.0.get_by_label("Cache of Edge, 900 MB").accesskit_node();
+    assert_eq!(row.description().as_deref(), Some("Edge is open. Close it first"));
+    s.click("Cache of Edge, 900 MB");
+    assert_eq!(ticked(&s).len(), 5);
+    assert!(s.says("Clean up 31.7 GB…"));
+}
+
+#[test]
+fn large_files_only_go_to_the_recycle_bin() {
+    let mut s = cleaning();
+    s.click("Untick all");
+    assert!(!s.mentions("Holiday 9.mp4"));
+    s.click("Show all 11");
+    assert!(s.mentions("Holiday 9.mp4"));
+    s.click("windows-11.iso, 6.15 GB");
+    assert!(s.mentions("6.15 GB to the recycle bin") && !s.mentions("→"), "no room yet");
+    s.click("Clean up…");
+    let all = asked(&mut s);
+    assert!(all.contains(r"C:\Users\sam\Downloads\windows-11.iso"), "{all}");
+    assert_eq!(all.lines().count(), 1, "{all}");
+    s.click("Cancel");
+    assert!(s.app().shell.dialog.is_none() && s.app().shell.doctor.changes().0.is_empty());
+}
+
+#[test]
+fn a_place_nobody_can_look_into_is_offered_but_not_ticked() {
+    let mut s = cleaning();
+    s.click("Untick all");
+    s.click("Temporary files of Windows, Unknown");
+    assert!(s.mentions("Some of unknown size"));
+    s.click("Clean up…");
+    assert!(s.app().shell.dialog.is_some());
+}
+
+#[test]
+fn after_cleaning_up_nothing_is_ticked_any_more_and_it_is_written_down() {
+    let mut s = cleaning();
+    let plan = Plan { spots: vec![Spot::RecycleBin], bytes: 9 << 30, ..Plan::default() };
+    let (dialog, watched) = Dialog::running(Action::CleanUp(plan), &["40% Recycle bin"]);
+    s.app().shell.dialog = Some(dialog);
+    s.0.run_steps(4);
+    assert!(stays_open(&mut s), "the window waits for it");
+    watched.end_with(5 << 30, Ok("Freed 5.00 GB".into()));
+    s.settle();
+    assert!(s.mentions("Freed 5.00 GB"));
+    let Action::CleanUp(done) = &s.app().shell.doctor.changes().0[0].action else {
+        panic!("it is written down")
+    };
+    assert_eq!(done.bytes, 5 << 30, "what it really gave");
+    assert!(!s.app().cleanup.has_looked(), "what it knew is old");
+}
+
+#[test]
+fn what_is_still_added_up_never_ticks_itself_after_a_no() {
+    for no in ["Untick all", "Safe to remove, 25.6 GB"] {
+        let mut s = demo_pc();
+        s.app().cleanup = demo::cleanup("looking");
+        s.app().page = Page::CleanUp;
+        // It turns all the time, so there is no end to wait for.
+        s.0.run_steps(4);
+        let row = s.0.get_by_label("Temporary files, 14.0 GB").accesskit_node();
+        assert!(row.is_disabled());
+        assert_eq!(row.description().as_deref(), Some("Still adding it up"));
+        s.0.get_by_label("Temporary files, 14.0 GB").click();
+        s.0.run_steps(4);
+        assert_eq!(ticked(&s).len(), 4, "nobody knows yet how much that is");
+        // The box of a group ticks the rest first.
+        while !ticked(&s).is_empty() {
+            s.0.get_by_label(no).click();
+            s.0.run_steps(4);
+        }
+        s.app().cleanup.now_sees(demo::seen());
+        s.settle();
+        assert!(ticked(&s).is_empty(), "after {no}: {:?}", ticked(&s));
+        s.click("Temporary files, 21.0 GB");
+        assert_eq!(ticked(&s).len(), 1);
+    }
+}
+
+#[test]
+fn a_full_drive_leads_to_the_page() {
+    let mut s = demo_pc();
+    s.app().shell.apply(&Fix::CleanUp);
+    s.settle();
+    s.settle();
+    assert_eq!(s.app().page, Page::CleanUp);
+}
+
+#[test]
+fn a_clean_pc_is_told_so() {
+    let mut s = demo_pc();
+    s.app().cleanup = demo::cleanup("clean");
+    s.go(Page::CleanUp);
+    assert!(s.says("There is nothing worth cleaning up."));
+}
+
 #[test]
 fn nothing_runs_out_of_the_window() {
     for (width, height) in [(560.0, 420.0), (700.0, 900.0), (1000.0, 700.0), (1180.0, 2400.0)] {
@@ -334,7 +494,14 @@ fn nothing_runs_out_of_the_window() {
             for page in pages {
                 s.go(*page);
                 let out = s.0.query_all_by(|n| {
-                    matches!(n.role(), Role::Button | Role::Label | Role::Link | Role::RadioButton)
+                    matches!(
+                        n.role(),
+                        Role::Button
+                            | Role::Label
+                            | Role::Link
+                            | Role::RadioButton
+                            | Role::CheckBox
+                    )
                 });
                 let out: Vec<(String, Rect)> = out
                     .map(|n| {
@@ -367,7 +534,12 @@ fn everything_that_can_be_clicked_has_a_name() {
         let nameless = s.0.query_all_by(|n| {
             matches!(
                 n.role(),
-                Role::Button | Role::Link | Role::RadioButton | Role::Switch | Role::Tab
+                Role::Button
+                    | Role::Link
+                    | Role::RadioButton
+                    | Role::Switch
+                    | Role::Tab
+                    | Role::CheckBox
             ) && n.label().is_none_or(|l| l.trim().is_empty())
         });
         let nameless: Vec<Rect> = nameless.map(|n| n.rect()).collect();

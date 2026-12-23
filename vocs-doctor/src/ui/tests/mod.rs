@@ -52,6 +52,7 @@ impl Stage {
             };
             let config = Config { theme: Theme::Dark, ..Config::default() };
             let mut app = App::with(ctx, demo::doctor(&facts, wake), config);
+            app.cleanup = demo::cleanup("");
             edit(&mut app);
             app
         })
@@ -224,6 +225,16 @@ fn look() {
                 s.app().page = Page::Tests;
                 s.app().trials = demo::trials(rest);
             }
+            "cleanup" => {
+                s.app().page = Page::CleanUp;
+                s.app().cleanup = demo::cleanup(rest);
+                // This PC. Its pictures are for nobody else.
+                if rest == "real" {
+                    s.app().cleanup = CleanUp::default();
+                    s.app().cleanup.by_itself = true;
+                }
+            }
+            "wait" => std::thread::sleep(Duration::from_secs_f32(numbers[0])),
             "dialog" => s.app().shell.dialog = Some(demo::dialog(rest)),
             "checking" => {
                 let waiting_for = vec!["disk space", "the event log"];
@@ -281,7 +292,7 @@ fn every_page_says_what_to_do_before_the_first_check_up() {
     for page in Page::ALL {
         stage.go(page);
         let expected = match page {
-            Page::Tests | Page::Settings => page.name(),
+            Page::Tests | Page::CleanUp | Page::Settings => page.name(),
             _ => "Nothing has been checked yet",
         };
         assert!(stage.says(expected), "{page:?}");

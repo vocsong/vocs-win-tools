@@ -1,0 +1,791 @@
+//! Adds up what is in a folder, and deletes it for good.
+//!
+//! Some of these folders can be written to by everybody, and an administrator may be the one who
+//! cleans them up. So nothing in here goes by paths once a folder is open: every file is opened from
+//! the folder it is in, and never through a link. Whatever anyone renames or replaces meanwhile, it
+//! cannot lead out of the folder.
+
+use super::{Handle, Wide, from_wide, local};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
+};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_NO_MORE_FILES, HANDLE, NTSTATUS,
+    STATUS_DELETE_PENDING, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION, UNICODE_STRING,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, FileAttributeTagInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_DOS,
+};
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
+use windows::core::{HRESULT, PWSTR};
+
+/// Something that can be cleaned up: what is in a folder, or one file in it. The folder itself
+/// always stays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub folder: PathBuf,
+    /// Only this file.
+    pub only: Option<&'static str>,
+    /// Only what nobody has touched since then, as a FILETIME, and nobody uses. Everything directly
+    /// in the folder counts as one: a program that unpacked itself there needs all of its files.
+    pub untouched_since: Option<i64>,
+}
+
+impl Part {
+    pub fn all(folder: PathBuf) -> Self {
+        Self { folder, only: None, untouched_since: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Measured {
+    /// What it takes up on the drive.
+    pub bytes: u64,
+    /// Something in it is new or in use, and is not counted.
+    pub kept: bool,
+    /// Windows does not let this user look into it.
+    pub hidden: bool,
+    /// There is more, but somebody stopped it.
+    pub partly: bool,
+}
+
+/// Counts up while files are deleted, and takes the word to stop.
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub bytes: AtomicU64,
+    pub files: AtomicU64,
+    /// Could not be deleted.
+    pub left: AtomicU64,
+    pub stop: AtomicBool,
+}
+
+impl Tally {
+    fn stopped(&self) -> bool {
+        self.stop.load(Relaxed)
+    }
+
+    fn failed(&self) {
+        self.left.fetch_add(1, Relaxed);
+    }
+}
+
+struct Found {
+    name: Vec<u16>,
+    /// One to go into, and not a link to one.
+    folder: bool,
+    bytes: u64,
+    /// When it was made, moved here or written to, whichever was last.
+    touched: i64,
+}
+
+const SHARE: FILE_SHARE_MODE =
+    FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+const LOOK: FILE_ACCESS_RIGHTS = FILE_ACCESS_RIGHTS(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0);
+const PLAIN: NTCREATEFILE_CREATE_OPTIONS = NTCREATEFILE_CREATE_OPTIONS(0);
+
+/// Why a folder was not opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closed {
+    /// It is not there, or not what it seems to be.
+    Nothing,
+    Refused,
+}
+
+/// Opens a folder by its path, if nothing on the way there is a link that leads somewhere else.
+fn open_root(path: &Path) -> Result<Handle, Closed> {
+    // Asks nobody on the network.
+    if !local::path(path) {
+        return Err(Closed::Nothing);
+    }
+    let name = Wide::new(path);
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let access = (LOOK | SYNCHRONIZE).0;
+    let opened =
+        unsafe { CreateFileW(name.as_pcwstr(), access, SHARE, None, OPEN_EXISTING, flags, None) };
+    let folder = Handle(opened.map_err(|e| match e.code() {
+        code if code == ERROR_ACCESS_DENIED.to_hresult() => Closed::Refused,
+        _ => Closed::Nothing,
+    })?);
+    let mut real = [0u16; 1024];
+    let n = unsafe { GetFinalPathNameByHandleW(folder.0, &mut real, VOLUME_NAME_DOS) } as usize;
+    let real = if (1..real.len()).contains(&n) { from_wide(&real) } else { String::new() };
+    let same = real.strip_prefix(r"\\?\").is_some_and(|real| {
+        real.to_lowercase() == path.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    });
+    if same && !is_link(&folder) { Ok(folder) } else { Err(Closed::Nothing) }
+}
+
+/// Opens something by its name in a folder that is open. If it is a link, then the link itself.
+fn open_in(
+    folder: HANDLE,
+    name: &[u16],
+    access: FILE_ACCESS_RIGHTS,
+    options: NTCREATEFILE_CREATE_OPTIONS,
+) -> Result<Handle, NTSTATUS> {
+    let bytes = u16::try_from(name.len() * 2).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+    let text = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: PWSTR(name.as_ptr().cast_mut()),
+    };
+    let what = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: folder,
+        ObjectName: &text,
+        ..Default::default()
+    };
+    let (mut handle, mut state) = (HANDLE::default(), IO_STATUS_BLOCK::default());
+    let options = options
+        | FILE_OPEN_REPARSE_POINT
+        | FILE_OPEN_FOR_BACKUP_INTENT
+        | FILE_SYNCHRONOUS_IO_NONALERT;
+    // SAFETY: all pointers are to values that live until the call is over. The name is only read.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &what,
+            &mut state,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            SHARE,
+            FILE_OPEN,
+            options,
+            None,
+            0,
+        )
+    };
+    if status.is_ok() { Ok(Handle(handle)) } else { Err(status) }
+}
+
+/// Only junctions and symbolic links lead elsewhere. Folders of cloud drives are marked too, but
+/// what is in them is really there.
+fn leads_elsewhere(tag: u32) -> bool {
+    matches!(tag, 0xA000_0003 | 0xA000_000C)
+}
+
+fn is_link(file: &Handle) -> bool {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let size = size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+    let read = unsafe {
+        GetFileInformationByHandleEx(file.0, FileAttributeTagInfo, (&raw mut info).cast(), size)
+    };
+    read.is_err() || leads_elsewhere(info.ReparseTag)
+}
+
+/// What is in an open folder. `None` if that cannot be read to its end.
+fn inside(folder: HANDLE) -> Option<Vec<Found>> {
+    let mut out = Vec::new();
+    // Of u64, as the records in it begin at multiples of eight bytes.
+    let mut buffer = vec![0u64; 8 << 10];
+    let size = buffer.len() * 8;
+    loop {
+        let to = buffer.as_mut_ptr().cast();
+        let read =
+            unsafe { GetFileInformationByHandleEx(folder, FileFullDirectoryInfo, to, size as u32) };
+        if let Err(e) = read {
+            return (e.code() == ERROR_NO_MORE_FILES.to_hresult()).then_some(out);
+        }
+        let mut at = 0;
+        loop {
+            const HEAD: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+            if at + size_of::<FILE_FULL_DIR_INFO>() > size {
+                return None;
+            }
+            // SAFETY: Windows filled the buffer with records like this one, each saying where the
+            // next begins. That both the record and its name are inside is made sure of.
+            let (info, name) = unsafe {
+                let base = buffer.as_ptr().cast::<u8>().add(at);
+                let info = &*base.cast::<FILE_FULL_DIR_INFO>();
+                let letters = info.FileNameLength as usize / 2;
+                if at + HEAD + letters * 2 > size {
+                    return None;
+                }
+                (info, std::slice::from_raw_parts(base.add(HEAD).cast::<u16>(), letters))
+            };
+            if !matches!(name, [0x2E] | [0x2E, 0x2E]) {
+                let is = |a: FILE_FLAGS_AND_ATTRIBUTES| info.FileAttributes & a.0 != 0;
+                // For those that lead somewhere, this field says how.
+                let link = is(FILE_ATTRIBUTE_REPARSE_POINT) && leads_elsewhere(info.EaSize);
+                out.push(Found {
+                    name: name.to_vec(),
+                    folder: is(FILE_ATTRIBUTE_DIRECTORY) && !link,
+                    bytes: info.AllocationSize.max(0) as u64,
+                    touched: info.CreationTime.max(info.LastWriteTime).max(info.ChangeTime),
+                });
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            at += info.NextEntryOffset as usize;
+        }
+    }
+}
+
+/// Whether a program runs from this file. Windows lets nobody write to it then. Files that are only
+/// open need no such question: they cannot be deleted, or their program does not mind.
+fn runs(folder: HANDLE, name: &[u16]) -> bool {
+    let text = String::from_utf16_lossy(name).to_lowercase();
+    let program = [".exe", ".dll", ".pyd", ".node"].iter().any(|end| text.ends_with(end));
+    program && open_in(folder, name, FILE_WRITE_DATA, PLAIN).err() == Some(STATUS_SHARING_VIOLATION)
+}
+
+/// Adds up one thing in a folder. `None` if it has to stay, as it is new or in use.
+fn look(
+    folder: HANDLE,
+    it: &Found,
+    since: Option<i64>,
+    go: &(dyn Fn() -> bool + Sync),
+) -> Option<u64> {
+    let stays = |up: HANDLE, f: &Found| {
+        since.is_some_and(|since| f.touched > since || (!f.folder && runs(up, &f.name)))
+    };
+    if stays(folder, it) {
+        return None;
+    }
+    if !it.folder {
+        return Some(it.bytes);
+    }
+    let mut total = 0;
+    // Folders that are open, each with those in it that are still to be looked at.
+    let first = open_in(folder, &it.name, LOOK, FILE_DIRECTORY_FILE).ok();
+    let mut open: Vec<(Handle, Vec<Found>)> = Vec::new();
+    let mut next = first;
+    loop {
+        if let Some(handle) = next.take()
+            && !is_link(&handle)
+        {
+            let mut folders = Vec::new();
+            for f in inside(handle.0).unwrap_or_default() {
+                if stays(handle.0, &f) {
+                    return None;
+                }
+                if f.folder { folders.push(f) } else { total += f.bytes }
+            }
+            open.push((handle, folders));
+        }
+        let (handle, folders) = open.last_mut()?;
+        match folders.pop() {
+            Some(f) if go() => next = open_in(handle.0, &f.name, LOOK, FILE_DIRECTORY_FILE).ok(),
+            _ => {
+                open.pop();
+            }
+        }
+        if open.is_empty() {
+            return Some(total);
+        }
+    }
+}
+
+/// What there is to clean up in a part, with the folder it is in.
+fn things(part: &Part) -> Result<(Handle, Vec<Found>), Closed> {
+    let folder = open_root(&part.folder)?;
+    let mut found = inside(folder.0).ok_or(Closed::Refused)?;
+    if let Some(only) = part.only {
+        found.retain(|f| !f.folder && String::from_utf16_lossy(&f.name).eq_ignore_ascii_case(only));
+    }
+    Ok((folder, found))
+}
+
+/// How many threads share this many things. A temporary folder can hold a million files, and
+/// opening each takes its time.
+fn hands(things: usize) -> usize {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2));
+    threads.min(8).min(things)
+}
+
+/// Only looks. `go` says whether to go on, and `so_far` goes up meanwhile.
+pub fn measure(parts: &[Part], go: &(dyn Fn() -> bool + Sync), so_far: &AtomicU64) -> Measured {
+    let mut out = Measured::default();
+    let (bytes, kept) = (AtomicU64::new(0), AtomicBool::new(false));
+    for part in parts {
+        let (folder, found) = match things(part) {
+            Ok(it) => it,
+            Err(Closed::Refused) => {
+                out.hidden = true;
+                continue;
+            }
+            Err(Closed::Nothing) => continue,
+        };
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..hands(found.len()) {
+                scope.spawn(|| {
+                    // All of it, as only the wrapper may go to another thread.
+                    let folder = &folder;
+                    while go()
+                        && let Some(f) = found.get(next.fetch_add(1, Relaxed))
+                    {
+                        match look(folder.0, f, part.untouched_since, go) {
+                            Some(n) => {
+                                bytes.fetch_add(n, Relaxed);
+                                so_far.fetch_add(n, Relaxed);
+                            }
+                            None => kept.store(true, Relaxed),
+                        }
+                    }
+                });
+            }
+        });
+    }
+    (out.bytes, out.kept) = (bytes.into_inner(), kept.into_inner());
+    out.partly = !go();
+    out
+}
+
+/// What `measure` leaves out of a part, as it is new or in use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Staying {
+    pub bytes: u64,
+    /// The largest thing in it, and how large that is.
+    pub largest: (String, u64),
+}
+
+/// Adds up what stays. This takes longer than `measure`, which can leave a folder at the first new
+/// file. Nothing if somebody stopped it, or nobody can look into it.
+pub fn staying(part: &Part, go: &(dyn Fn() -> bool + Sync)) -> Option<Staying> {
+    let (folder, found) = things(part).ok()?;
+    let (next, out) = (AtomicUsize::new(0), Mutex::new(Staying::default()));
+    std::thread::scope(|scope| {
+        for _ in 0..hands(found.len()) {
+            scope.spawn(|| {
+                let folder = &folder;
+                while go()
+                    && let Some(f) = found.get(next.fetch_add(1, Relaxed))
+                {
+                    if look(folder.0, f, part.untouched_since, go).is_some() {
+                        continue;
+                    }
+                    let bytes = look(folder.0, f, None, go).unwrap_or(0);
+                    let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+                    out.bytes += bytes;
+                    if bytes > out.largest.1 {
+                        out.largest = (String::from_utf16_lossy(&f.name), bytes);
+                    }
+                }
+            });
+        }
+    });
+    go().then(|| out.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Deletes for good. Blocks until it is done. `watch` is called several times a second meanwhile.
+pub fn sweep(parts: &[Part], tally: &Tally, mut watch: impl FnMut()) {
+    for part in parts {
+        let (folder, found) = match things(part) {
+            Ok(it) => it,
+            Err(Closed::Refused) => {
+                tally.failed();
+                continue;
+            }
+            Err(Closed::Nothing) => continue,
+        };
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..hands(found.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        // All of it, as only the wrapper may go to another thread.
+                        let folder = &folder;
+                        while let Some(f) = found.get(next.fetch_add(1, Relaxed)) {
+                            let going = || !tally.stopped();
+                            if !going() {
+                                return;
+                            }
+                            // What was quiet when somebody looked may be in use by now.
+                            let quiet = part.untouched_since.is_none()
+                                || look(folder.0, f, part.untouched_since, &going).is_some();
+                            if quiet && going() {
+                                remove(folder.0, f, tally);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            while !workers.iter().all(|w| w.is_finished()) {
+                std::thread::sleep(Duration::from_millis(20));
+                watch();
+            }
+        });
+    }
+}
+
+/// A folder that is being emptied, to be deleted once nothing is left in it.
+struct Level {
+    folder: Handle,
+    rest: std::vec::IntoIter<Found>,
+    /// Something in it stays, and so must the folder.
+    stays: bool,
+}
+
+/// Deletes one thing and everything in it. Calls itself for no level, or very deep folders would use
+/// up the stack.
+fn remove(up: HANDLE, it: &Found, tally: &Tally) {
+    let mut levels: Vec<Level> = Vec::new();
+    if !it.folder {
+        remove_file(up, it, tally);
+        return;
+    }
+    match open_level(up, it) {
+        Ok(Some(level)) => levels.push(level),
+        Ok(None) => {}
+        Err(()) => tally.failed(),
+    }
+    while let Some(level) = levels.last_mut() {
+        if tally.stopped() {
+            return;
+        }
+        match level.rest.next() {
+            Some(f) if f.folder => match open_level(level.folder.0, &f) {
+                Ok(Some(next)) => levels.push(next),
+                Ok(None) => {}
+                Err(()) => {
+                    tally.failed();
+                    level.stays = true;
+                }
+            },
+            Some(f) => level.stays |= !remove_file(level.folder.0, &f, tally),
+            None => {
+                let Some(done) = levels.pop() else { return };
+                let gone = !done.stays && dispose_folder(&done.folder);
+                if !gone && !done.stays {
+                    tally.failed();
+                }
+                if let Some(above) = levels.last_mut() {
+                    above.stays |= !gone;
+                }
+            }
+        }
+    }
+}
+
+fn open_level(up: HANDLE, f: &Found) -> Result<Option<Level>, ()> {
+    match open_in(up, &f.name, LOOK | DELETE, FILE_DIRECTORY_FILE) {
+        // Has become a link since it was listed. Then it is not gone into.
+        Ok(folder) if is_link(&folder) => Err(()),
+        Ok(folder) => {
+            let rest = inside(folder.0).ok_or(())?.into_iter();
+            Ok(Some(Level { folder, rest, stays: false }))
+        }
+        Err(status) if is_gone(status) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn is_gone(status: NTSTATUS) -> bool {
+    status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_DELETE_PENDING
+}
+
+/// Says whether it is gone.
+fn remove_file(up: HANDLE, f: &Found, tally: &Tally) -> bool {
+    match open_in(up, &f.name, DELETE | FILE_READ_ATTRIBUTES, PLAIN) {
+        Ok(file) if dispose(&file).is_ok() => {
+            tally.files.fetch_add(1, Relaxed);
+            tally.bytes.fetch_add(f.bytes, Relaxed);
+            true
+        }
+        // Somebody else was faster.
+        Err(status) if is_gone(status) => true,
+        _ => {
+            tally.failed();
+            false
+        }
+    }
+}
+
+fn dispose_folder(folder: &Handle) -> bool {
+    // A virus scanner may still have a file open that is already deleted.
+    for wait in [0, 5, 20, 80, 200] {
+        std::thread::sleep(Duration::from_millis(wait));
+        match dispose(folder) {
+            Ok(()) => return true,
+            Err(e) if e == ERROR_DIR_NOT_EMPTY.to_hresult() => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn dispose(file: &Handle) -> Result<(), HRESULT> {
+    let new = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    let size = size_of::<FILE_DISPOSITION_INFO_EX>() as u32;
+    let set = unsafe {
+        SetFileInformationByHandle(file.0, FileDispositionInfoEx, (&raw const new).cast(), size)
+    };
+    match set {
+        Ok(()) => return Ok(()),
+        Err(e) if e.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => return Err(e.code()),
+        // Drives that are not NTFS only know the old way.
+        Err(_) => {}
+    }
+    let old = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = size_of::<FILE_DISPOSITION_INFO>() as u32;
+    unsafe {
+        SetFileInformationByHandle(file.0, FileDispositionInfo, (&raw const old).cast(), size)
+    }
+    .map_err(|e| e.code())
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    /// A folder for one test, gone again afterwards. No test ever cleans up a real one.
+    pub struct Scratch(pub PathBuf);
+
+    impl Scratch {
+        pub fn new(name: &str) -> Self {
+            let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let base = PathBuf::from(base.to_string_lossy().trim_start_matches(r"\\?\"));
+            let folder = base.join(format!("vdr-sweep-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+
+        /// Large enough to take up room of its own on the drive.
+        pub fn file(&self, name: &str, kb: usize) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![7u8; kb << 10]).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::Scratch;
+    use super::*;
+    use crate::sys::{DAY, now, windows_folder};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+
+    const GO: &(dyn Fn() -> bool + Sync) = &|| true;
+
+    fn all(s: &Scratch) -> [Part; 1] {
+        [Part::all(s.0.join("in"))]
+    }
+
+    fn quiet(s: &Scratch, since: i64) -> [Part; 1] {
+        [Part { untouched_since: Some(since), ..Part::all(s.0.join("in")) }]
+    }
+
+    /// What was counted meanwhile has to be the same in the end.
+    fn measured(parts: &[Part], go: &(dyn Fn() -> bool + Sync)) -> Measured {
+        let so_far = AtomicU64::new(0);
+        let m = measure(parts, go, &so_far);
+        assert_eq!(so_far.into_inner(), m.bytes);
+        m
+    }
+
+    fn swept(parts: &[Part]) -> (u64, u64, u64) {
+        let tally = Tally::default();
+        sweep(parts, &tally, || {});
+        let read = |n: &AtomicU64| n.load(Relaxed);
+        (read(&tally.files), read(&tally.bytes), read(&tally.left))
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn junction(link: &Path, to: &Path) {
+        let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(to).output();
+        assert!(made.unwrap().status.success());
+    }
+
+    #[test]
+    fn what_was_measured_is_what_goes_and_the_folder_stays() {
+        let s = Scratch::new("all");
+        s.file(r"in\a.bin", 64);
+        s.file(r"in\deep\er\ü 漢字.bin", 128);
+        let locked = s.file(r"in\deep\locked.bin", 64);
+        let mut rights = std::fs::metadata(&locked).unwrap().permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(&locked, rights).unwrap();
+        s.file("beside.bin", 64);
+        let m = measured(&all(&s), GO);
+        assert_eq!(m, Measured { bytes: 256 << 10, ..Measured::default() });
+        assert_eq!(swept(&all(&s)), (3, 256 << 10, 0));
+        assert!(names(&s.0.join("in")).is_empty());
+        assert_eq!(names(&s.0), ["beside.bin", "in"]);
+    }
+
+    #[test]
+    fn one_file_alone() {
+        let s = Scratch::new("one");
+        s.file(r"in\MEMORY.DMP", 64);
+        s.file(r"in\other.dll", 64);
+        let part = [Part { only: Some("memory.dmp"), ..Part::all(s.0.join("in")) }];
+        assert_eq!(measured(&part, GO).bytes, 64 << 10);
+        assert_eq!(swept(&part).0, 1);
+        assert_eq!(names(&s.0.join("in")), ["other.dll"]);
+    }
+
+    #[test]
+    fn links_are_cut_but_never_followed() {
+        let s = Scratch::new("link");
+        let precious = s.file(r"home\precious.bin", 64);
+        s.file(r"in\sub\a.bin", 64);
+        junction(&s.0.join(r"in\link"), &s.0.join("home"));
+        junction(&s.0.join(r"in\sub\link"), &s.0.join("home"));
+        assert_eq!(measured(&all(&s), GO).bytes, 64 << 10, "what a link leads to does not count");
+        assert_eq!(swept(&all(&s)).2, 0);
+        assert!(names(&s.0.join("in")).is_empty() && precious.exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_reached_through_a_link_is_left_alone() {
+        let s = Scratch::new("fake");
+        let precious = s.file(r"home\in\precious.bin", 64);
+        junction(&s.0.join("in"), &s.0.join(r"home\in"));
+        junction(&s.0.join("above"), &s.0.join("home"));
+        for folder in [s.0.join("in"), s.0.join(r"above\in")] {
+            let part = [Part::all(folder)];
+            assert_eq!(measured(&part, GO), Measured::default());
+            assert_eq!(swept(&part), (0, 0, 0));
+        }
+        assert!(precious.exists());
+        assert_eq!(swept(&[Part::all(s.0.join("none"))]), (0, 0, 0));
+        assert_eq!(swept(&[Part::all(PathBuf::from("relative"))]), (0, 0, 0));
+    }
+
+    /// As someone would do who wants an administrator to delete the files of others: a folder is
+    /// replaced by a link after it was listed.
+    #[test]
+    fn a_folder_that_becomes_a_link_leads_nowhere() {
+        let s = Scratch::new("swap");
+        let precious = s.file(r"home\same.bin", 64);
+        s.file(r"in\sub\same.bin", 64);
+        let (folder, found) = things(&all(&s)[0]).unwrap();
+        std::fs::rename(s.0.join(r"in\sub"), s.0.join("aside")).unwrap();
+        junction(&s.0.join(r"in\sub"), &s.0.join("home"));
+        let tally = Tally::default();
+        assert!(found[0].folder, "it was a folder when it was listed");
+        remove(folder.0, &found[0], &tally);
+        assert_eq!((tally.files.load(Relaxed), tally.left.load(Relaxed)), (0, 1));
+        assert!(precious.exists());
+    }
+
+    #[test]
+    fn what_is_open_stays_with_its_folder() {
+        let s = Scratch::new("busy");
+        let busy = s.file(r"in\sub\busy.bin", 64);
+        s.file(r"in\sub\free.bin", 64);
+        s.file(r"in\other\free.bin", 64);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&busy).unwrap();
+        assert_eq!(swept(&all(&s)), (2, 128 << 10, 1));
+        drop(held);
+        assert_eq!(names(&s.0.join("in")), ["sub"]);
+        assert_eq!(names(&s.0.join(r"in\sub")), ["busy.bin"]);
+    }
+
+    #[test]
+    fn something_new_keeps_all_that_belongs_to_it() {
+        let s = Scratch::new("new");
+        s.file(r"in\old\a.bin", 64);
+        s.file(r"in\mixed\a.bin", 64);
+        std::thread::sleep(Duration::from_millis(50));
+        let since = now();
+        std::thread::sleep(Duration::from_millis(50));
+        let late = s.file(r"in\mixed\deep\late.bin", 64);
+        // Its own dates can say anything, as after unpacking an archive.
+        let old = std::time::SystemTime::now() - Duration::from_secs(900 * 86_400);
+        let times = std::fs::FileTimes::new().set_modified(old);
+        std::fs::File::options().write(true).open(&late).unwrap().set_times(times).unwrap();
+        let m = measured(&quiet(&s, since), GO);
+        assert_eq!((m.bytes, m.kept), (64 << 10, true));
+        let rest = Staying { bytes: 128 << 10, largest: ("mixed".into(), 128 << 10) };
+        assert_eq!(staying(&quiet(&s, since)[0], GO), Some(rest), "says what it leaves");
+        assert_eq!(staying(&quiet(&s, since)[0], &|| false), None);
+        assert_eq!(swept(&quiet(&s, since)), (1, 64 << 10, 0));
+        assert_eq!(names(&s.0.join("in")), ["mixed"]);
+        assert_eq!(names(&s.0.join(r"in\mixed")), ["a.bin", "deep"]);
+        assert_eq!(measured(&quiet(&s, now() - 7 * DAY), GO).bytes, 0, "all of it is from today");
+    }
+
+    #[test]
+    fn a_program_that_runs_keeps_all_of_its_files() {
+        let s = Scratch::new("runs");
+        s.file(r"in\app\data\needed.bin", 64);
+        s.file(r"in\gone\a.bin", 64);
+        let exe = s.0.join(r"in\app\tool.exe");
+        std::fs::copy(format!(r"{}\System32\cmd.exe", windows_folder()), &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["/d", "/k"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let since = now();
+        let (m, gone) = (measured(&quiet(&s, since), GO), swept(&quiet(&s, since)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((m.bytes, m.kept), (64 << 10, true));
+        assert_eq!(gone, (1, 64 << 10, 0));
+        assert_eq!(names(&s.0.join(r"in\app")), ["data", "tool.exe"]);
+    }
+
+    #[test]
+    fn stops_when_told_to() {
+        let s = Scratch::new("stop");
+        for i in 0..40 {
+            s.file(&format!(r"in\{i}\a.bin"), 4);
+        }
+        let tally = Tally::default();
+        tally.stop.store(true, Relaxed);
+        sweep(&all(&s), &tally, || {});
+        assert_eq!((names(&s.0.join("in")).len(), tally.left.load(Relaxed)), (40, 0));
+        assert!(measured(&all(&s), &|| false).partly);
+    }
+
+    #[test]
+    fn very_deep_folders_do_not_use_up_the_stack() {
+        let s = Scratch::new("deep");
+        let start = PathBuf::from(format!(r"\\?\{}", s.0.join("in").display()));
+        let bottom = (0..400).fold(start, |p, _| p.join("d"));
+        std::fs::create_dir_all(&bottom).unwrap();
+        std::fs::write(bottom.join("f"), vec![1u8; 64 << 10]).unwrap();
+        let parts = all(&s);
+        std::thread::scope(|scope| {
+            let small = std::thread::Builder::new().stack_size(128 << 10);
+            let run = small.spawn_scoped(scope, || (measured(&parts, GO).bytes, swept(&parts).0));
+            assert_eq!(run.unwrap().join().unwrap(), (64 << 10, 1));
+        });
+        assert!(names(&s.0.join("in")).is_empty());
+    }
+}

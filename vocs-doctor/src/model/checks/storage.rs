@@ -444,7 +444,7 @@ fn full(f: &Facts) -> Judged {
             .evidence("Size", bytes(v.total))
             .step("Empty the recycle bin and remove what you no longer need.")
             .step("vocs-explorer shows which folders are the largest.")
-            .fix(Fix::settings("storagesense"))
+            .fix(if system { Fix::CleanUp } else { Fix::settings("storagesense") })
             .fix(Fix::Open(Page::Tool(Tool::DiskCleanup))),
         );
     }
@@ -491,10 +491,13 @@ fn reclaimable(f: &Facts) -> Judged {
             .clue(format!("Also large, but only you know whether you need it: {}.", join(&yours)));
     }
     found(
-        out.step("Let Windows clean up temporary files. It leaves alone what is still in use.")
-            .step("Caches of programs for developers are best emptied by the program itself.")
-            .fix(Fix::settings("storagesense"))
-            .fix(Fix::Open(Page::Tool(Tool::DiskCleanup))),
+        out.step(
+            "Choose on the page Clean up what to remove. It leaves alone what is still in use.",
+        )
+        .step("Caches of programs for developers have to be downloaded again when needed.")
+        .fix(Fix::CleanUp)
+        .fix(Fix::settings("storagesense"))
+        .fix(Fix::Open(Page::Tool(Tool::DiskCleanup))),
     )
 }
 
@@ -682,6 +685,7 @@ mod tests {
             ("About 21.0 GB could be cleaned up", 2)
         );
         assert!(found.clues[0].contains("Downloads (40.0 GB)"));
+        assert_eq!(found.fixes[0], Fix::CleanUp, "leads to where it can be done");
         f.space.truncate(1);
         f.volumes[0].letter = system_drive();
         f.volumes[0].free = 50 * GB;

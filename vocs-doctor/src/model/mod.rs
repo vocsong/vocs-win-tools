@@ -3,6 +3,7 @@
 pub mod changes;
 pub mod checks;
 pub mod checkup;
+pub mod cleanup;
 pub mod config;
 pub mod diagnose;
 pub mod doctor;

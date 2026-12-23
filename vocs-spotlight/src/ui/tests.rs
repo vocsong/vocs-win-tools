@@ -453,13 +453,28 @@ fn enter_cannot_open_a_replacement_that_has_not_been_drawn() {
         let mut stage = Stage::new(|_| {});
         stage.type_text("budget");
         assert_eq!(stage.selected(), "Budget 2026.xlsx");
+        // The harness draws once for every queued event. Press the modifiers before the
+        // refresh. Calling stage.press here would draw the replacement before Enter.
+        stage.0.event(Event::ModifiersChanged(modifiers));
+        stage.0.step();
         stage.app().engine.plant(|index| {
             *index = Index::default();
             plant(index, r"D:\budget.txt", 0);
         });
-        // The new answer is ready, but the screen still shows Budget 2026.xlsx.
         stage.app().ask();
-        stage.press(modifiers, Key::Enter);
+        assert_eq!(stage.selected(), "Budget 2026.xlsx");
+        assert!(!stage.app().current());
+        for pressed in [true, false] {
+            stage.0.event(Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed,
+                modifiers,
+                repeat: false,
+            });
+        }
+        stage.0.event(Event::ModifiersChanged(Modifiers::NONE));
+        stage.settle();
         assert_eq!(stage.opened(), "");
         assert!(stage.app().open && stage.app().waiting.is_none());
         assert_eq!(stage.selected(), "budget.txt");

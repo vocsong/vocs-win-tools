@@ -264,7 +264,7 @@ fn written(path: &Path, entry: &Entry, text: Text, cut: bool) -> Loaded {
         facts.push(("Encoding", text.encoding.into()));
     }
     if cut {
-        facts.push(("Read", format!("the first {}", bytes(text::MOST as u64))));
+        facts.push(("Shown", format!("the first {}", bytes(text::MOST as u64))));
         return Loaded::with(View::Text(text), facts);
     }
     let folder = path.parent();

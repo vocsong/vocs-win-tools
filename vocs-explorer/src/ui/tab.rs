@@ -522,6 +522,8 @@ impl Tab {
             self.arrange();
         }
         self.select_best();
+        // What comes after the search is not what was typed for.
+        self.best &= self.sought.is_none();
     }
 
     // ---- The order of things ----
@@ -850,5 +852,10 @@ mod tests {
         assert_eq!((tab.len(), tab.selected.len()), (2, 0));
         find(&mut tab, &hits(&["dir", r"dir\more"]), true);
         assert_eq!((tab.len(), tab.selected.len()), (3, 0));
+        // Neither does one that turns up long after nothing was found.
+        let mut tab = searched("hit", Vec::new());
+        find(&mut tab, &[], true);
+        list(&mut tab, vec![Entry::new("hit", 0)]);
+        assert_eq!((tab.len(), tab.selected.len()), (1, 0));
     }
 }

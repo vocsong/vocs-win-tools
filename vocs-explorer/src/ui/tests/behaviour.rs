@@ -292,6 +292,11 @@ fn the_buttons_at_the_top_keep_to_their_place() {
         assert!(at("Up").right() <= path.left(), "Up lies on the path at {size:?}");
         assert!(at("Search").right() <= at("Show as tiles").left(), "at {size:?}");
     }
+}
+
+#[test]
+fn the_buttons_above_the_preview_lie_side_by_side() {
+    let s = small("preview buttons");
     let mut stage = Stage::new(SIZE, s.path(), |_| {});
     stage.select("Alpha.md");
     let at = |name: &str| stage.0.get_by_label(name).rect();

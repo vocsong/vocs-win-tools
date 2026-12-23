@@ -44,6 +44,7 @@ const LONG: Duration = Duration::from_secs(10);
 pub struct Finished {
     pub op: Op,
     pub done: Option<Done>,
+    pub good: bool,
 }
 
 impl Jobs {
@@ -155,11 +156,11 @@ impl Jobs {
                     if self.undo.len() > 50 {
                         self.undo.remove(0);
                     }
-                    Finished { op, done: Some(done) }
+                    Finished { op, done: Some(done), good }
                 }
                 Err(why) => {
                     self.say(false, why, None);
-                    Finished { op, done: None }
+                    Finished { op, done: None, good: false }
                 }
             })
             .collect()
@@ -278,6 +279,28 @@ mod tests {
     use super::*;
     use crate::ui::{App, Config};
     use egui::{RawInput, ViewportCommand, ViewportEvent, ViewportId};
+
+    #[test]
+    fn failed_write_cancels_deferred_close_so_the_error_is_visible() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, Config::default(), None, &[]);
+        let (send, result) = channel();
+        let op = Op::Compress { items: Vec::new(), archive: "test.zip".into() };
+        app.s.jobs.running.push(Running { op, since: Instant::now(), result });
+        app.closing = true;
+        send.send(Err("Cannot complete ZIP".into())).unwrap();
+        let output = ctx.run_logic(&RawInput::default(), |ctx| app.step(ctx));
+        assert!(!app.closing);
+        assert!(
+            !output
+                .viewport_commands
+                .get(&ViewportId::ROOT)
+                .is_some_and(|c| c.contains(&ViewportCommand::Close))
+        );
+        assert!(
+            app.s.jobs.toasts.iter().any(|t| !t.good && t.text.contains("Cannot complete ZIP"))
+        );
+    }
 
     #[test]
     fn close_waits_for_pending_writes_even_when_minimised() {

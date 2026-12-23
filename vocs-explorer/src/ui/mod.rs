@@ -350,7 +350,9 @@ impl App {
             ctx.request_repaint();
         }
         self.s.icons.poll(ctx);
+        let mut failed = false;
         for finished in self.s.jobs.poll() {
+            failed |= !finished.good;
             let Some(done) = finished.done else { continue };
             self.side.look_again();
             if matches!(finished.op, Op::Move { .. }) {
@@ -383,6 +385,7 @@ impl App {
                 if good {
                     self.s.jobs.good(text)
                 } else {
+                    failed = true;
                     self.s.jobs.problem(text)
                 }
                 self.side.look_again();
@@ -391,7 +394,14 @@ impl App {
         self.save_config(ctx);
         // Also runs while minimised. Keep pumping the window so the shell can finish
         // (or the user can cancel its progress dialog) before eframe exits.
-        if self.closing {
+        if self.closing && failed {
+            // Return to the normal view so the user can see what failed and retry.
+            self.closing = false;
+            if requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        } else if self.closing {
             if self.s.jobs.is_idle() && self.s.emptying.is_none() {
                 if !requested {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);

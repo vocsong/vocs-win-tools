@@ -16,6 +16,9 @@ pub struct Mesh {
 }
 
 const LARGEST: u64 = 600 << 20;
+/// More points or triangles than this are not kept. A model can have the same part in it again and
+/// again, so this does not follow from the size of the file.
+const MOST: usize = 40_000_000;
 
 pub fn load(path: &Path, ending: &str) -> Option<Mesh> {
     if std::fs::metadata(long(path)).ok()?.len() > LARGEST {
@@ -283,7 +286,8 @@ fn ply(b: &[u8]) -> Option<Raw> {
             _ => whole as f64,
         })
     };
-    for (name, n, props) in &elements {
+    // Without a property, nothing would be read, however many there are said to be.
+    for (name, n, props) in elements.iter().filter(|e| !e.2.is_empty()) {
         let xyz = [axis(props, "x"), axis(props, "y"), axis(props, "z")];
         for _ in 0..*n {
             let mut p = [0.0; 3];
@@ -341,7 +345,8 @@ fn glb(b: &[u8]) -> Option<Raw> {
             5123 => 2,
             _ => 4,
         };
-        let step = v["byteStride"].as_u64().map_or(size * parts, |s| s as usize);
+        // No less, or all of them could lie in the same place.
+        let step = (v["byteStride"].as_u64().unwrap_or(0) as usize).max(size * parts);
         let mut out = Vec::new();
         for i in 0..a["count"].as_u64()? as usize {
             for p in 0..parts {
@@ -365,7 +370,14 @@ fn glb(b: &[u8]) -> Option<Raw> {
     let scene = &json["scenes"][json["scene"].as_u64().unwrap_or(0) as usize]["nodes"];
     let mut nodes: Vec<(u64, Matrix, u8)> =
         scene.as_array()?.iter().filter_map(|n| Some((n.as_u64()?, SAME, 0))).collect();
+    // Each part counts as often as it is used.
+    const PARTS: usize = 500_000;
+    let mut seen = 0;
     while let Some((i, above, depth)) = nodes.pop() {
+        seen += 1;
+        if seen > PARTS || points.len() > MOST || triangles.len() > MOST {
+            break;
+        }
         let node = &json["nodes"][i as usize];
         let list = |name: &str| -> Option<Vec<f32>> {
             node[name]
@@ -409,7 +421,7 @@ fn glb(b: &[u8]) -> Option<Raw> {
         }
         let Some(mesh) = node["mesh"].as_u64() else { continue };
         for part in json["meshes"][mesh as usize]["primitives"].as_array().into_iter().flatten() {
-            if part["mode"].as_u64().unwrap_or(4) != 4 {
+            if part["mode"].as_u64().unwrap_or(4) != 4 || points.len() > MOST {
                 continue;
             }
             // Packed in ways that need a decoder of their own.

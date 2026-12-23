@@ -3,8 +3,8 @@
 use super::{Loaded, View};
 use crate::sys::wic::{self, Decoded, Pixels};
 use crate::sys::{long, props};
-use image::AnimationDecoder;
-use std::io::{BufReader, Cursor};
+use image::{AnimationDecoder, ImageDecoder};
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -34,8 +34,12 @@ fn size([w, h]: [u32; 2]) -> (&'static str, String) {
     ("Size", format!("{w} × {h}"))
 }
 
+/// Also what is in a packed one, which can be a thousand times as large as the file.
+const LARGEST_SVG: u64 = 32 << 20;
+
 pub fn decode(path: &Path, ending: &str, most: u32) -> Option<Decoded> {
     match ending {
+        "svg" | "svgz" if std::fs::metadata(long(path)).ok()?.len() > LARGEST_SVG => None,
         "svg" | "svgz" => svg(&std::fs::read(long(path)).ok()?, most),
         "psd" | "psb" => psd(&std::fs::read(long(path)).ok()?, most),
         "tga" | "qoi" | "ppm" | "pgm" | "pbm" | "pnm" | "pam" | "exr" | "hdr" | "ff" => {
@@ -97,19 +101,22 @@ fn moving(path: &Path, ending: &str) -> Option<(Vec<(Arc<Pixels>, Duration)>, [u
     const MOST: usize = 60_000_000;
     /// Larger ones are made smaller, or a few of them would fill the memory.
     const SIDE: u32 = 1280;
+    /// Every frame is put together in full size first, whatever is in it. Larger ones stand still.
+    const LARGEST: u64 = 16_000_000;
+    let fits = |(w, h): (u32, u32)| u64::from(w) * u64::from(h) <= LARGEST;
     let file = BufReader::new(std::fs::File::open(long(path)).ok()?);
     let frames = match ending {
-        "gif" => image::codecs::gif::GifDecoder::new(file).ok()?.into_frames(),
+        "gif" => {
+            let d = image::codecs::gif::GifDecoder::new(file).ok()?;
+            fits(d.dimensions()).then(|| d.into_frames())?
+        }
         "webp" => {
             let d = image::codecs::webp::WebPDecoder::new(file).ok()?;
-            if !d.has_animation() {
-                return None;
-            }
-            d.into_frames()
+            (d.has_animation() && fits(d.dimensions())).then(|| d.into_frames())?
         }
         _ => {
             let d = image::codecs::png::PngDecoder::new(file).ok()?;
-            if !d.is_apng().ok()? {
+            if !d.is_apng().ok()? || !fits(d.dimensions()) {
                 return None;
             }
             d.apng().ok()?.into_frames()
@@ -154,8 +161,19 @@ fn svg(bytes: &[u8], most: u32) -> Option<Decoded> {
         fonts.load_system_fonts();
         Arc::new(fonts)
     });
+    let mut unpacked = Vec::new();
+    let bytes = if bytes.starts_with(&[0x1F, 0x8B]) {
+        let mut packed = flate2::read::GzDecoder::new(bytes).take(LARGEST_SVG + 1);
+        packed.read_to_end(&mut unpacked).ok()?;
+        &unpacked[..]
+    } else {
+        bytes
+    };
+    if bytes.len() as u64 > LARGEST_SVG {
+        return None;
+    }
     let mut options = usvg::Options::default();
-    if memchr::memmem::find(bytes, b"<text").is_some() || bytes.starts_with(&[0x1F, 0x8B]) {
+    if memchr::memmem::find(bytes, b"<text").is_some() {
         options.fontdb = FONTS.clone();
     }
     // Files that it names are not opened. A picture has no business reading others.

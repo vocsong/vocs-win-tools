@@ -18,7 +18,7 @@ fn double(b: &[u8], at: usize) -> Option<f64> {
 }
 
 pub fn sheets(file: &[u8]) -> Option<Vec<Sheet>> {
-    let book = books(file)?.into_iter().next()?;
+    let book = book(file)?;
     let mut all = Globals::default();
     let mut parts = records(&book).peekable();
     while let Some((kind, data)) = parts.next() {
@@ -91,7 +91,11 @@ impl Globals {
         let mut out = Vec::new();
         // A formula whose text comes in the next record.
         let mut waiting = None;
+        let mut letters = 0;
         for (kind, data) in records(part) {
+            if letters > table::LETTERS {
+                break;
+            }
             let (Some(row), Some(column)) = (le16(data, 0), le16(data, 2)) else { continue };
             let at = (u32::from(row), u32::from(column));
             let style = le16(data, 4).unwrap_or(0);
@@ -131,6 +135,7 @@ impl Globals {
                 }
                 _ => None,
             };
+            letters += value.as_ref().map_or(0, String::len);
             out.extend(value.map(|v| (at.0, at.1, v)));
         }
         out
@@ -271,8 +276,8 @@ fn records(b: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     })
 }
 
-/// The old Office files are little file systems. This finds the workbooks in one.
-fn books(b: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// The old Office files are little file systems. This finds the workbook in one.
+fn book(b: &[u8]) -> Option<Vec<u8>> {
     const NONE: u32 = 0xFFFF_FFFA;
     if !b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
         return None;
@@ -315,7 +320,6 @@ fn books(b: &[u8]) -> Option<Vec<Vec<u8>>> {
     let cutoff = le32(b, 56)?;
     let small = entries.first().and_then(|root| chain(start(root)?)).unwrap_or_default();
     let small_table = chain(le32(b, 60)?).unwrap_or_default();
-    let mut out = Vec::new();
     for e in &entries {
         let length = usize::from(le16(e, 64)?).min(64).saturating_sub(2);
         let name: Vec<u16> =
@@ -338,9 +342,9 @@ fn books(b: &[u8]) -> Option<Vec<Vec<u8>>> {
             data
         };
         data.truncate(size as usize);
-        out.push(data);
+        return Some(data);
     }
-    Some(out)
+    None
 }
 
 #[cfg(test)]

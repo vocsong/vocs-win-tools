@@ -653,9 +653,10 @@ pub fn open(target: &str) -> bool {
     result.0 as usize > 32
 }
 
-/// How Windows Terminal is told where to start.
+/// How Windows Terminal is told where to start. It takes a semicolon for the end of a command, also
+/// between quotes, and would run the rest of the name.
 fn starts_in(folder: &str) -> [String; 2] {
-    ["-d".into(), folder.into()]
+    ["-d".into(), folder.replace(';', r"\;")]
 }
 
 /// Windows Terminal if it is installed, otherwise a plain command prompt.

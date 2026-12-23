@@ -3,11 +3,12 @@
 //! erasing for good can be taken back.
 
 use super::com::Com;
-use super::{Wide, long};
+use super::{Wide, long, origin};
 use crate::model::rename;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HANDLE, HWND};
@@ -24,6 +25,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HRESULT, PCWSTR, Ref, Result as Win};
 use windows_core::implement;
+use zip::read::ZipFile;
+use zip::{CompressionMethod, ZipArchive};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
@@ -141,6 +144,8 @@ pub struct Done {
     went: Vec<(PathBuf, PathBuf)>,
     /// Files that have another mark since they went there.
     pub became: Vec<(Mark, Mark)>,
+    /// Something else to tell about it.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,15 +478,20 @@ impl Op {
             }
             Self::Extract { archive, to } => {
                 std::fs::create_dir(long(&to)).map_err(|e| reason(&e))?;
-                if let Err(e) = unpack(&archive, &to) {
+                let links = unpack(&archive, &to).inspect_err(|_| {
                     // Only goes if nothing came out.
                     let _ = std::fs::remove_dir(&to);
-                    return Err(e);
-                }
+                })?;
+                let note = match links {
+                    0 => None,
+                    1 => Some("One link was left out".into()),
+                    n => Some(format!("{n} links were left out")),
+                };
                 let made = vec![to];
                 Ok(Done {
                     undo: Some(Undo::new(How::Remove(made.clone()))),
                     made,
+                    note,
                     ..Done::default()
                 })
             }
@@ -542,6 +552,9 @@ impl Op {
                 (Self::Recycle(_), Some(_)) => ". Only items in the recycle bin can be restored",
                 _ => ". Only new items can be undone",
             });
+        }
+        if let Some(note) = &done.note {
+            text.push_str(&format!(". {note}"));
         }
         (!partial && !done.limited_undo, text)
     }
@@ -915,17 +928,122 @@ fn zip_time(modified: i64) -> zip::DateTime {
         .unwrap_or_default()
 }
 
-fn unpack(archive: &Path, to: &Path) -> Result<(), String> {
-    // The archiver of Windows crashes on names with letters outside the code page of this PC, so
-    // it only gets what nothing else here can read.
+/// Says how many links were left out. One can lead anywhere, also to a server, where Windows would
+/// sign in by itself.
+fn unpack(archive: &Path, to: &Path) -> Result<usize, String> {
+    let origin = origin::read(archive);
     let file = std::fs::File::open(long(archive)).map_err(|e| reason(&e))?;
     if let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) {
-        // Names that lead out of the folder are refused.
-        return zip.extract(long(to)).map_err(|e| e.to_string());
+        let all = 0..zip.len();
+        if all.clone().any(|i| zip.by_index_raw(i).is_ok_and(|f| f.encrypted())) {
+            return Err("It is protected by a password.".into());
+        }
+        // The archiver of Windows crashes on names with letters outside the code page of this PC,
+        // so it only gets what nothing else here can read.
+        let known = [CompressionMethod::Stored, CompressionMethod::Deflated];
+        let mut other = |i| zip.by_index_raw(i).is_ok_and(|f| !known.contains(&f.compression()));
+        if !all.clone().any(&mut other) {
+            return unzip(&mut zip, to, origin.as_deref());
+        }
     }
     let mut tar = tar();
     tar.arg("-xf").arg(archive).arg("-C").arg(to);
-    finish(tar)
+    let done = finish(tar);
+    // Also what came out before it gave up.
+    let links = settle(to, origin.as_deref());
+    done.map(|()| links)
+}
+
+/// File by file, so that one that does not work leaves the others alone.
+fn unzip<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    to: &Path,
+    origin: Option<&[u8]>,
+) -> Result<usize, String> {
+    let (mut links, mut missing, mut first) = (0, 0, None);
+    for i in 0..zip.len() {
+        let done = match zip.by_index(i) {
+            Ok(f) if f.is_symlink() => {
+                links += 1;
+                continue;
+            }
+            Ok(mut f) => take_out(&mut f, to, origin).map_err(|e| format!("{}: {e}", f.name())),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(why) = done {
+            missing += 1;
+            first.get_or_insert(why);
+        }
+    }
+    match first {
+        None => Ok(links),
+        Some(why) if missing == 1 => Err(format!("One file is missing. {why}")),
+        Some(why) => Err(format!("{missing} files are missing. {why}")),
+    }
+}
+
+fn take_out(
+    f: &mut ZipFile<'_, impl Read>,
+    to: &Path,
+    origin: Option<&[u8]>,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| reason(&e);
+    let name = f.enclosed_name().ok_or("It would lead out of the folder.")?;
+    let mut path = to.to_owned();
+    for part in name.components() {
+        match part {
+            Component::Normal(part) => path.push(rename::allowed(&part.to_string_lossy())),
+            // Never further up than where it began. That was looked at before.
+            Component::ParentDir => {
+                path.pop();
+            }
+            _ => {}
+        }
+    }
+    if f.is_dir() {
+        return std::fs::create_dir_all(long(&path)).map_err(io);
+    }
+    let folder = path.parent().unwrap_or(to).to_owned();
+    std::fs::create_dir_all(long(&folder)).map_err(io)?;
+    let mut file = match std::fs::File::create_new(long(&path)) {
+        // Other systems tell `a` and `A` apart.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            path = folder.join(rename::free(&name, false, |n| long(&folder.join(n)).exists()));
+            std::fs::File::create_new(long(&path))
+        }
+        file => file,
+    }
+    .map_err(io)?;
+    // Before there is anything in it that could be started.
+    if let Some(origin) = origin {
+        origin::write(&path, origin);
+    }
+    std::io::copy(f, &mut file).map(drop).map_err(|e| {
+        let _ = std::fs::remove_file(long(&path));
+        reason(&e)
+    })
+}
+
+/// What `unzip` does along the way, for something that Windows unpacked.
+fn settle(to: &Path, origin: Option<&[u8]>) -> usize {
+    let mut links = 0;
+    let mut waiting = vec![to.to_owned()];
+    while let Some(folder) = waiting.pop() {
+        for e in super::list::read(&folder).unwrap_or_default() {
+            let path = e.path(&folder);
+            if e.link {
+                let long = long(&path);
+                let gone = std::fs::remove_file(&long).or_else(|_| std::fs::remove_dir(&long));
+                links += usize::from(gone.is_ok());
+            } else if e.is_folder() {
+                waiting.push(path);
+            } else if let Some(origin) = origin {
+                origin::write(&path, origin);
+            }
+        }
+    }
+    links
 }
 
 /// The archiver that comes with Windows. It reads and writes far more than its name says.
@@ -1352,7 +1470,17 @@ mod tests {
     fn names_that_windows_does_not_allow_are_changed() {
         let s = Scratch::new("names");
         let archive = zipped(&s, |z| {
-            for name in ["a.txt", "A.txt", "b?.txt", "c:d", "nul.txt", "end. ", "dir?/e.txt", "z"] {
+            for name in [
+                "a.txt",
+                "A.txt",
+                "b?.txt",
+                "b.txt:Zone.Identifier",
+                "nul.txt",
+                "end. ",
+                "dir?/e.txt",
+                "./here.txt",
+                "x/../up.txt",
+            ] {
                 add(z, name, name.as_bytes());
             }
         });
@@ -1361,13 +1489,14 @@ mod tests {
         let expected = [
             "A (2).txt",
             "a.txt",
+            "b.txt_Zone.Identifier",
             "b_.txt",
-            "c_d",
             "dir_",
             r"dir_\e.txt",
             "end._",
+            "here.txt",
             "nul_.txt",
-            "z",
+            "up.txt",
         ];
         assert_eq!(names, expected);
         assert_eq!(text(&s.path().join(r"out\A (2).txt")), "A.txt");
@@ -1389,9 +1518,9 @@ mod tests {
 
     /// Packed with bzip2.
     const OTHER: &str = "\
-        504b03042e0000000c000000215ca82b48ef3800000015000000090000006f746865722e747874425a683931 \
-        4159265359004fcbb7000008118040002e69d4a020002299304da029800084012da04db0a7acfe3ae8bb9229 \
-        c28480027e5db8504b01022e002e0000000c000000215ca82b48ef3800000015000000090000000000000000 \
+        504b03042e0000000c000000215ca82b48ef3800000015000000090000006f746865722e747874425a683931\
+        4159265359004fcbb7000008118040002e69d4a020002299304da029800084012da04db0a7acfe3ae8bb9229\
+        c28480027e5db8504b01022e002e0000000c000000215ca82b48ef3800000015000000090000000000000000\
         0000008001000000006f746865722e747874504b05060000000001000100370000005f0000000000";
 
     #[test]

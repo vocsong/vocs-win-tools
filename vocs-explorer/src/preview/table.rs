@@ -8,6 +8,8 @@ use std::path::Path;
 pub struct Sheet {
     pub name: String,
     pub columns: Vec<String>,
+    /// Each ends with its last cell. If all were as long as the longest, a single long one would
+    /// take up as much memory as all of them together.
     pub rows: Vec<Vec<String>>,
     /// If there are more than are shown here.
     pub total: Option<u64>,
@@ -19,21 +21,29 @@ pub struct Sheet {
 const MOST: usize = 100_000;
 /// For formats where every row has to be asked for.
 const SOME: usize = 1000;
+/// More columns than this are not kept. Nobody gets that far to the right.
+const WIDEST: usize = 100_000;
+/// All texts of a sheet together, in bytes. Cells can share one, so a small file can have the same
+/// long text in every cell.
+pub const LETTERS: usize = 64 << 20;
 
 impl Sheet {
-    fn new(name: String, columns: Vec<String>, mut rows: Vec<Vec<String>>) -> Self {
-        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns.len());
-        let mut columns = columns;
+    fn new(name: String, mut columns: Vec<String>, mut rows: Vec<Vec<String>>) -> Self {
+        rows.iter_mut().for_each(|r| r.truncate(WIDEST));
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns.len()).min(WIDEST);
         columns.resize(width, String::new());
-        rows.iter_mut().for_each(|r| r.resize(width, String::new()));
         let numbers = (0..width)
             .map(|c| {
-                let mut filled =
-                    rows.iter().take(200).map(|r| r[c].trim()).filter(|t| !t.is_empty()).peekable();
+                let cells = rows.iter().take(200).filter_map(|r| r.get(c)).map(|t| t.trim());
+                let mut filled = cells.filter(|t| !t.is_empty()).peekable();
                 filled.peek().is_some() && filled.all(is_number)
             })
             .collect();
         Self { name, columns, rows, total: None, numbers }
+    }
+
+    pub fn cell(&self, row: usize, column: usize) -> &str {
+        self.rows.get(row).and_then(|r| r.get(column)).map_or("", String::as_str)
     }
 }
 
@@ -107,6 +117,7 @@ struct Cells {
     /// Row, column and text.
     filled: Vec<(u32, u32, String)>,
     last: u32,
+    letters: usize,
 }
 
 impl Cells {
@@ -121,10 +132,11 @@ impl Cells {
             self.last = self.last.max(row);
             let first = self.filled.first().map_or(row, |c| c.0);
             if column < Self::COLUMNS && row.saturating_sub(first) < Self::ROWS {
+                self.letters += text.len();
                 self.filled.push((row, column, text));
             }
         }
-        self.filled.len() < Self::ALL
+        self.filled.len() < Self::ALL && self.letters < LETTERS
     }
 
     fn sheet(self, name: String) -> Sheet {
@@ -175,7 +187,9 @@ pub fn workbook(path: &Path, ending: &str) -> Option<Vec<Sheet>> {
             return None;
         }
     } else {
-        return super::xls::sheets(&std::fs::read(long(path)).ok()?);
+        const LARGEST: u64 = 256 << 20;
+        let small = std::fs::metadata(long(path)).ok()?.len() <= LARGEST;
+        return small.then(|| super::xls::sheets(&std::fs::read(long(path)).ok()?))?;
     }
     let text = |d: Data| match d {
         Data::Empty => String::new(),
@@ -408,6 +422,12 @@ mod tests {
     use super::*;
     use crate::sys::testing::Scratch;
 
+    /// As it is shown, where every row has all the columns.
+    fn shown(s: &Sheet) -> Vec<Vec<&str>> {
+        let row = |r| (0..s.columns.len()).map(|c| s.cell(r, c)).collect();
+        (0..s.rows.len()).map(row).collect()
+    }
+
     #[test]
     fn csv_counts_records_past_the_retention_limit() {
         for header in ["", "a,b\n"] {
@@ -428,11 +448,8 @@ mod tests {
         assert_eq!(s.numbers, [false, true]);
         let s = csv("1,2\n3\n", None).unwrap();
         assert_eq!(
-            (s.columns, s.rows),
-            (
-                vec!["".into(), "".into()],
-                vec![vec!["1".to_owned(), "2".into()], vec!["3".into(), "".into()]]
-            )
+            (&s.columns[..], shown(&s)),
+            (&["", ""].map(String::from)[..], vec![vec!["1", "2"], vec!["3", ""],])
         );
         assert_eq!(csv("", None), None);
     }
@@ -482,7 +499,7 @@ mod tests {
             (sheets[0].name.as_str(), &sheets[0].columns[..]),
             ("Ports", &["port".to_owned(), "metres".into()][..])
         );
-        assert_eq!(sheets[0].rows, [["Dover", "6.4"], ["", ""], ["", "7"]]);
+        assert_eq!(shown(&sheets[0]), [["Dover", "6.4"], ["", ""], ["", "7"]]);
         // The first and the last cell there can be. Room for all in between would be 550 GB.
         let far = r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><v>2</v></c></row>"#;
         let sheets = workbook(&excel(&s, "far.xlsx", far), "xlsx").unwrap();

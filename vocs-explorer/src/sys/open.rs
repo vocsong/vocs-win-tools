@@ -95,10 +95,12 @@ pub fn choose_program(window: isize, path: PathBuf) {
     });
 }
 
-/// How Windows Terminal is told where to start.
+/// How Windows Terminal is told where to start. It takes a semicolon for the end of a command, also
+/// between quotes, and would run the rest of the name.
 fn starts_in(folder: &Path) -> String {
     // A backslash before the closing quote would escape it.
-    format!("-d \"{}\"", folder.display().to_string().replace('\\', "/"))
+    let path = folder.display().to_string().replace('\\', "/").replace(';', r"\;");
+    format!("-d \"{path}\"")
 }
 
 /// Windows Terminal if it is there, else PowerShell.

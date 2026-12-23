@@ -57,7 +57,7 @@ impl Shown {
             View::Text(t) => t.text.len() + t.tokens.len() * 8,
             // Every cell is a text of its own.
             View::Tables(sheets) => {
-                sheets.iter().map(|s| s.rows.len() * s.columns.len() * 32).sum()
+                sheets.iter().flat_map(|s| &s.rows).map(|r| 24 + r.len() * 32).sum()
             }
             View::Model(mesh) => mesh.points.len() * 12 + mesh.triangles.len() * 12,
             _ => 0,
@@ -939,8 +939,8 @@ fn tables(ui: &mut Ui, p: &Palette, rect: Rect, sheets: &[Sheet], state: &mut St
         let letters = |t: &str| t.lines().next().unwrap_or_default().chars().count().clamp(3, 46);
         let widths = (0..sheet.columns.len())
             .map(|c| {
-                let longest =
-                    sheet.rows.iter().take(200).map(|r| letters(&r[c])).max().unwrap_or(3);
+                let some = 0..sheet.rows.len().min(200);
+                let longest = some.map(|r| letters(sheet.cell(r, c))).max().unwrap_or(3);
                 longest.max(letters(&sheet.columns[c])) as f32 * 7.0 + 20.0
             })
             .collect();
@@ -992,7 +992,7 @@ fn tables(ui: &mut Ui, p: &Palette, rect: Rect, sheets: &[Sheet], state: &mut St
                             Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), HIGH));
                         painter.rect_filled(band, 0.0, p.text.gamma_multiply(0.025));
                     }
-                    cells(y, Some(r), &|c| sheet.rows[r][c].clone(), p.text, theme::body());
+                    cells(y, Some(r), &|c| sheet.cell(r, c).to_owned(), p.text, theme::body());
                 }
                 // The header stays where it is.
                 let top = rect.top();

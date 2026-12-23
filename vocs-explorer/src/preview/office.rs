@@ -845,7 +845,7 @@ mod tests {
             <table:table-row table:number-rows-repeated="4000000000"><table:table-cell table:number-columns-repeated="4000000000"><text:p>z</text:p></table:table-cell></table:table-row></table:table>"#;
         let sheets = tables(&pack(&s, "a.ods", &[("content.xml", text.as_bytes())])).unwrap();
         assert_eq!((sheets[0].name.as_str(), sheets.len()), ("A & B", 1));
-        assert_eq!(sheets[0].rows[0][..4], ["x", "7", "7", ""]);
+        assert_eq!([0, 1, 2, 3].map(|c| sheets[0].cell(0, c)), ["x", "7", "7", ""]);
         assert_eq!(sheets[0].rows[1][3], "z");
     }
 

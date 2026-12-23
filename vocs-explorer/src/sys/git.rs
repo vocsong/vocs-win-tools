@@ -1,6 +1,7 @@
 //! Which files changed, for folders that are part of a Git repository.
 
-use std::collections::HashMap;
+use super::origin;
+use std::collections::{BTreeSet, HashMap};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -22,32 +23,67 @@ pub struct Status {
 /// `None` outside of a repository, or without Git.
 pub fn status(folder: &Path) -> Option<Status> {
     // Do not start a program for every folder there is.
-    folder.ancestors().find(|p| p.join(".git").exists())?;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let out = Command::new("git")
-        // Looking at a folder must not run programs that its configuration names, or lock it.
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
-        .arg(folder)
-        .args(["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--", "."])
-        .creation_flags(NO_WINDOW)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+    let own = folder.ancestors().map(|p| p.join(".git")).find(|p| p.exists())?;
+    // Everybody can put a repository into an archive. Its settings can lead to a server, too.
+    if [own.join("config"), own].iter().any(|p| origin::is_foreign(p)) {
+        return None;
+    }
+    let mut status = git(folder);
+    for name in filters(folder)? {
+        for off in ["clean=", "smudge=", "process=", "required=false"] {
+            status.arg("-c").arg(format!("filter.{name}.{off}"));
+        }
+    }
+    // Git would also look into the repositories inside of this one, by their settings.
+    let inner = "--ignore-submodules=dirty";
+    let out = status
+        .args(["status", "--porcelain=v2", "--branch", "-z", "--no-renames", inner, "--", "."])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let prefix = Command::new("git")
-        .arg("-C")
-        .arg(folder)
-        .args(["rev-parse", "--show-prefix"])
-        .creation_flags(NO_WINDOW)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let prefix = git(folder).args(["rev-parse", "--show-prefix"]).output().ok()?;
     let prefix = String::from_utf8_lossy(&prefix.stdout).trim_end_matches(['\r', '\n']).to_owned();
     Some(parse(&String::from_utf8_lossy(&out.stdout), &prefix))
+}
+
+/// Looking at a folder must not lock it, and not run programs that its settings name.
+fn git(folder: &Path) -> Command {
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let mut git = Command::new("git");
+    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"]).arg(folder);
+    git.creation_flags(NO_WINDOW).stdin(Stdio::null()).stderr(Stdio::null());
+    git
+}
+
+/// The filters that the settings of this repository name. They are programs, which Git runs to
+/// compare files. Those that the user has set up for everything, such as Git LFS, are not among
+/// them. `None` if they cannot all be switched off.
+fn filters(folder: &Path) -> Option<BTreeSet<String>> {
+    let named = ["config", "-z", "--show-scope", "--name-only", "--get-regexp", r"^filter\."];
+    let out = git(folder).args(named).output().ok()?;
+    match out.status.code() {
+        Some(0) => {}
+        // There are none.
+        Some(1) => return Some(BTreeSet::new()),
+        _ => return None,
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut parts = text.split_terminator('\0');
+    let mut names = BTreeSet::new();
+    while let Some(scope) = parts.next() {
+        let name = parts.next()?.strip_prefix("filter.")?.rsplit_once('.')?.0;
+        if matches!(scope, "system" | "global") {
+            continue;
+        }
+        // Git would take what comes after the sign for the value.
+        if name.contains('=') {
+            return None;
+        }
+        names.insert(name.to_owned());
+    }
+    Some(names)
 }
 
 fn parse(text: &str, prefix: &str) -> Status {

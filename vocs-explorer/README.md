@@ -99,6 +99,8 @@ Copying and moving take as long as in Explorer, because Windows does them. It st
 
 - Undo tracks new files and folders added during a merge. It cannot restore an overwritten file. A stopped operation reports how many top-level items completed.
 - ZIP creation uses a temporary file in the destination. An existing archive is never replaced. Closing the window waits for file changes and recycle bin operations to finish.
+- What comes out of a downloaded archive keeps the mark of a download, so Windows still warns before such a program starts. Links in archives are left out, as they can lead anywhere, also to a server.
+- Looking at a folder runs nothing that it brings along. That's why a Git repository from a downloaded archive shows no marks on changed files, and why a file that Git LFS keeps can look changed when only its time is. The next `git status` puts that right.
 - Old Word and PowerPoint files (`.doc`, `.ppt`) and Outlook mail (`.msg`) show their bytes, or a small picture if Windows has one.
 - Settings are in `%APPDATA%\vocs-explorer\config.json`.
 

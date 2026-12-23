@@ -16,6 +16,9 @@ pub struct Mesh {
 }
 
 const LARGEST: u64 = 600 << 20;
+/// More points or triangles than this are not kept. A model can have the same part in it again and
+/// again, so this does not follow from the size of the file.
+const MOST: usize = 40_000_000;
 
 pub fn load(path: &Path, ending: &str) -> Option<Mesh> {
     if std::fs::metadata(long(path)).ok()?.len() > LARGEST {
@@ -283,7 +286,8 @@ fn ply(b: &[u8]) -> Option<Raw> {
             _ => whole as f64,
         })
     };
-    for (name, n, props) in &elements {
+    // Without a property, nothing would be read, however many there are said to be.
+    for (name, n, props) in elements.iter().filter(|e| !e.2.is_empty()) {
         let xyz = [axis(props, "x"), axis(props, "y"), axis(props, "z")];
         for _ in 0..*n {
             let mut p = [0.0; 3];
@@ -321,6 +325,10 @@ fn times(a: &Matrix, b: &Matrix) -> Matrix {
 const SAME: Matrix = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
 
 fn glb(b: &[u8]) -> Option<Raw> {
+    glb_up_to(b, MOST)
+}
+
+fn glb_up_to(b: &[u8], most: usize) -> Option<Raw> {
     if !b.starts_with(b"glTF") {
         return None;
     }
@@ -341,7 +349,8 @@ fn glb(b: &[u8]) -> Option<Raw> {
             5123 => 2,
             _ => 4,
         };
-        let step = v["byteStride"].as_u64().map_or(size * parts, |s| s as usize);
+        // No less, or all of them could lie in the same place.
+        let step = (v["byteStride"].as_u64().unwrap_or(0) as usize).max(size * parts);
         let mut out = Vec::new();
         for i in 0..a["count"].as_u64()? as usize {
             for p in 0..parts {
@@ -363,9 +372,17 @@ fn glb(b: &[u8]) -> Option<Raw> {
         Some(n.into_iter().map(|n| if kind == 5125 { n.to_bits() } else { n as u32 }).collect())
     };
     let scene = &json["scenes"][json["scene"].as_u64().unwrap_or(0) as usize]["nodes"];
+    // Each part counts as often as it is used.
+    const PARTS: usize = 500_000;
+    let nodes = scene.as_array()?.iter().take(PARTS);
     let mut nodes: Vec<(u64, Matrix, u8)> =
-        scene.as_array()?.iter().filter_map(|n| Some((n.as_u64()?, SAME, 0))).collect();
+        nodes.filter_map(|n| Some((n.as_u64()?, SAME, 0))).collect();
+    let mut seen = 0;
     while let Some((i, above, depth)) = nodes.pop() {
+        seen += 1;
+        if seen > PARTS {
+            break;
+        }
         let node = &json["nodes"][i as usize];
         let list = |name: &str| -> Option<Vec<f32>> {
             node[name]
@@ -404,11 +421,14 @@ fn glb(b: &[u8]) -> Option<Raw> {
         let matrix = times(&above, &own);
         // Files that go round in circles would never end.
         if depth < 32 && nodes.len() < 100_000 {
-            let children = node["children"].as_array().into_iter().flatten();
+            let children = node["children"].as_array().into_iter().flatten().take(PARTS);
             nodes.extend(children.filter_map(|c| Some((c.as_u64()?, matrix, depth + 1))));
         }
         let Some(mesh) = node["mesh"].as_u64() else { continue };
         for part in json["meshes"][mesh as usize]["primitives"].as_array().into_iter().flatten() {
+            if points.len() > most || triangles.len() > most {
+                break;
+            }
             if part["mode"].as_u64().unwrap_or(4) != 4 {
                 continue;
             }
@@ -500,5 +520,47 @@ mod tests {
         assert_ne!(at(&q, 50), at(&q, 25), "the small one covers the large one");
         assert_eq!(mesh.extent()[0], 20.0);
         assert!(Mesh::new(vec![[0.; 3]], vec![[0, 1, 2]], false).is_none());
+    }
+
+    fn packed(json: &str, data: &[u8]) -> Vec<u8> {
+        let mut b = b"glTF\x02\0\0\0\0\0\0\0".to_vec();
+        b.extend((json.len() as u32).to_le_bytes());
+        b.extend(b"JSON");
+        b.extend(json.as_bytes());
+        b.extend([0; 8]);
+        b.extend(data);
+        b
+    }
+
+    /// Whatever a file says, a few bytes must not become millions of points.
+    #[test]
+    fn a_model_costs_only_what_is_in_it() {
+        let points = |raw: Option<Raw>| raw.map_or(0, |(points, _)| points.len());
+        let empty = b"ply\nformat binary_little_endian 1.0\nelement vertex 3000000\nend_header\n";
+        assert_eq!(points(ply(empty)), 0, "points without a place");
+
+        let model = |nodes: &str, count: u32| {
+            let json = format!(
+                r#"{{"scenes":[{{"nodes":[0]}}],"nodes":[{nodes}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{count}}}],"bufferViews":[{{"byteStride":0}}]}}"#
+            );
+            points(glb(&packed(&json, &[0; 36])))
+        };
+        assert_eq!(model(r#"{"mesh":0}"#, 3), 3);
+        assert_eq!(model(r#"{"mesh":0}"#, 3_000_000), 0, "all of them at the same place");
+        // Every part has the next one in it twice, so there are a million of the last.
+        let parts = (1..=20).map(|i| format!(r#"{{"children":[{i},{i}]}}"#));
+        let nested: Vec<String> = parts.chain([r#"{"mesh":0}"#.to_owned()]).collect();
+        let all = model(&nested.join(","), 3);
+        assert!(all < 2_000_000, "{all} points");
+
+        // A hundred parts with three points each, and all with the same thousand triangles.
+        let part = r#"{"attributes":{"POSITION":0},"indices":1}"#;
+        let json = format!(
+            r#"{{"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3}},{{"bufferView":1,"componentType":5121,"count":3000}}],"bufferViews":[{{}},{{"byteOffset":36}}]}}"#,
+            [part; 100].join(",")
+        );
+        let file = packed(&json, &[0; 3036]);
+        assert_eq!(glb(&file).unwrap().1.len(), 100_000);
+        assert_eq!(glb_up_to(&file, 5_000).unwrap().1.len(), 6_000, "one part more at most");
     }
 }

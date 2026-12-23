@@ -604,6 +604,17 @@ fn many_large_photos_do_not_fill_the_memory() {
     assert!(stage.app().look.weights().0 >= each * 9 / 10);
 }
 
+/// What was seen before is kept for going back, up to a limit. So the texts have to count.
+#[test]
+fn a_table_weighs_as_much_as_its_texts() {
+    let s = Scratch::new("weight");
+    s.file("a.csv", &[&b"a,b\n1,"[..], &vec![b'x'; 4 << 20], b"\n2\n"].concat());
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.select("a.csv");
+    let weight = stage.app().look.weights().1;
+    assert!(weight > 4 << 20, "{weight}");
+}
+
 #[test]
 fn failed_settings_save_can_be_retried_without_another_edit() {
     let scratch = small("save-retry");

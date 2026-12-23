@@ -95,6 +95,14 @@ pub fn choose_program(window: isize, path: PathBuf) {
     });
 }
 
+/// How Windows Terminal is told where to start. It takes a semicolon for the end of a command, also
+/// between quotes, and would run the rest of the name.
+fn starts_in(folder: &Path) -> String {
+    // A backslash before the closing quote would escape it.
+    let path = folder.display().to_string().replace('\\', "/").replace(';', r"\;");
+    format!("-d \"{path}\"")
+}
+
 /// Windows Terminal if it is there, else PowerShell.
 pub fn terminal(folder: PathBuf) {
     aside(move || {
@@ -104,9 +112,7 @@ pub fn terminal(folder: PathBuf) {
             })
         };
         if has("wt.exe") {
-            // A backslash before the closing quote would escape it.
-            let quoted = format!("-d \"{}\"", folder.display().to_string().replace('\\', "/"));
-            execute(0, Path::new("wt.exe"), None, &quoted, &folder);
+            execute(0, Path::new("wt.exe"), None, &starts_in(&folder), &folder);
         } else {
             execute(0, Path::new("powershell.exe"), None, "", &folder);
         }
@@ -275,4 +281,18 @@ fn has_windows(thread: u32) -> bool {
         let _ = EnumThreadWindows(thread, Some(look), LPARAM(&raw mut found as isize));
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name of a folder must not become a command.
+    #[test]
+    fn a_terminal_starts_in_the_folder_and_does_nothing_else() {
+        assert_eq!(starts_in(Path::new(r"C:\my files")), r#"-d "C:/my files""#);
+        assert_eq!(starts_in(Path::new("C:\\")), r#"-d "C:/""#);
+        assert_eq!(starts_in(Path::new(r"C:\a;calc")), r#"-d "C:/a\;calc""#);
+        assert_eq!(starts_in(Path::new(r"C:\a;;b;")), r#"-d "C:/a\;\;b\;""#);
+    }
 }

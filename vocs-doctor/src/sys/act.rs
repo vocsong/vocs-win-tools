@@ -100,6 +100,8 @@ struct Inner {
     done: Mutex<Option<Result<String, String>>>,
     /// How much room it gave, in bytes.
     freed: AtomicU64,
+    /// Files that are in the recycle bin now.
+    moved: Mutex<Vec<String>>,
 }
 
 impl Watched {
@@ -139,6 +141,10 @@ impl Watched {
     /// How it ended, once it has.
     pub fn done(&self) -> Option<Result<String, String>> {
         self.0.done.lock().unwrap().clone()
+    }
+
+    pub fn has_moved(&self, file: &str) -> bool {
+        self.0.moved.lock().unwrap().iter().any(|f| f == file)
     }
 
     pub fn freed(&self) -> u64 {
@@ -217,11 +223,14 @@ fn clean_up(plan: &Plan, watched: &Watched, wake: &(dyn Fn() + Sync)) -> Result<
     };
     let mut freed = first;
     if !first.stopped && rest.is_sound() {
-        freed = first.plus(clean::run(rest, first.bytes, &|line, passing| {
+        let tell = |line: &str, passing: bool| {
             watched.say(line, passing);
             wake();
             !watched.is_stopping()
-        }));
+        };
+        let mut moved = Vec::new();
+        freed = first.plus(clean::run(rest, first.bytes, &tell, &mut moved));
+        *watched.0.moved.lock().unwrap() = moved;
     }
     watched.0.freed.store(freed.bytes, Ordering::Relaxed);
     Ok(freed.sentence())
@@ -249,7 +258,7 @@ fn perform(action: &Action, tell: Tell<'_>) -> Result<String, String> {
             if !plan.only_for_everyone() {
                 return Err("This is not something this app would do.".into());
             }
-            return Ok(clean::run(plan, 0, tell).code());
+            return Ok(clean::run(plan, 0, tell, &mut Vec::new()).code());
         }
         _ => {
             for (program, args) in action.commands() {

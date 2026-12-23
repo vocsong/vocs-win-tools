@@ -93,7 +93,7 @@ impl Freed {
     pub fn sentence(self) -> String {
         let mut out = match (self.stopped, self.bytes) {
             (true, 0) if self.recycled > 0 => "Stopped.".to_owned(),
-            (true, 0) => "Stopped before anything was removed.".to_owned(),
+            (true, 0) => "Stopped before it gave any room.".to_owned(),
             (true, n) => format!("Stopped. Until then it freed {}.", bytes(n)),
             (false, 0) if self.recycled > 0 => String::new(),
             (false, 0) => "Nothing was removed.".into(),

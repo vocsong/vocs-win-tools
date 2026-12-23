@@ -253,16 +253,13 @@ impl CleanUp {
         };
         let total: u64 = rows.iter().map(|r| known(r)).sum();
         if title_row(ui, words, Some((state, !free.is_empty())), total) {
-            // The others, still being added up or in use, must not tick themselves after a no.
-            if state == Tick::On {
-                self.decided.extend(Spot::ALL.into_iter().filter(|s| s.group() == group));
+            if state != Tick::On {
+                self.ticked.extend(free);
+                return;
             }
-            for spot in free {
-                match state {
-                    Tick::On => self.ticked.remove(&spot),
-                    _ => self.ticked.insert(spot),
-                };
-            }
+            // A no is for all of it, also for what is still being added up or whose program is open.
+            self.ticked.retain(|s| s.group() != group);
+            self.decided.extend(Spot::ALL.into_iter().filter(|s| s.group() == group));
         }
     }
 

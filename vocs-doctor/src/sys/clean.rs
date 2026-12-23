@@ -5,8 +5,10 @@ use super::sweep::{Tally, sweep};
 use super::{Wide, load, space};
 use crate::model::cleanup::{Freed, Large, Plan};
 use crate::model::format::bytes;
+use std::cell::Cell;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::System::Com::{
@@ -25,14 +27,17 @@ use windows_core::implement;
 /// Hands over a line of output, and whether the next one replaces it. Says whether to go on.
 type Tell<'a> = &'a dyn Fn(&str, bool) -> bool;
 
-/// Does what a plan says. `before` is what another part of it has freed already.
-pub fn run(plan: &Plan, before: u64, tell: Tell<'_>) -> Freed {
+/// Does what a plan says. `before` is what another part of it has freed already. `moved` gets the
+/// paths of the files that are in the recycle bin now.
+pub fn run(plan: &Plan, before: u64, tell: Tell<'_>, moved: &mut Vec<String>) -> Freed {
     let mut freed = Freed::default();
     for spot in &plan.spots {
         let name = spot.name();
-        // Asked anew each time, as those before it may have taken minutes.
-        if let Some((_, program)) = spot.program().filter(|(exe, _)| load::names().contains(*exe)) {
-            tell(&format!("{name}: {program} is open, so this stays"), false);
+        // Asked anew each time, as what came before may have taken minutes.
+        let open = || spot.program().filter(|(exe, _)| load::names().contains(*exe));
+        let stays = |program| tell(&format!("{name}: {program} is open, so this stays"), false);
+        if let Some((_, program)) = open() {
+            stays(program);
             continue;
         }
         let tally = Tally::default();
@@ -47,7 +52,15 @@ pub fn run(plan: &Plan, before: u64, tell: Tell<'_>) -> Freed {
         if !tally.stop.load(Relaxed) {
             match spot {
                 Spot::RecycleBin => empty_bin(&tally),
-                _ => sweep(&spot.parts(), &tally, watch),
+                _ => {
+                    for part in spot.parts() {
+                        if let Some((_, program)) = open() {
+                            stays(program);
+                            break;
+                        }
+                        sweep(&[part], &tally, watch);
+                    }
+                }
             }
         }
         let (gone, left) = (tally.bytes.load(Relaxed), tally.left.load(Relaxed));
@@ -71,6 +84,7 @@ pub fn run(plan: &Plan, before: u64, tell: Tell<'_>) -> Freed {
         match recycle(file) {
             Ok(()) => {
                 freed.recycled += file.bytes;
+                moved.push(file.path.clone());
                 tell(&format!("To the recycle bin: {}", file.path), false);
             }
             Err(why) => {
@@ -118,10 +132,7 @@ fn recycle(file: &Large) -> Result<(), String> {
         });
         work.join().map_err(|_| "It could not be moved".to_owned())?
     })?;
-    match Path::new(&file.path).symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err(STAYS.into()),
-    }
+    Ok(())
 }
 
 fn recycle_here(path: &Wide) -> Result<(), String> {
@@ -132,20 +143,20 @@ fn recycle_here(path: &Wide) -> Result<(), String> {
         let quietly = FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMATION;
         op.SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | quietly).map_err(text)?;
         let item: IShellItem = SHCreateItemFromParsingName(path.as_pcwstr(), None).map_err(text)?;
-        let sink: IFileOperationProgressSink = OnlyToTheBin.into();
+        let moved = Rc::new(Cell::new(false));
+        let sink: IFileOperationProgressSink = OnlyToTheBin { moved: moved.clone() }.into();
         op.DeleteItem(&item, &sink).map_err(text)?;
-        // It can end well although nothing was moved.
-        if op.PerformOperations().is_err() || op.GetAnyOperationsAborted().map_err(text)?.as_bool()
-        {
-            return Err(STAYS.into());
-        }
+        // This can end well although nothing was moved. So it counts what the file itself met with.
+        let _ = op.PerformOperations();
+        if moved.get() { Ok(()) } else { Err(STAYS.into()) }
     }
-    Ok(())
 }
 
 /// Windows deletes for good what does not fit into the recycle bin, and says so only here.
 #[implement(IFileOperationProgressSink)]
-struct OnlyToTheBin;
+struct OnlyToTheBin {
+    moved: Rc<Cell<bool>>,
+}
 
 #[rustfmt::skip]
 impl IFileOperationProgressSink_Impl for OnlyToTheBin_Impl {
@@ -176,8 +187,12 @@ impl IFileOperationProgressSink_Impl for OnlyToTheBin_Impl {
         _: Ref<IShellItem>,
     ) -> Win<()> { Ok(()) }
     fn PostDeleteItem(
-        &self, _: u32, _: Ref<IShellItem>, _: HRESULT, _: Ref<IShellItem>,
-    ) -> Win<()> { Ok(()) }
+        &self, _: u32, _: Ref<IShellItem>, result: HRESULT, there: Ref<IShellItem>,
+    ) -> Win<()> {
+        // Where it is in the recycle bin. Nothing, if it did not get there.
+        self.moved.set(result.is_ok() && there.is_some());
+        Ok(())
+    }
     fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Win<()> { Ok(()) }
     fn PostNewItem(
         &self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT,
@@ -222,9 +237,10 @@ mod tests {
         let shown = large(&path);
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
         let plan = Plan { files: vec![shown], ..Plan::default() };
-        let freed = run(&plan, 0, &|_, _| true);
+        let mut moved = Vec::new();
+        let freed = run(&plan, 0, &|_, _| true, &mut moved);
         drop(held);
-        assert_eq!((freed.left, freed.recycled), (1, 0));
+        assert_eq!((freed.left, freed.recycled, moved.len()), (1, 0, 0));
         assert!(path.exists());
     }
 
@@ -235,7 +251,7 @@ mod tests {
         // Refuses at the very first line, before anything is touched.
         let plan =
             Plan { spots: vec![Spot::Crashes], files: vec![large(&path)], ..Plan::default() };
-        let freed = run(&plan, 0, &|_, _| false);
+        let freed = run(&plan, 0, &|_, _| false, &mut Vec::new());
         assert_eq!(freed, Freed { stopped: true, ..Freed::default() });
         assert!(path.exists());
     }

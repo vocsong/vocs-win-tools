@@ -61,8 +61,8 @@ impl Dialog {
     }
 
     #[cfg(test)]
-    pub fn action(&self) -> &Action {
-        &self.action
+    pub fn exactly(&self) -> &[String] {
+        &self.exactly
     }
 
     /// What goes on behind the pages, and how far it is.
@@ -110,7 +110,7 @@ impl Dialog {
         if let Action::CleanUp(plan) = &mut self.action {
             // From here on it says what was done, and no longer what was asked for.
             plan.bytes = w.freed();
-            plan.files.retain(|f| !std::path::Path::new(&f.path).exists());
+            plan.files.retain(|f| w.has_moved(&f.path));
             nothing = plan.bytes == 0 && plan.files.is_empty();
             // Also after a no, as some of it may be gone.
             shell.cleaned = Some(result.is_ok());

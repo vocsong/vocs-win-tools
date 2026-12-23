@@ -5,11 +5,11 @@
 //! the folder it is in, and never through a link. Whatever anyone renames or replaces meanwhile, it
 //! cannot lead out of the folder.
 
-use super::{Handle, Wide, from_wide, local};
-use std::collections::HashSet;
+use super::{Handle, Wide, from_wide, local, now};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
@@ -17,8 +17,9 @@ use windows::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
 };
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_NO_MORE_FILES, HANDLE, NTSTATUS,
-    STATUS_DELETE_PENDING, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION, UNICODE_STRING,
+    ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, HANDLE,
+    NTSTATUS, STATUS_DELETE_PENDING, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION,
+    UNICODE_STRING,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY,
@@ -74,8 +75,7 @@ pub struct Tally {
     /// Could not be deleted.
     pub left: AtomicU64,
     pub stop: AtomicBool,
-    /// Files that lost one of several names here. That counts as a change of the file.
-    lost_a_name: Mutex<HashSet<u128>>,
+    lost: Lost,
 }
 
 impl Tally {
@@ -87,6 +87,10 @@ impl Tally {
         self.left.fetch_add(1, Relaxed);
     }
 }
+
+/// Files that lost one of several names here, and between when and when. For Windows that is a change
+/// of the file, so its other names would look new. Any other change of it has another time.
+type Lost = Mutex<HashMap<u128, (i64, i64)>>;
 
 struct Found {
     name: Vec<u16>,
@@ -126,6 +130,7 @@ fn open_root(path: &Path, share: FILE_SHARE_MODE) -> Result<Handle, Closed> {
         unsafe { CreateFileW(name.as_pcwstr(), access, share, None, OPEN_EXISTING, flags, None) };
     let folder = Handle(opened.map_err(|e| match e.code() {
         code if code == ERROR_ACCESS_DENIED.to_hresult() => Closed::Refused,
+        code if code == ERROR_SHARING_VIOLATION.to_hresult() => Closed::Refused,
         _ => Closed::Nothing,
     })?);
     let mut real = [0u16; 1024];
@@ -255,15 +260,34 @@ fn runs(folder: HANDLE, name: &[u16]) -> bool {
     program && busy() == Some(STATUS_SHARING_VIOLATION)
 }
 
+fn only_lost_a_name(up: HANDLE, f: &Found, since: i64, lost: &Lost) -> bool {
+    if locked(lost).is_empty() {
+        return false;
+    }
+    let file = open_in(up, &f.name, FILE_READ_ATTRIBUTES, SHARE, PLAIN).ok();
+    file.is_some_and(|file| {
+        let lost = locked(lost);
+        State::of(&file).is_some_and(|s| s.is_old(since, &file, &lost))
+    })
+}
+
+fn locked<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
+    it.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Adds up one thing in a folder. `None` if it has to stay, as it is new or in use.
 fn look(
     folder: HANDLE,
     it: &Found,
     since: Option<i64>,
+    lost: &Lost,
     go: &(dyn Fn() -> bool + Sync),
 ) -> Option<u64> {
+    let new = |up: HANDLE, f: &Found, since: i64| {
+        f.touched > since && (f.folder || !only_lost_a_name(up, f, since, lost))
+    };
     let stays = |up: HANDLE, f: &Found| {
-        since.is_some_and(|since| f.touched > since || (!f.folder && runs(up, &f.name)))
+        since.is_some_and(|since| new(up, f, since) || (!f.folder && runs(up, &f.name)))
     };
     if stays(folder, it) {
         return None;
@@ -339,6 +363,7 @@ fn hands(things: usize) -> usize {
 pub fn measure(parts: &[Part], go: &(dyn Fn() -> bool + Sync), so_far: &AtomicU64) -> Measured {
     let mut out = Measured::default();
     let (bytes, kept) = (AtomicU64::new(0), AtomicBool::new(false));
+    let none = Lost::default();
     for part in parts {
         let (folder, found) = match things(part, SHARE) {
             Ok(it) => it,
@@ -357,7 +382,7 @@ pub fn measure(parts: &[Part], go: &(dyn Fn() -> bool + Sync), so_far: &AtomicU6
                     while go()
                         && let Some(f) = found.get(next.fetch_add(1, Relaxed))
                     {
-                        match look(folder.0, f, part.untouched_since, go) {
+                        match look(folder.0, f, part.untouched_since, &none, go) {
                             Some(n) => {
                                 bytes.fetch_add(n, Relaxed);
                                 so_far.fetch_add(n, Relaxed);
@@ -387,6 +412,7 @@ pub struct Staying {
 pub fn staying(part: &Part, go: &(dyn Fn() -> bool + Sync)) -> Option<Staying> {
     let (folder, found) = things(part, SHARE).ok()?;
     let (next, out) = (AtomicUsize::new(0), Mutex::new(Staying::default()));
+    let none = Lost::default();
     std::thread::scope(|scope| {
         for _ in 0..hands(found.len()) {
             scope.spawn(|| {
@@ -394,11 +420,11 @@ pub fn staying(part: &Part, go: &(dyn Fn() -> bool + Sync)) -> Option<Staying> {
                 while go()
                     && let Some(f) = found.get(next.fetch_add(1, Relaxed))
                 {
-                    if look(folder.0, f, part.untouched_since, go).is_some() {
+                    if look(folder.0, f, part.untouched_since, &none, go).is_some() {
                         continue;
                     }
-                    let bytes = look(folder.0, f, None, go).unwrap_or(0);
-                    let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+                    let bytes = look(folder.0, f, None, &none, go).unwrap_or(0);
+                    let mut out = locked(&out);
                     out.bytes += bytes;
                     if bytes > out.largest.1 {
                         out.largest = (String::from_utf16_lossy(&f.name), bytes);
@@ -424,22 +450,12 @@ pub fn sweep(parts: &[Part], tally: &Tally, mut watch: impl FnMut()) {
         // All of it, as only the wrapper may go to another thread.
         let folder = &folder;
         let going = || !tally.stopped();
-        // All of them are asked first. Files can have several names, and to take one away counts as
-        // a change for the others, which would all look new then.
-        let old: Vec<AtomicBool> = found.iter().map(|_| AtomicBool::new(false)).collect();
         together(found.len(), &mut watch, &|n| {
-            let quiet = part.untouched_since.is_none()
-                || look(folder.0, &found[n], part.untouched_since, &going).is_some();
-            old[n].store(quiet && going(), Relaxed);
-        });
-        together(found.len(), &mut watch, &|n| {
-            // Something may have been started from there meanwhile.
-            let runs_now = || {
-                part.untouched_since.is_some()
-                    && look(folder.0, &found[n], Some(i64::MAX), &going).is_none()
-            };
-            if old[n].load(Relaxed) && going() && !runs_now() {
-                remove(folder.0, &found[n], part.untouched_since, tally);
+            // What was old when somebody looked may be in use by now.
+            let (f, since) = (&found[n], part.untouched_since);
+            let old = || look(folder.0, f, since, &tally.lost, &going).is_some();
+            if going() && (since.is_none() || old()) && going() {
+                remove(folder.0, f, since, tally);
             }
         });
     }
@@ -482,7 +498,7 @@ fn remove(up: HANDLE, it: &Found, since: Option<i64>, tally: &Tally) {
         remove_file(up, it, since, tally);
         return;
     }
-    match open_level(up, it) {
+    match open_level(up, it, since) {
         Ok(Some(level)) => levels.push(level),
         Ok(None) => {}
         Err(()) => tally.failed(),
@@ -492,10 +508,7 @@ fn remove(up: HANDLE, it: &Found, since: Option<i64>, tally: &Tally) {
             return;
         }
         match level.rest.next() {
-            Some(f) if f.folder && since.is_some_and(|since| f.touched > since) => {
-                level.stays = true;
-            }
-            Some(f) if f.folder => match open_level(level.folder.0, &f) {
+            Some(f) if f.folder => match open_level(level.folder.0, &f, since) {
                 Ok(Some(next)) => levels.push(next),
                 Ok(None) => {}
                 Err(()) => {
@@ -518,10 +531,12 @@ fn remove(up: HANDLE, it: &Found, since: Option<i64>, tally: &Tally) {
     }
 }
 
-fn open_level(up: HANDLE, f: &Found) -> Result<Option<Level>, ()> {
+fn open_level(up: HANDLE, f: &Found, since: Option<i64>) -> Result<Option<Level>, ()> {
     match open_in(up, &f.name, LOOK | DELETE, PINNED, FILE_DIRECTORY_FILE) {
         // Has become a link since it was listed. Then it is not gone into.
         Ok(folder) if is_link(&folder) => Err(()),
+        // Something came into it or left it just now. Then all that is in it stays.
+        Ok(folder) if since.is_some_and(|since| !is_quiet(&folder, since)) => Err(()),
         Ok(folder) => {
             let rest = inside(folder.0).ok_or(())?.into_iter();
             Ok(Some(Level { folder, rest, stays: false }))
@@ -559,6 +574,18 @@ impl State {
         let written = times.CreationTime.max(times.LastWriteTime);
         Some(Self { names: more.NumberOfLinks, written, changed: times.ChangeTime })
     }
+
+    fn is_old(self, since: i64, file: &Handle, lost: &HashMap<u128, (i64, i64)>) -> bool {
+        let by_us = || {
+            let when = id_of(file).and_then(|id| lost.get(&id));
+            when.is_some_and(|&(from, to)| (from..=to).contains(&self.changed))
+        };
+        self.written <= since && (self.changed <= since || by_us())
+    }
+}
+
+fn is_quiet(folder: &Handle, since: i64) -> bool {
+    State::of(folder).is_some_and(|s| s.written.max(s.changed) <= since)
 }
 
 /// The same for every name of a file.
@@ -572,39 +599,59 @@ fn id_of(file: &Handle) -> Option<u128> {
 
 /// Says whether it is gone.
 fn remove_file(up: HANDLE, f: &Found, since: Option<i64>, tally: &Tally) -> bool {
-    let opened = open_in(up, &f.name, DELETE | FILE_READ_ATTRIBUTES, SHARE, PLAIN);
-    // Asked from the very file that goes.
-    let state = opened.as_ref().ok().and_then(State::of);
-    let id = || opened.as_ref().ok().and_then(id_of);
-    let ours = || tally.lost_a_name.lock().unwrap_or_else(PoisonError::into_inner);
-    if let (Some(since), Ok(_)) = (since, &opened) {
-        let old = state.is_some_and(|s| {
-            s.written <= since
-                && (s.changed <= since || id().is_some_and(|id| ours().contains(&id)))
-        });
-        if !old {
-            return false;
-        }
-        if state.is_some_and(|s| s.names > 1) {
-            ours().extend(id());
+    // If its age matters, nobody can write to it between the question and its end.
+    let share = if since.is_some() { FILE_SHARE_READ } else { SHARE };
+    let open = || open_in(up, &f.name, DELETE | FILE_READ_ATTRIBUTES, share, PLAIN);
+    let mut opened = open();
+    // Another thread may be about to take away another name of the same file.
+    for wait in [2, 10] {
+        if opened.as_ref().err() == Some(&STATUS_SHARING_VIOLATION) {
+            std::thread::sleep(Duration::from_millis(wait));
+            opened = open();
         }
     }
-    match opened {
-        Ok(file) if dispose(&file).is_ok() => {
-            tally.files.fetch_add(1, Relaxed);
-            // With another name left, it still takes up its room.
-            if state.is_none_or(|s| s.names <= 1) {
-                tally.bytes.fetch_add(f.bytes, Relaxed);
-            }
-            true
-        }
+    let gone = match opened {
+        Ok(file) => remove_open(f, file, since, tally).is_some(),
         // Somebody else was faster.
-        Err(status) if is_gone(status) => true,
-        _ => {
-            tally.failed();
-            false
-        }
+        Err(status) => is_gone(status),
+    };
+    if !gone {
+        tally.failed();
     }
+    gone
+}
+
+fn remove_open(f: &Found, file: Handle, since: Option<i64>, tally: &Tally) -> Option<()> {
+    let mut state = State::of(&file)?;
+    // The names of one file go one after the other, or nobody would know which was the last.
+    let mut lost = (state.names > 1 || since.is_some()).then(|| locked(&tally.lost));
+    if state.names > 1 {
+        state = State::of(&file)?;
+    }
+    if let (Some(since), Some(lost)) = (since, &lost)
+        && !state.is_old(since, &file, lost)
+    {
+        return None;
+    }
+    if state.names <= 1 {
+        lost = None;
+    }
+    let id = lost.as_ref().and_then(|_| id_of(&file));
+    // The clock of the drive may be a tick behind.
+    const TICK: i64 = 160_000;
+    let from = now() - TICK;
+    dispose(&file).ok()?;
+    // Only now is it gone.
+    drop(file);
+    tally.files.fetch_add(1, Relaxed);
+    if let (Some(mut lost), Some(id)) = (lost, id) {
+        lost.insert(id, (from, now()));
+    }
+    // With another name left, it still takes up its room.
+    if state.names <= 1 {
+        tally.bytes.fetch_add(f.bytes, Relaxed);
+    }
+    Some(())
 }
 
 fn dispose_folder(folder: &Handle) -> bool {
@@ -683,7 +730,7 @@ pub mod testing {
 mod tests {
     use super::testing::Scratch;
     use super::*;
-    use crate::sys::{DAY, now, windows_folder};
+    use crate::sys::{DAY, windows_folder};
     use std::os::windows::fs::OpenOptionsExt;
     use std::process::{Command, Stdio};
 
@@ -753,15 +800,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let part = &quiet(&s, since)[0];
         let (folder, found) = things(part, PINNED).unwrap();
-        assert!(look(folder.0, &found[0], Some(since), GO).is_some(), "all of it is old");
+        assert!(
+            look(folder.0, &found[0], Some(since), &Lost::default(), GO).is_some(),
+            "all of it is old"
+        );
         // Somebody saves something there, just before it goes.
         s.file(r"in\old\new.bin", 64);
         s.file(r"in\old\new\c.bin", 64);
         let tally = Tally::default();
         remove(folder.0, &found[0], Some(since), &tally);
-        assert_eq!(names(&s.0.join(r"in\old")), ["new", "new.bin"]);
-        assert!(s.0.join(r"in\old\new\c.bin").exists());
-        assert_eq!((tally.files.into_inner(), tally.left.into_inner()), (2, 0));
+        assert_eq!(names(&s.0.join(r"in\old")), ["a.bin", "deep", "new", "new.bin"]);
+        assert_eq!((tally.files.into_inner(), tally.left.into_inner()), (0, 1));
+    }
+
+    #[test]
+    fn a_file_that_is_written_to_until_the_end_stays() {
+        let s = Scratch::new("written");
+        let path = s.file(r"in\a.log", 64);
+        std::thread::sleep(Duration::from_millis(50));
+        let since = now();
+        std::thread::sleep(Duration::from_millis(50));
+        let (folder, found) = things(&quiet(&s, since)[0], PINNED).unwrap();
+        let tally = Tally::default();
+        // Its program would not mind that it goes, but still writes.
+        let open = std::fs::OpenOptions::new().append(true).share_mode(7).open(&path).unwrap();
+        assert!(!remove_file(folder.0, &found[0], Some(since), &tally));
+        drop(open);
+        // Now it is closed, but what is in it is new.
+        std::fs::write(&path, b"news").unwrap();
+        assert!(!remove_file(folder.0, &found[0], Some(since), &tally));
+        assert_eq!((std::fs::read(&path).unwrap(), tally.left.into_inner()), (b"news".into(), 2));
     }
 
     #[test]
@@ -769,7 +837,7 @@ mod tests {
         let s = Scratch::new("pinned");
         s.file(r"in\work\deep\a.bin", 4);
         let (root, found) = things(&all(&s)[0], PINNED).unwrap();
-        let level = open_level(root.0, &found[0]).unwrap().unwrap();
+        let level = open_level(root.0, &found[0], None).unwrap().unwrap();
         let (from, to) = (s.0.join(r"in\work"), s.0.join("mine"));
         assert!(std::fs::rename(&from, &to).is_err());
         assert!(std::fs::rename(s.0.join("in"), s.0.join("else")).is_err());
@@ -781,14 +849,16 @@ mod tests {
     fn files_with_several_names_all_go_and_count_once() {
         let s = Scratch::new("names");
         let first = s.file(r"in\one\a.bin", 64);
-        for unit in ["two", "three"] {
-            std::fs::create_dir(s.0.join("in").join(unit)).unwrap();
-            std::fs::hard_link(&first, s.0.join("in").join(unit).join("a.bin")).unwrap();
+        // Many, so that several threads want them at once.
+        for unit in 0..40 {
+            let unit = s.0.join("in").join(unit.to_string());
+            std::fs::create_dir(&unit).unwrap();
+            std::fs::hard_link(&first, unit.join("a.bin")).unwrap();
         }
         std::thread::sleep(Duration::from_millis(50));
         let since = now();
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(swept(&quiet(&s, since)), (3, 64 << 10, 0));
+        assert_eq!(swept(&quiet(&s, since)), (41, 64 << 10, 0));
         assert!(names(&s.0.join("in")).is_empty());
         // One that is also needed elsewhere gives no room.
         let kept = s.file("kept.bin", 64);

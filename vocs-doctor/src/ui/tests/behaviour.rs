@@ -345,7 +345,7 @@ fn ticked(s: &Stage) -> Vec<String> {
 /// Everything that the open dialog would remove.
 fn asked(s: &mut Stage) -> String {
     let dialog = s.app().shell.dialog.as_ref().expect("a dialog is open");
-    dialog.action().exactly().join("\n")
+    dialog.exactly().join("\n")
 }
 
 #[test]

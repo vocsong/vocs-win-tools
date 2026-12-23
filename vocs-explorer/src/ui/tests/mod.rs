@@ -160,6 +160,26 @@ impl Stage {
         self.0.query_all_by_label(text).next().is_some()
     }
 
+    /// Pulls a frame over the empty part of the list, from one place to the other.
+    fn pull(&mut self, from: Pos2, to: Pos2) {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.0.hover_at(from);
+        self.step();
+        self.0.event(button(from, true));
+        self.step();
+        for i in 1..=10 {
+            self.0.hover_at(from + (to - from) * (i as f32 / 10.0));
+            self.step();
+        }
+        self.0.event(button(to, false));
+        self.settle();
+    }
+
     /// The names in the list, from top to bottom.
     fn names(&mut self) -> Vec<String> {
         let tab = self.tab();

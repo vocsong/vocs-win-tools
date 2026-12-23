@@ -4,8 +4,8 @@ use super::theme::Palette;
 use crate::sys::arrive;
 use eframe::egui::{Color32, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::Cell;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -132,9 +132,6 @@ impl Window {
     }
 }
 
-static PASTE: AtomicBool = AtomicBool::new(false);
-static ERASE: AtomicBool = AtomicBool::new(false);
-
 /// Keys that egui does not pass on as what they are.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Special {
@@ -144,9 +141,14 @@ pub struct Special {
     pub erase: bool,
 }
 
+thread_local! {
+    /// Of the window that belongs to this thread. No other one may take them for its own.
+    static PRESSED: Cell<Special> = const { Cell::new(Special { paste: false, erase: false }) };
+}
+
 /// What was pressed since the last call.
 pub fn special_keys() -> Special {
-    Special { paste: PASTE.swap(false, Relaxed), erase: ERASE.swap(false, Relaxed) }
+    PRESSED.take()
 }
 
 unsafe extern "system" fn notice_keys(
@@ -161,10 +163,11 @@ unsafe extern "system" fn notice_keys(
         if message == WM_KEYDOWN {
             let down = |key: VIRTUAL_KEY| GetKeyState(i32::from(key.0)) < 0;
             let is = |key: VIRTUAL_KEY| w.0 == usize::from(key.0);
+            let before = PRESSED.get();
             if is(VK_V) && down(VK_CONTROL) && !down(VK_SHIFT) {
-                PASTE.store(true, Relaxed);
+                PRESSED.set(Special { paste: true, ..before });
             } else if is(VK_DELETE) && down(VK_SHIFT) {
-                ERASE.store(true, Relaxed);
+                PRESSED.set(Special { erase: true, ..before });
             }
         }
         DefSubclassProc(window, message, w, l)
@@ -231,19 +234,23 @@ mod tests {
         };
         let window = Window(window.unwrap());
         window.listen_for_keys();
-        let press = |held: &[VIRTUAL_KEY], key: VIRTUAL_KEY| unsafe {
+        let press = |held: &[VIRTUAL_KEY], key: VIRTUAL_KEY, notice: fn() -> Special| unsafe {
             let mut keys = [0u8; 256];
             held.iter().for_each(|k| keys[usize::from(k.0)] = 0x80);
             SetKeyboardState(&keys).unwrap();
             SendMessageW(window.0, WM_KEYDOWN, Some(WPARAM(key.0.into())), Some(LPARAM(0)));
             SetKeyboardState(&[0; 256]).unwrap();
-            let s = special_keys();
+            let s = notice();
             (s.paste, s.erase)
         };
-        assert_eq!(press(&[VK_CONTROL], VK_V), (true, false));
-        assert_eq!(press(&[VK_SHIFT], VK_DELETE), (false, true));
-        assert_eq!(press(&[], VK_DELETE), (false, false));
-        assert_eq!(press(&[], VK_V), (false, false));
+        assert_eq!(press(&[VK_CONTROL], VK_V, special_keys), (true, false));
+        assert_eq!(press(&[VK_SHIFT], VK_DELETE, special_keys), (false, true));
+        assert_eq!(press(&[], VK_DELETE, special_keys), (false, false));
+        assert_eq!(press(&[], VK_V, special_keys), (false, false));
+        // Another test that runs beside this one would paste what is really on the clipboard.
+        let elsewhere = || std::thread::spawn(special_keys).join().unwrap();
+        assert_eq!(press(&[VK_CONTROL], VK_V, elsewhere), (false, false));
+        assert!(special_keys().paste);
         unsafe { DestroyWindow(window.0) }.unwrap();
     }
 }

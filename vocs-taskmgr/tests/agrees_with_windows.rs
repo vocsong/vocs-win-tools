@@ -233,7 +233,11 @@ fn every_process() {
                 }
             }
             println!("{name:12} {right} agree, {} do not", wrong.len());
-            assert!(right + wrong.len() > 20, "only {right} processes to compare");
+            // Now and then, Windows has nothing to say about any of them.
+            if right + wrong.len() <= 20 {
+                complaints.push(format!("{name}: only {right} processes to compare"));
+                continue;
+            }
             // A few start, end or burst right at the edge of the window.
             if wrong.len() * 50 > right {
                 wrong.truncate(5);

@@ -514,7 +514,9 @@ fn what_is_only_in_the_cloud_takes_up_no_space() {
         ("a folder that is not", "trip 0 B, 64.0 MB more in the cloud"),
         ("a file that is not", "away.jpg 0 B, 5.00 MB more in the cloud"),
     ] {
-        assert!(stage.says(says), "{name} should say: {says}");
+        // A late note about a change can make it add up once more.
+        println!("{name}");
+        stage.wait_until_it_says(says);
     }
     // What takes up space comes first, then what would if it were downloaded.
     let top = |name: &str| stage.row(name).top();
@@ -591,8 +593,11 @@ fn many_large_photos_do_not_fill_the_memory() {
     let each = side * (side * 4 / 5) * 4;
     for i in 0..6 {
         stage.select(&format!("{i}.bmp"));
-        let (kept, shown) = stage.app().look.weights();
-        assert_eq!(shown / 100_000, each / 100_000, "once, and not on both sides");
+        // A late note about a change can make it load once more.
+        stage.wait_for("it is there once, and not on both sides", |app| {
+            app.look.weights().1 / 100_000 == each / 100_000
+        });
+        let kept = stage.app().look.weights().0;
         assert!(kept <= 96 << 20, "{kept} after {i}");
     }
     // Going back to the last one still costs nothing.
@@ -631,4 +636,88 @@ fn deselecting_the_focused_file_reconciles_preview_and_rename() {
         stage.key(Key::F2);
         assert_eq!(stage.app().s.renaming.as_ref().unwrap().path, scratch.path().join("b2.txt"));
     }
+}
+
+/// The line "In the folders below" is as high as a row, but it is none.
+#[test]
+fn a_frame_takes_what_it_touches_on_both_sides_of_the_line() {
+    let s = small("frame");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.type_text("txt");
+    assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt", "deep.txt"]);
+    let rows = ["b2.txt", "b10.txt", "b3.txt", "deep.txt"].map(|n| stage.row(n));
+    let [first, second, third, last] = rows;
+    let x = third.left() + 300.0;
+    let line = pos2(x, (second.bottom() + third.top()) / 2.0);
+    let below = pos2(x, last.bottom() + 40.0);
+    let at = |row: Rect| pos2(x + 50.0, row.center().y);
+    for (from, to, touched) in [
+        (line, at(third), vec!["b3.txt"]),
+        (line, at(second), vec!["b10.txt"]),
+        (line, at(first), vec!["b2.txt", "b10.txt"]),
+        (line, line + vec2(50.0, 4.0), vec![]),
+        (below, at(last), vec!["deep.txt"]),
+        (below, at(third), vec!["b3.txt", "deep.txt"]),
+        (below, at(second), vec!["b10.txt", "b3.txt", "deep.txt"]),
+    ] {
+        stage.pull(from, to);
+        assert_eq!(stage.chosen(), touched, "from {from:?} to {to:?}");
+    }
+}
+
+/// A search for "txt" in `small`, with the file furthest down selected.
+fn found_and_selected(s: &Scratch) -> Stage {
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.type_text("txt");
+    stage.select("deep.txt");
+    assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt", "deep.txt"]);
+    stage
+}
+
+/// Whoever presses Delete next means the file that was selected, and no other.
+#[test]
+fn a_change_in_the_folder_leaves_what_was_found_and_selected_alone() {
+    let s = small("stays");
+    let mut stage = found_and_selected(&s);
+    for i in 1..=4 {
+        let before = stage.tab().revision;
+        std::fs::write(s.path().join("busy.log"), vec![b'x'; i * 100]).unwrap();
+        stage.wait_for("it was noticed", |app| app.tabs[0].revision != before);
+        assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt", "deep.txt"], "change {i}");
+        assert_eq!(stage.chosen(), ["deep.txt"], "change {i}");
+        assert!(!stage.tab().is_searching(), "it says nothing about the folders below");
+    }
+}
+
+#[test]
+fn looking_again_keeps_what_is_selected() {
+    for (name, modifiers, key) in [("refresh", Modifiers::NONE, Key::F5), ("hidden", CTRL, Key::H)]
+    {
+        let s = small(name);
+        let mut stage = found_and_selected(&s);
+        std::fs::remove_file(s.path().join(r"dir\b3.txt")).unwrap();
+        s.file(r"dir\b4.txt", b"four");
+        stage.press(modifiers, key);
+        assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b4.txt", "deep.txt"], "{name}");
+        assert_eq!(stage.chosen(), ["deep.txt"], "{name}");
+    }
+}
+
+#[test]
+fn nothing_takes_the_place_of_a_found_file_that_was_deleted() {
+    let s = small("successor");
+    let mut stage = found_and_selected(&s);
+    // From the search box to the files.
+    stage.key(Key::Tab);
+    stage.press(SHIFT, Key::Delete);
+    stage.0.get_by_label("Delete for good").click();
+    for idle in [false, true] {
+        stage.wait_for("it was deleted", |app| app.s.jobs.is_idle() == idle);
+    }
+    assert!(!s.path().join(r"dir\inner\deep.txt").exists());
+    let left = ["b2.txt", "b10.txt", "b3.txt"];
+    assert_eq!(stage.names(), left, "at once, however long looking again takes");
+    stage.settle();
+    assert_eq!(stage.names(), left);
+    assert_eq!(stage.chosen(), Vec::<String>::new(), "or the next press would delete that as well");
 }

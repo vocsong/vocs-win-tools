@@ -79,13 +79,7 @@ jobs:
       - name: Test the publishing
         run: python -m unittest discover publish
       - name: Get what is published now
-        run: |
-          mkdir last
-          if gh release download --repo "$GITHUB_REPOSITORY" --pattern tools.json --dir last; then
-            gh release download --repo "$GITHUB_REPOSITORY" --pattern "*.exe" --dir last
-          else
-            echo "Nothing yet, so everything is built."
-          fi
+        run: python publish/previous.py
       - name: Install Rust
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal

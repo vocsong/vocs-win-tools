@@ -31,7 +31,11 @@ def git(*args: str) -> str:
 
 
 def where(tool: str) -> list[str]:
-    return [tool, *(f":(exclude){tool}/{quiet}" for quiet in QUIET)]
+    paths = [tool, *(f":(exclude){tool}/{quiet}" for quiet in QUIET)]
+    if tool == "vocs-win-tools":
+        # The dashboard embeds these files with include_bytes! at compile time.
+        paths.extend(f"vocs-{name}/assets/icon.png" for name in ("explorer", "spotlight", "taskmgr"))
+    return paths
 
 
 def base_version(cargo_toml: str) -> str:

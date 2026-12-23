@@ -285,6 +285,7 @@ fn look_at(paths: HashSet<String>) -> Files {
     let paths: Vec<String> = paths.into_iter().filter(|p| Path::new(p).is_file()).collect();
     let next = AtomicUsize::new(0);
     let out = Mutex::new(HashMap::with_capacity(paths.len()));
+    let signatures = signature::Signatures::default();
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(8);
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -292,7 +293,7 @@ fn look_at(paths: HashSet<String>) -> Files {
                 while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let about = version::read(path).unwrap_or_default();
                     let file = File {
-                        signature: signature::verify(path),
+                        signature: signatures.verify(path),
                         company: about.company.to_string(),
                         description: about.description.to_string(),
                         created: std::fs::metadata(path).map_or(0, |m| m.creation_time() as i64),

@@ -280,6 +280,7 @@ fn run(program: &str, args: &[String], tell: Tell<'_>) -> Result<(), String> {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
             if stopped {
+                // Also ends a scan: the antivirus gives up as soon as its program is gone.
                 drop(job);
                 let _ = child.kill();
                 let _ = child.wait();

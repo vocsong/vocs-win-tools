@@ -1,8 +1,9 @@
 //! Who signed a file. Checks the file itself, then the Windows catalogs that cover system files.
 
 use super::{Handle, Wide, from_wide};
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, TRUST_E_NOSIGNATURE};
 use windows::Win32::Security::Cryptography::Catalog::{
     CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
@@ -43,36 +44,91 @@ impl Signature {
     }
 }
 
-pub fn verify(path: &str) -> Signature {
-    let wide = Wide::new(path);
-    let Ok(file) = (unsafe {
-        CreateFileW(
-            wide.as_pcwstr(),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            Default::default(),
-            None,
-        )
-    }) else {
-        return Signature::Unreadable;
-    };
-    let file = Handle(file);
-    let mut info = WINTRUST_FILE_INFO {
-        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
-        pcwszFilePath: wide.as_pcwstr(),
-        hFile: file.0,
-        ..Default::default()
-    };
-    let (status, signer) = check(WTD_CHOICE_FILE.0, WINTRUST_DATA_0 { pFile: &mut info });
-    if status == 0 {
-        return Signature::Signed(signer);
+/// Checks files, and remembers what it finds out about the catalogs meanwhile. A few of them cover
+/// most of Windows, and without that they would take a third of the time.
+#[derive(Default)]
+pub struct Signatures {
+    catalogs: Mutex<HashMap<String, Signature>>,
+}
+
+impl Signatures {
+    pub fn verify(&self, path: &str) -> Signature {
+        let wide = Wide::new(path);
+        let Ok(file) = (unsafe {
+            CreateFileW(
+                wide.as_pcwstr(),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                Default::default(),
+                None,
+            )
+        }) else {
+            return Signature::Unreadable;
+        };
+        let file = Handle(file);
+        let mut info = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: wide.as_pcwstr(),
+            hFile: file.0,
+            ..Default::default()
+        };
+        let (status, signer) = check(WTD_CHOICE_FILE.0, WINTRUST_DATA_0 { pFile: &mut info });
+        if status == 0 {
+            return Signature::Signed(signer);
+        }
+        if status != TRUST_E_NOSIGNATURE.0 {
+            return Signature::Untrusted(signer);
+        }
+        self.catalog(&wide, &file).unwrap_or(Signature::Unsigned)
     }
-    if status != TRUST_E_NOSIGNATURE.0 {
-        return Signature::Untrusted(signer);
+
+    /// The signature of the catalog that lists this file. It is found by the hash of the content, so a
+    /// file that was changed is in none.
+    fn catalog(&self, path: &Wide, file: &Handle) -> Option<Signature> {
+        unsafe {
+            let mut admin = 0isize;
+            CryptCATAdminAcquireContext2(&mut admin, None, w!("SHA256"), None, None).ok()?;
+            let result = self.catalog_in(admin, path, file);
+            let _ = CryptCATAdminReleaseContext(admin, 0);
+            result
+        }
     }
-    catalog(&wide, &file).unwrap_or(Signature::Unsigned)
+
+    unsafe fn catalog_in(&self, admin: isize, path: &Wide, file: &Handle) -> Option<Signature> {
+        unsafe {
+            let mut hash = [0u8; 64];
+            let mut len = hash.len() as u32;
+            CryptCATAdminCalcHashFromFileHandle2(
+                admin,
+                file.0,
+                &mut len,
+                Some(hash.as_mut_ptr()),
+                None,
+            )
+            .ok()?;
+            let hash = &hash[..len as usize];
+            let found = CryptCATAdminEnumCatalogFromHash(admin, hash, None, None);
+            if found == 0 {
+                return None;
+            }
+            let mut info =
+                CATALOG_INFO { cbStruct: size_of::<CATALOG_INFO>() as u32, ..Default::default() };
+            let named = CryptCATCatalogInfoFromContext(found, &mut info, 0).is_ok();
+            let result = named.then(|| {
+                let name = from_wide(&info.wszCatalogFile);
+                let known = self.catalogs.lock().unwrap().get(&name).cloned();
+                known.unwrap_or_else(|| {
+                    let new = verify_in(admin, &info, hash, path, file);
+                    self.catalogs.lock().unwrap().insert(name, new.clone());
+                    new
+                })
+            });
+            let _ = CryptCATAdminReleaseCatalogContext(admin, found, 0);
+            result
+        }
+    }
 }
 
 fn check(choice: u32, subject: WINTRUST_DATA_0) -> (i32, Arc<str>) {
@@ -115,62 +171,51 @@ unsafe fn signer_name(data: &WINTRUST_DATA) -> Arc<str> {
     }
 }
 
-fn catalog(path: &Wide, file: &Handle) -> Option<Signature> {
-    unsafe {
-        let mut admin = 0isize;
-        CryptCATAdminAcquireContext2(&mut admin, None, w!("SHA256"), None, None).ok()?;
-        let result = catalog_in(admin, path, file);
-        let _ = CryptCATAdminReleaseContext(admin, 0);
-        result
-    }
-}
-
-unsafe fn catalog_in(admin: isize, path: &Wide, file: &Handle) -> Option<Signature> {
-    unsafe {
-        let mut hash = [0u8; 64];
-        let mut len = hash.len() as u32;
-        CryptCATAdminCalcHashFromFileHandle2(
-            admin,
-            file.0,
-            &mut len,
-            Some(hash.as_mut_ptr()),
-            None,
-        )
-        .ok()?;
-        let hash = &hash[..len as usize];
-        let found = CryptCATAdminEnumCatalogFromHash(admin, hash, None, None);
-        if found == 0 {
-            return None;
-        }
-        let mut info =
-            CATALOG_INFO { cbStruct: size_of::<CATALOG_INFO>() as u32, ..Default::default() };
-        let known = CryptCATCatalogInfoFromContext(found, &mut info, 0).is_ok();
-        let tag: String = hash.iter().map(|b| format!("{b:02X}")).collect();
-        let tag = Wide::new(tag);
-        let result = known.then(|| {
-            let mut subject = WINTRUST_CATALOG_INFO {
-                cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
-                pcwszCatalogFilePath: windows::core::PCWSTR(info.wszCatalogFile.as_ptr()),
-                pcwszMemberTag: tag.as_pcwstr(),
-                pcwszMemberFilePath: path.as_pcwstr(),
-                hMemberFile: file.0,
-                pbCalculatedFileHash: hash.as_ptr().cast_mut(),
-                cbCalculatedFileHash: hash.len() as u32,
-                hCatAdmin: admin,
-                ..Default::default()
-            };
-            let (status, signer) =
-                check(WTD_CHOICE_CATALOG.0, WINTRUST_DATA_0 { pCatalog: &mut subject });
-            if status == 0 { Signature::Signed(signer) } else { Signature::Untrusted(signer) }
-        });
-        let _ = CryptCATAdminReleaseCatalogContext(admin, found, 0);
-        result
-    }
+/// Whether Windows trusts a catalog, asked with a file that is in it.
+fn verify_in(
+    admin: isize,
+    info: &CATALOG_INFO,
+    hash: &[u8],
+    path: &Wide,
+    file: &Handle,
+) -> Signature {
+    let tag: String = hash.iter().map(|b| format!("{b:02X}")).collect();
+    let tag = Wide::new(tag);
+    let mut subject = WINTRUST_CATALOG_INFO {
+        cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+        pcwszCatalogFilePath: windows::core::PCWSTR(info.wszCatalogFile.as_ptr()),
+        pcwszMemberTag: tag.as_pcwstr(),
+        pcwszMemberFilePath: path.as_pcwstr(),
+        hMemberFile: file.0,
+        pbCalculatedFileHash: hash.as_ptr().cast_mut(),
+        cbCalculatedFileHash: hash.len() as u32,
+        hCatAdmin: admin,
+        ..Default::default()
+    };
+    let (status, signer) = check(WTD_CHOICE_CATALOG.0, WINTRUST_DATA_0 { pCatalog: &mut subject });
+    if status == 0 { Signature::Signed(signer) } else { Signature::Untrusted(signer) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verify(path: &str) -> Signature {
+        Signatures::default().verify(path)
+    }
+
+    #[test]
+    fn a_catalog_that_is_known_says_the_same_again() {
+        let all = Signatures::default();
+        let path = r"C:\Windows\System32\cmd.exe";
+        let first = all.verify(path);
+        assert!(matches!(first, Signature::Signed(_)), "{first:?}");
+        assert_eq!(all.catalogs.lock().unwrap().len(), 1, "it is signed by a catalog");
+        assert_eq!(all.verify(path), first);
+        // Knowing catalogs must not make anything else look signed.
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(all.verify(&me.to_string_lossy()), Signature::Unsigned);
+    }
 
     #[test]
     fn catalog_signed_system_file() {

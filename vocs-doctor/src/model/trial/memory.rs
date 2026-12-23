@@ -151,6 +151,11 @@ fn room(m: &load::Memory) -> u64 {
     free.min(promise)
 }
 
+/// Other programs are about to run out, of memory or of Windows' promises for it.
+fn is_tight(m: &load::Memory) -> bool {
+    m.available < GB || m.commit_limit.saturating_sub(m.commit) < 2 * GB
+}
+
 pub fn run(time: Duration, watch: Watch<'_, Memory>) {
     let now = load::memory().unwrap_or_default();
     run_with(time, room(&now), &|_| {}, watch);
@@ -185,7 +190,7 @@ fn run_with(
     'rounds: loop {
         for (name, pattern) in PATTERNS {
             // Others come first. Gives memory back when it gets tight.
-            if load::memory().is_ok_and(|m| m.available < GB) && blocks.len() > 4 {
+            if load::memory().is_ok_and(|m| is_tight(&m)) && blocks.len() > 4 {
                 blocks.truncate(blocks.len() * 3 / 4);
             }
             state.bytes = blocks.len() as u64 * BLOCK as u64;
@@ -380,6 +385,9 @@ mod tests {
         assert_eq!(room(&m(20 * GB, 10 * GB)), 20 * GB - 32 * GB / 10);
         assert_eq!(room(&m(20 * GB, 35 * GB)), GB, "little can still be promised");
         assert_eq!(room(&m(GB, 10 * GB)), 0);
+        // And gives it back when that changes.
+        assert!(!is_tight(&m(20 * GB, 10 * GB)));
+        assert!(is_tight(&m(GB / 2, 10 * GB)) && is_tight(&m(20 * GB, 39 * GB)));
         assert!(
             matches!(Memory { no_room: true, ..Memory::default() }.judge(true), Verdict::Unknown(t) if t.contains("Close some"))
         );

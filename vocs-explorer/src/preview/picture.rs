@@ -356,4 +356,33 @@ mod tests {
         let back = image::load_from_memory(&png(&p).unwrap()).unwrap().into_rgba8();
         assert_eq!(back.get_pixel(0, 0).0, [199, 0, 0, 128]);
     }
+
+    /// As large as a wall, in a few bytes.
+    #[test]
+    fn a_picture_costs_only_what_can_be_shown() {
+        use std::io::Write;
+        let s = Scratch::new("large");
+        let gif = |side: u16| {
+            let [low, high] = side.to_le_bytes();
+            let mut b = b"GIF89a".to_vec();
+            b.extend([low, high, low, high, 0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+            let frame = [0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0];
+            b.extend([frame, frame].concat());
+            b.push(0x3B);
+            s.file("a.gif", &b)
+        };
+        assert_eq!(moving(&gif(100), "gif").unwrap().0.len(), 2);
+        assert!(moving(&gif(6000), "gif").is_none(), "36 million pixels for each");
+
+        let packed = |room: usize| {
+            let head = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>";
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(head.as_bytes()).unwrap();
+            gz.write_all(&vec![b' '; room]).unwrap();
+            gz.write_all(b"<rect width='9' height='9'/></svg>").unwrap();
+            gz.finish().unwrap()
+        };
+        assert!(svg(&packed(10), 9).is_some());
+        assert!(svg(&packed(40 << 20), 9).is_none(), "40 MB of nothing");
+    }
 }

@@ -653,10 +653,15 @@ pub fn open(target: &str) -> bool {
     result.0 as usize > 32
 }
 
+/// How Windows Terminal is told where to start.
+fn starts_in(folder: &str) -> [String; 2] {
+    ["-d".into(), folder.into()]
+}
+
 /// Windows Terminal if it is installed, otherwise a plain command prompt.
 pub fn open_terminal(folder: &str) -> Result<(), ActionError> {
     use std::os::windows::process::CommandExt;
-    if Command::new("wt.exe").args(["-d", folder]).spawn().is_ok() {
+    if Command::new("wt.exe").args(starts_in(folder)).spawn().is_ok() {
         return Ok(());
     }
     Command::new("cmd.exe")
@@ -973,5 +978,13 @@ mod tests {
         let hex: String =
             serde_json::to_string(&gone).unwrap().bytes().map(|b| format!("{b:02x}")).collect();
         assert_eq!(run_encoded(&hex), 0, "an exited process counts as ended");
+    }
+
+    /// The name of a folder must not become a command.
+    #[test]
+    fn a_terminal_starts_in_the_folder_and_does_nothing_else() {
+        assert_eq!(starts_in(r"C:\my files"), ["-d", r"C:\my files"]);
+        assert_eq!(starts_in(r"C:\a;calc"), ["-d", r"C:\a\;calc"]);
+        assert_eq!(starts_in(r"C:\;;b"), ["-d", r"C:\\;\;b"]);
     }
 }

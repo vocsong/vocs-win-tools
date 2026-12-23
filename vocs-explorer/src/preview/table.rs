@@ -542,4 +542,23 @@ mod tests {
             (1000, Some(1500), "1,500")
         );
     }
+
+    /// One long row must not make all the others as long.
+    #[test]
+    fn a_table_costs_only_what_is_in_it() {
+        let text = "a\n".repeat(4_000) + &",".repeat(1_000);
+        let s = csv(&text, Some(',')).unwrap();
+        assert_eq!((s.rows.len(), s.columns.len()), (4_000, 1_001));
+        let cells: usize = s.rows.iter().map(Vec::len).sum();
+        assert!(cells <= 5_001, "{cells} cells");
+    }
+
+    /// Cells can share a text, so a small file can say the same long one again and again.
+    #[test]
+    fn shared_texts_do_not_add_up_without_end() {
+        let long = "x".repeat(10_000);
+        let sheet = from_cells("S".into(), (0..20_000).map(|row| (row, 0, long.clone())));
+        let all: usize = sheet.rows.iter().flatten().map(String::len).sum();
+        assert!(all <= 70 << 20, "{all} letters");
+    }
 }

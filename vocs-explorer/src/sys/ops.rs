@@ -1270,6 +1270,143 @@ mod tests {
         assert!(!to.exists());
     }
 
+    /// Unpacks a file, and says how that went and what is there now, with folders first.
+    fn unpacked(s: &Scratch, archive: &Path) -> (Result<Done, String>, Vec<String>) {
+        let to = s.path().join("out");
+        let done = Op::Extract { archive: archive.to_owned(), to: to.clone() }.run(QUIET);
+        let mut names = Vec::new();
+        let mut waiting = vec![to.clone()];
+        while let Some(folder) = waiting.pop() {
+            for e in super::super::list::read(&folder).unwrap_or_default() {
+                let path = folder.join(&*e.name);
+                names.push(path.strip_prefix(&to).unwrap().to_string_lossy().into_owned());
+                if e.is_folder() && !e.link {
+                    waiting.push(path);
+                }
+            }
+        }
+        names.sort();
+        (done, names)
+    }
+
+    fn zipped(s: &Scratch, fill: impl FnOnce(&mut zip::ZipWriter<std::fs::File>)) -> PathBuf {
+        let path = s.path().join("in.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        fill(&mut zip);
+        zip.finish().unwrap();
+        path
+    }
+
+    fn add(zip: &mut zip::ZipWriter<std::fs::File>, name: &str, contents: &[u8]) {
+        use std::io::Write;
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(contents).unwrap();
+    }
+
+    /// Or Windows would start a program from the internet without a warning.
+    #[test]
+    fn what_comes_out_of_a_download_is_marked_as_one() {
+        let origin = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/a.zip\r\n";
+        let mark = |p: &Path| PathBuf::from(format!("{}:Zone.Identifier", p.display()));
+        for ending in ["zip", "tar.gz"] {
+            let s = Scratch::new("origin");
+            let archive = match ending {
+                "zip" => zipped(&s, |z| add(z, "dir/tool.exe", b"MZ")),
+                _ => {
+                    s.file(r"dir\tool.exe", b"MZ");
+                    let archive = s.path().join("in.tar.gz");
+                    let mut tar = tar();
+                    tar.args(["-caf", "in.tar.gz", "dir"]).current_dir(s.path());
+                    finish(tar).unwrap();
+                    archive
+                }
+            };
+            let tool = s.path().join(r"out\dir\tool.exe");
+            unpacked(&s, &archive).0.unwrap();
+            assert!(tool.exists() && !mark(&tool).exists(), "made on this PC");
+            std::fs::remove_dir_all(s.path().join("out")).unwrap();
+            std::fs::write(mark(&archive), origin).unwrap();
+            unpacked(&s, &archive).0.unwrap();
+            assert_eq!(text(&mark(&tool)), origin, "{ending}");
+        }
+    }
+
+    /// 192.0.2.1 is set aside for documentation, so nobody ever answers there.
+    #[test]
+    fn links_are_left_out_and_never_followed() {
+        let s = Scratch::new("links");
+        let archive = zipped(&s, |z| {
+            add(z, "first.txt", b"1");
+            let options = zip::write::SimpleFileOptions::default();
+            z.add_symlink("link.txt", r"\\192.0.2.1\share\x.txt", options).unwrap();
+            add(z, "last.txt", b"2");
+        });
+        let begin = std::time::Instant::now();
+        let (done, names) = unpacked(&s, &archive);
+        assert!(begin.elapsed().as_secs() < 5, "asked a server: {:?}", begin.elapsed());
+        assert_eq!(names, ["first.txt", "last.txt"]);
+        assert!(done.is_ok(), "{done:?}");
+    }
+
+    #[test]
+    fn names_that_windows_does_not_allow_are_changed() {
+        let s = Scratch::new("names");
+        let archive = zipped(&s, |z| {
+            for name in ["a.txt", "A.txt", "b?.txt", "c:d", "nul.txt", "end. ", "dir?/e.txt", "z"] {
+                add(z, name, name.as_bytes());
+            }
+        });
+        let (done, names) = unpacked(&s, &archive);
+        assert!(done.is_ok(), "{done:?}");
+        let expected = [
+            "A (2).txt",
+            "a.txt",
+            "b_.txt",
+            "c_d",
+            "dir_",
+            r"dir_\e.txt",
+            "end._",
+            "nul_.txt",
+            "z",
+        ];
+        assert_eq!(names, expected);
+        assert_eq!(text(&s.path().join(r"out\A (2).txt")), "A.txt");
+    }
+
+    #[test]
+    fn a_name_that_leads_out_of_the_folder_stops_nothing_else() {
+        let s = Scratch::new("outside");
+        let archive = zipped(&s, |z| {
+            add(z, "first.txt", b"1");
+            add(z, "../outside.txt", b"2");
+            add(z, "last.txt", b"3");
+        });
+        let (done, names) = unpacked(&s, &archive);
+        assert_eq!(names, ["first.txt", "last.txt"]);
+        assert!(done.is_err_and(|e| e.contains("outside.txt")), "says what is missing");
+        assert!(!s.path().join("outside.txt").exists());
+    }
+
+    /// Packed with bzip2.
+    const OTHER: &str = "\
+        504b03042e0000000c000000215ca82b48ef3800000015000000090000006f746865722e747874425a683931 \
+        4159265359004fcbb7000008118040002e69d4a020002299304da029800084012da04db0a7acfe3ae8bb9229 \
+        c28480027e5db8504b01022e002e0000000c000000215ca82b48ef3800000015000000090000000000000000 \
+        0000008001000000006f746865722e747874504b05060000000001000100370000005f0000000000";
+
+    #[test]
+    fn other_ways_of_packing_work_too() {
+        let s = Scratch::new("other");
+        let bytes: Vec<u8> = (0..OTHER.len() / 2)
+            .map(|i| u8::from_str_radix(&OTHER[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        let archive = s.file("in.zip", &bytes);
+        let (done, names) = unpacked(&s, &archive);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(names, ["other.txt"]);
+        assert_eq!(text(&s.path().join(r"out\other.txt")), "packed in another way");
+    }
+
     #[test]
     fn erases_only_when_asked_to() {
         let s = Scratch::new("erase");

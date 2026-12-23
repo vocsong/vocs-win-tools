@@ -501,4 +501,36 @@ mod tests {
         assert_eq!(mesh.extent()[0], 20.0);
         assert!(Mesh::new(vec![[0.; 3]], vec![[0, 1, 2]], false).is_none());
     }
+
+    fn packed(json: &str, data: &[u8]) -> Vec<u8> {
+        let mut b = b"glTF\x02\0\0\0\0\0\0\0".to_vec();
+        b.extend((json.len() as u32).to_le_bytes());
+        b.extend(b"JSON");
+        b.extend(json.as_bytes());
+        b.extend([0; 8]);
+        b.extend(data);
+        b
+    }
+
+    /// Whatever a file says, a few bytes must not become millions of points.
+    #[test]
+    fn a_model_costs_only_what_is_in_it() {
+        let points = |raw: Option<Raw>| raw.map_or(0, |(points, _)| points.len());
+        let empty = b"ply\nformat binary_little_endian 1.0\nelement vertex 3000000\nend_header\n";
+        assert_eq!(points(ply(empty)), 0, "points without a place");
+
+        let model = |nodes: &str, count: u32| {
+            let json = format!(
+                r#"{{"scenes":[{{"nodes":[0]}}],"nodes":[{nodes}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{count}}}],"bufferViews":[{{"byteStride":0}}]}}"#
+            );
+            points(glb(&packed(&json, &[0; 36])))
+        };
+        assert_eq!(model(r#"{"mesh":0}"#, 3), 3);
+        assert_eq!(model(r#"{"mesh":0}"#, 3_000_000), 0, "all of them at the same place");
+        // Every part has the next one in it twice, so there are a million of the last.
+        let parts = (1..=20).map(|i| format!(r#"{{"children":[{i},{i}]}}"#));
+        let nested: Vec<String> = parts.chain([r#"{"mesh":0}"#.to_owned()]).collect();
+        let all = model(&nested.join(","), 3);
+        assert!(all < 2_000_000, "{all} points");
+    }
 }

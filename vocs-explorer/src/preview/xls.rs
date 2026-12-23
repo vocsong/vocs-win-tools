@@ -531,4 +531,12 @@ mod tests {
             (format!("Brést {}", "899".repeat(90)), "224.75", "2026-03-01")
         );
     }
+
+    #[test]
+    fn a_shared_text_is_not_repeated_without_end() {
+        let all = Globals { modern: true, strings: vec!["x".repeat(10_000)], ..Globals::default() };
+        let cells = all.cells(&record(0x00FD, &[0; 10]).repeat(20_000));
+        let text: usize = cells.iter().map(|(.., t)| t.len()).sum();
+        assert!(text <= 70 << 20, "{text} letters");
+    }
 }

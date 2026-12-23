@@ -86,6 +86,8 @@ fn parse(text: &str, prefix: &str) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::testing::Scratch;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn changes_belong_to_the_direct_children() {
@@ -102,5 +104,79 @@ mod tests {
         assert_eq!((is("untracked"), is("loose.txt")), (Some(Change::New), Some(Change::New)));
         assert_eq!(is("both.txt"), Some(Change::Conflict));
         assert_eq!(s.changes.len(), 5);
+    }
+
+    fn git(at: &Path, args: &[&str]) {
+        let who = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+        let out = Command::new("git").arg("-C").arg(at).args(who).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repository with a file that Git has to compare, as it is after unpacking an archive.
+    fn repository(at: &Path) {
+        std::fs::create_dir_all(at).unwrap();
+        git(at, &["init", "-q"]);
+        std::fs::write(at.join("readme.txt"), "hello").unwrap();
+        git(at, &["add", "readme.txt"]);
+        git(at, &["commit", "-q", "-m", "one"]);
+        // As long as before, or Git would not have to look inside.
+        std::fs::write(at.join("readme.txt"), "jello").unwrap();
+        let file = std::fs::File::options().write(true).open(at.join("readme.txt")).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+    }
+
+    /// Whoever makes a folder can put a repository into it, and into that the names of programs.
+    #[test]
+    fn looking_at_a_folder_runs_nothing_that_it_names() {
+        let filter = |at: &Path, name: &str| {
+            std::fs::write(at.join(".gitattributes"), format!("* filter={name}\n")).unwrap();
+        };
+        type Prepare<'a> = &'a dyn Fn(&Path, &str);
+        let ways: [(&str, Prepare<'_>); 6] = [
+            ("clean", &|at, run| {
+                filter(at, "x");
+                git(at, &["config", "filter.x.clean", run]);
+            }),
+            ("process", &|at, run| {
+                filter(at, "x");
+                git(at, &["config", "filter.x.process", run]);
+            }),
+            ("another file", &|at, run| {
+                filter(at, "x");
+                let more = format!("[filter \"x\"]\n\tclean = \"{run}\"\n");
+                std::fs::write(at.join("more.txt"), more).unwrap();
+                git(at, &["config", "include.path", "../more.txt"]);
+            }),
+            ("a name with a sign in it", &|at, run| {
+                filter(at, "a=b");
+                git(at, &["config", "filter.a=b.clean", run]);
+            }),
+            ("for this folder only", &|at, run| {
+                filter(at, "x");
+                git(at, &["config", "extensions.worktreeConfig", "true"]);
+                git(at, &["config", "--worktree", "filter.x.clean", run]);
+            }),
+            ("one inside of the other", &|at, run| {
+                let inner = at.join("inner");
+                repository(&inner);
+                git(at, &["add", "inner"]);
+                filter(&inner, "y");
+                git(&inner, &["config", "filter.y.clean", run]);
+            }),
+        ];
+        for (way, prepare) in ways {
+            let s = Scratch::new("git");
+            let (at, mark) = (s.path().join("downloaded"), s.path().join("it ran.txt"));
+            repository(&at);
+            let text = mark.display().to_string().replace('\\', "/");
+            prepare(&at, &format!("echo ran > '{text}'; cat"));
+            let found = status(&at);
+            assert!(!mark.exists(), "{way}: a program of the folder ran");
+            if let Some(found) = found {
+                assert_eq!(found.changes.get("readme.txt"), Some(&Change::Changed), "{way}");
+            } else {
+                assert_eq!(way, "a name with a sign in it");
+            }
+        }
     }
 }

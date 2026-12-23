@@ -192,8 +192,6 @@ fn background(ui: &Ui, p: &Palette, at: Rect, on: bool, at_edge: bool, r: &Respo
         let inside = painter.with_clip_rect(corner.intersect(ui.clip_rect()));
         inside.circle_filled(pos2(middle, corner.top()), FLARE, p.page);
     }
-    let bar = Rect::from_min_max(at.min + vec2(12.0, 0.0), pos2(at.right() - 12.0, at.top() + 2.5));
-    painter.rect_filled(bar, CornerRadius { nw: 0, ne: 0, sw: 2, se: 2 }, p.accent);
 }
 
 fn sign(folder: Option<&Path>) -> &'static str {

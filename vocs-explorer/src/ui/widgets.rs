@@ -78,7 +78,10 @@ pub fn named(r: Response, role: Role, name: &str) -> Response {
 
 /// A square button with only an icon. The name is for tooltips and screen readers.
 pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str) -> Response {
+    // The space beside the text of other buttons would make it wider than that.
+    let usual = std::mem::replace(&mut ui.spacing_mut().button_padding, vec2(4.0, 4.0));
     let r = ui.add(Button::new(icon(glyph)).frame_when_inactive(false).min_size(vec2(28.0, 26.0)));
+    ui.spacing_mut().button_padding = usual;
     named(r, Role::Button, name).on_hover_text(name)
 }
 

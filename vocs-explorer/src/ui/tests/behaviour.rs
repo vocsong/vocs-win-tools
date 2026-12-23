@@ -280,6 +280,26 @@ fn the_active_tab_is_always_to_be_seen() {
 }
 
 #[test]
+fn the_buttons_at_the_top_keep_to_their_place() {
+    let s = small("top buttons");
+    for size in [SIZE, (700.0, 500.0), (420.0, 300.0)] {
+        let stage = Stage::new(size, s.path(), |_| {});
+        let at = |name: &str| stage.0.get_by_label(name).rect();
+        // The panel ends 8 before the window does, and keeps the same distance on its inside.
+        let settings = at("Settings");
+        assert!(settings.right() <= size.0 - 8.0 - 6.0, "{settings:?} sticks out at {size:?}");
+        let path = at(&format!("Path: {}", s.path().display()));
+        assert!(at("Up").right() <= path.left(), "Up lies on the path at {size:?}");
+        assert!(at("Search").right() <= at("Show as tiles").left(), "at {size:?}");
+    }
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.select("Alpha.md");
+    let at = |name: &str| stage.0.get_by_label(name).rect();
+    let (source, whole) = (at("Show the source"), at("Whole window"));
+    assert!(source.right() <= whole.left(), "{source:?} lies on {whole:?}");
+}
+
+#[test]
 fn tabs_come_and_go() {
     let s = small("tabs");
     let mut stage = Stage::new(SIZE, s.path(), |_| {});

@@ -3,7 +3,7 @@
 use super::theme::{self, Palette, glyph};
 use eframe::egui::{
     self, Align2, Button, Color32, CornerRadius, Frame, Galley, Label, Margin, Painter, Pos2, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo,
+    Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo,
     accesskit::Role,
     pos2,
     text::{LayoutJob, TextFormat, TextWrapping},
@@ -69,6 +69,12 @@ pub fn glyph_at(painter: &Painter, center: Pos2, glyph: &str, size: f32, color: 
     painter.text(center, Align2::CENTER_CENTER, glyph, theme::icon_font(size), color);
 }
 
+/// An icon beside a text. Painted, so that a screen reader does not come across it.
+pub fn symbol(ui: &mut Ui, glyph: &str, size: f32, color: Color32) {
+    let (place, _) = ui.allocate_exact_size(vec2(size, size.max(18.0)), Sense::hover());
+    glyph_at(ui.painter(), place.center(), glyph, size, color);
+}
+
 /// What a screen reader calls it. Without this it would read out the code of the icon.
 pub fn named(r: Response, role: Role, name: &str) -> Response {
     let enabled = r.enabled();
@@ -88,11 +94,6 @@ pub fn primary(ui: &mut Ui, text: &str) -> Response {
     filled(ui, text, p.accent, p.on_accent)
 }
 
-/// The button that ends something.
-pub fn danger(ui: &mut Ui, text: &str) -> Response {
-    filled(ui, text, Color32::from_rgb(0xc4, 0x2b, 0x2c), Color32::WHITE)
-}
-
 fn filled(ui: &mut Ui, text: &str, fill: Color32, ink: Color32) -> Response {
     let r = ui.add(Button::new(RichText::new(text).color(ink)).fill(fill).stroke(Stroke::NONE));
     // Its own fill hides the usual sign that the keyboard is on it.
@@ -103,45 +104,6 @@ fn filled(ui: &mut Ui, text: &str, fill: Color32, ink: Color32) -> Response {
     r
 }
 
-/// A box to tick. The one from egui can hardly be seen on these surfaces.
-pub fn check(ui: &mut Ui, enabled: bool, on: &mut bool, text: &str) -> Response {
-    const BOX: f32 = 16.0;
-    const INDENT: f32 = BOX + 8.0;
-    let p = Palette::of(ui.visuals());
-    let ink = if enabled { p.text } else { p.faint };
-    let width = (ui.available_width() - INDENT).max(40.0);
-    let words = ui.painter().layout(text.to_owned(), theme::body(), ink, width);
-    let size = vec2(INDENT + words.size().x, words.size().y.max(22.0));
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, mut r) = ui.allocate_exact_size(size, sense);
-    if r.clicked() {
-        *on = !*on;
-        r.mark_changed();
-    }
-    let on = *on;
-    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, text));
-    let center = pos2(rect.left() + BOX / 2.0, rect.center().y);
-    let square = Rect::from_center_size(center, vec2(BOX, BOX));
-    let fill = match (on, enabled) {
-        (false, _) => p.page,
-        (true, true) => p.accent,
-        (true, false) => p.faint,
-    };
-    let edge = match () {
-        () if r.has_focus() || r.hovered() => p.text,
-        () if on => fill,
-        () if enabled => p.dim,
-        () => p.faint,
-    };
-    ui.painter().rect(square, 4.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
-    if on {
-        glyph_at(ui.painter(), center, glyph::CHECK, 11.0, p.on_accent);
-    }
-    let at = pos2(rect.left() + INDENT, rect.center().y - words.size().y / 2.0);
-    ui.painter().galley(at, words, ink);
-    r
-}
-
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     let p = Palette::of(ui.visuals());
     Frame::new()
@@ -149,16 +111,6 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespon
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(18))
         .show(ui, add)
-}
-
-/// Icon plus words in a status colour. Never colour alone.
-pub fn status(ui: &mut Ui, glyph: &str, text: &str, color: Color32) -> Response {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        ui.label(icon(glyph).color(color));
-        ui.label(text);
-    })
-    .response
 }
 
 /// A row of choices where exactly one is active.
@@ -182,7 +134,7 @@ pub fn segmented<T: PartialEq + Copy>(
                 let text = RichText::new(*label).color(if on { p.text } else { p.dim });
                 let button = Button::new(text)
                     .fill(if on { p.raised } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::NONE);
+                    .stroke(Stroke::new(1.0, if on { p.axis } else { Color32::TRANSPARENT }));
                 let r = ui.add(button);
                 r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
                 let r = if hint.is_empty() { r } else { r.on_hover_text(*hint) };
@@ -197,7 +149,7 @@ pub fn segmented<T: PartialEq + Copy>(
 
 /// Starts a new row if these choices do not fit in what is left of this one. A frame does not know
 /// how wide it will be, so without this it would run out of the window.
-fn wrap_before<'a>(ui: &mut Ui, labels: impl Iterator<Item = &'a str>) {
+pub fn wrap_before<'a>(ui: &mut Ui, labels: impl Iterator<Item = &'a str>) {
     let started = ui.cursor().left() > ui.max_rect().left() + 1.0;
     if !ui.layout().main_wrap() || !started {
         return;
@@ -238,17 +190,6 @@ pub fn paint_switch(ui: &Ui, rect: Rect, id: egui::Id, on: bool, name: &str) -> 
     r
 }
 
-/// The controls at the top of a page. They take more rows in a narrow window.
-pub fn toolbar<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let margin = Margin { left: 12, right: 12, top: 10, bottom: 8 };
-    let row = |ui: &mut Ui| {
-        // A text that does not fit goes to the next row as a whole.
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        ui.horizontal_wrapped(add).inner
-    };
-    Frame::new().inner_margin(margin).show(ui, row).inner
-}
-
 pub fn search_box(
     ui: &mut Ui,
     id: egui::Id,
@@ -274,14 +215,31 @@ pub fn search_box(
     r
 }
 
-/// Puts the cursor behind the last letter, as if the text had been typed.
-pub fn cursor_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
-    use egui::text::{CCursor, CCursorRange};
-    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
-    let end = CCursor::new(text.chars().count());
-    state.cursor.set_char_range(Some(CCursorRange::one(end)));
-    state.store(ctx, id);
-    ctx.memory_mut(|m| m.request_focus(id));
+/// A word in a frame. Measures itself first, so that a row of them goes on in the next line.
+pub fn chip(ui: &mut Ui, text: &str, dot: Option<Color32>, ink: Color32, edge: Color32) {
+    const EDGE: f32 = 9.0;
+    let before = if dot.is_some() { 12.0 } else { 0.0 };
+    let text = ui.painter().layout_no_wrap(text.to_owned(), theme::small(), ink);
+    let size = vec2(text.size().x + before + 2.0 * EDGE, 24.0);
+    let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+    if let Some(dot) = dot {
+        painter.circle_filled(pos2(rect.left() + EDGE + 3.0, rect.center().y), 3.0, dot);
+    }
+    named(r, Role::Label, text.text());
+    let at = pos2(rect.left() + EDGE + before, rect.center().y - text.size().y / 2.0);
+    painter.galley(at, text, ink);
+}
+
+/// A page that scrolls, and is no wider than what can be read comfortably.
+pub fn page(ui: &mut Ui, most: f32, add: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        Frame::new().inner_margin(Margin::symmetric(22, 18)).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(most));
+            add(ui);
+        });
+    });
 }
 
 /// What to show instead of a blank area.
@@ -289,7 +247,7 @@ pub fn empty(ui: &mut Ui, glyph: &str, title: &str, text: &str) {
     let p = Palette::of(ui.visuals());
     ui.add_space((ui.available_height() * 0.28).min(180.0));
     ui.vertical_centered(|ui| {
-        ui.label(icon(glyph).size(34.0).color(p.faint));
+        symbol(ui, glyph, 34.0, p.faint);
         ui.add_space(4.0);
         ui.label(RichText::new(title).font(egui::FontId::new(16.0, theme::bold())));
         ui.set_max_width(460.0);

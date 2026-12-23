@@ -1,6 +1,7 @@
 //! What happened when, for seeing what came before what.
 
 use super::changes::Change;
+use super::diagnose::made_here;
 use super::facts::Facts;
 use super::format::exit_code;
 use super::happenings::{Part, Trouble, What};
@@ -58,7 +59,7 @@ pub fn marks(f: &Facts, changes: &[Change]) -> Vec<Mark> {
         .lately(DAYS as i64)
         .filter(|h| !h.is_routine())
         .filter_map(|h| {
-            let (lane, title, detail) = describe(&h.what)?;
+            let (lane, title, detail) = describe(f, &h.what)?;
             Some(mark(h.at, lane, title, detail))
         })
         .collect();
@@ -78,7 +79,7 @@ pub fn marks(f: &Facts, changes: &[Change]) -> Vec<Mark> {
     out
 }
 
-fn describe(what: &What) -> Option<(Lane, String, String)> {
+fn describe(f: &Facts, what: &What) -> Option<(Lane, String, String)> {
     let text = |t: &str| t.to_owned();
     Some(match what {
         What::BlueScreen { code, .. } => {
@@ -91,6 +92,8 @@ fn describe(what: &What) -> Option<(Lane, String, String)> {
         What::PowerLoss { button: false } => {
             (Lane::Crash, text("Went off without a warning"), String::new())
         }
+        // Somebody writes these programs here, and they crash as part of the work.
+        What::AppCrash { path, .. } if made_here(path) => return None,
         What::AppCrash { program, module, code, .. } => {
             let how = exit_code(*code).unwrap_or("crashed");
             (Lane::Program, program.clone(), format!("{how}, in {module}"))
@@ -141,7 +144,11 @@ fn describe(what: &What) -> Option<(Lane, String, String)> {
         What::UpdateInstalled { title } => (Lane::Installed, title.clone(), text("update")),
         What::ProgramInstalled { name } => (Lane::Installed, name.clone(), String::new()),
         What::ProgramRemoved { name } => (Lane::Installed, name.clone(), text("removed")),
-        What::DriverInstalled { name, .. } => (Lane::Installed, name.clone(), text("driver")),
+        What::DriverInstalled { name, device } => {
+            let device = f.devices.iter().flatten().find(|d| d.id.eq_ignore_ascii_case(device));
+            let what = device.map_or("driver".into(), |d| format!("driver for {}", d.name));
+            (Lane::Installed, name.clone(), what)
+        }
         What::DriverAdded { name, .. } => {
             (Lane::Installed, name.clone(), text("driver of a program"))
         }
@@ -170,17 +177,24 @@ mod tests {
 
     #[test]
     fn everything_is_in_its_lane_and_in_order() {
+        let card = healthy().devices.unwrap()[0].id.to_lowercase();
         let mut f = healthy()
             .happened(3, What::BlueScreen { code: 0xD1, params: [0; 4], dump: String::new() })
-            .happened(
-                5,
-                What::DriverInstalled { name: "NVIDIA, version 1".into(), device: String::new() },
-            )
+            .happened(5, What::DriverInstalled { name: "NVIDIA, version 1".into(), device: card })
             .happened(
                 4,
                 What::UpdateInstalled { title: "Update for Microsoft Defender Antivirus".into() },
             )
-            .happened(4, What::NameNotFound);
+            .happened(4, What::NameNotFound)
+            .happened(
+                2,
+                What::AppCrash {
+                    program: "mine.exe".into(),
+                    module: String::new(),
+                    code: 0xC000_0409,
+                    path: r"C:\code\target\debug\mine.exe".into(),
+                },
+            );
         f.programs.push(Program { name: "Game".into(), installed: ago(6), ..Program::default() });
         let done = Change { at: ago(1), action: Action::Trim(true), undone: false };
         let marks = marks(&f, &[done]);
@@ -189,6 +203,7 @@ mod tests {
             lanes,
             [Lane::Installed, Lane::Installed, Lane::Crash, Lane::Restart, Lane::Yours]
         );
+        assert_eq!(marks[1].detail, "driver for Contoso GPU");
         assert_eq!(marks[2].title, "DRIVER_IRQL_NOT_LESS_OR_EQUAL");
         assert_eq!(marks[4].title, "TRIM is on");
     }

@@ -10,7 +10,9 @@ pub mod memory;
 pub mod processor;
 
 use super::finding::Finding;
+use super::fix::Trial;
 use super::format::exit_code;
+use crate::sys::power::Awake;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -49,6 +51,13 @@ pub enum Verdict {
     /// Everything as it should be, in a sentence.
     Good(String),
     Bad(Vec<Finding>),
+    /// It could not say anything, and why.
+    Unknown(String),
+}
+
+/// What it says when somebody was too quick.
+fn too_early() -> Verdict {
+    Verdict::Unknown("Stopped before it could say anything.".into())
 }
 
 pub trait State: Clone + Default + Send + Serialize + DeserializeOwned + 'static {
@@ -65,6 +74,7 @@ pub fn serve(task: &str) -> i32 {
         // Whoever uses the PC meanwhile goes first.
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
+    let _awake = Awake::keep();
     fn tell<S: Serialize>(state: &S) -> bool {
         let mut out = std::io::stdout().lock();
         // Nobody listens any more once this fails.
@@ -165,6 +175,21 @@ impl<S: State> Running<S> {
         *self.shared.end.lock().unwrap()
     }
 
+    /// What it found out, once it is over.
+    pub fn verdict(&self, trial: Trial) -> Option<Verdict> {
+        let state = self.state();
+        Some(match self.end()? {
+            End::Complete => state.judge(true),
+            End::Stopped => state.judge(false),
+            End::Crashed(code) => match (state.judge(false), trial) {
+                (found @ Verdict::Bad(_), _) => found,
+                (_, Trial::Memory) if is_crash(code) => crashed("memory", code),
+                (_, Trial::Processor) if is_crash(code) => crashed("processor", code),
+                _ => Verdict::Unknown(format!("The test broke off: {}.", crash_reason(code))),
+            },
+        })
+    }
+
     pub fn stop(&self) {
         *self.shared.stopped.lock().unwrap() = true;
         if let Some(child) = self.shared.child.lock().unwrap().as_mut() {
@@ -183,8 +208,17 @@ impl<S> Drop for Running<S> {
 }
 
 /// Why the test program may have broken off, in words.
-pub fn crash_reason(code: u32) -> String {
+fn crash_reason(code: u32) -> String {
     exit_code(code).map_or_else(|| format!("exit code 0x{code:X}"), str::to_owned)
+}
+
+/// Whether Windows ended it for a mistake. Smaller numbers are from somebody who ended it by hand.
+fn is_crash(code: u32) -> bool {
+    code >= 0xC000_0000
+}
+
+fn crashed(what: &str, code: u32) -> Verdict {
+    Verdict::Bad(vec![processor::crashed(what, code)])
 }
 
 #[cfg(test)]
@@ -203,5 +237,27 @@ mod tests {
             assert_eq!(serde_json::from_str::<Task>(&text).unwrap(), task);
         }
         assert_eq!(serve("nonsense"), 2);
+    }
+
+    fn ended<S: State>(state: S, trial: Trial, end: End) -> Option<Verdict> {
+        Running::still(state, Some(end)).verdict(trial)
+    }
+
+    #[test]
+    fn a_test_that_breaks_off_is_a_result_too() {
+        const ILLEGAL: End = End::Crashed(0xC000_001D);
+        let of = |end| ended(memory::Memory::default(), Trial::Memory, end);
+        assert!(matches!(of(ILLEGAL), Some(Verdict::Bad(f)) if f[0].id == "trial-crashed"));
+        assert!(matches!(of(End::Crashed(1)), Some(Verdict::Unknown(_))), "ended by hand");
+        assert!(matches!(of(End::Stopped), Some(Verdict::Unknown(_))));
+        // No processor is to blame if the test of the connection has a mistake.
+        let connection = ended(connection::Connection::default(), Trial::Connection, ILLEGAL);
+        assert!(matches!(connection, Some(Verdict::Unknown(_))));
+        // What it had seen before counts more.
+        let seen = memory::Memory { errors: 3, ..memory::Memory::default() };
+        let seen = ended(seen, Trial::Memory, ILLEGAL);
+        assert!(matches!(seen, Some(Verdict::Bad(f)) if f[0].id == "memory-test"));
+        let running = Running::still(memory::Memory::default(), None);
+        assert_eq!(running.verdict(Trial::Memory), None);
     }
 }

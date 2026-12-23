@@ -3,7 +3,7 @@
 //! This is no antivirus. It points at what looks out of place, and one odd thing alone is never
 //! enough for that: plenty of honest programs are not signed, or sit in an unusual folder.
 
-use super::{Check, Judged, check, day, fine, found, known, times};
+use super::{Check, Judged, READ_FROM, check, day, fine, found, known, times};
 use crate::model::facts::Facts;
 use crate::model::finding::{Area, Finding, Outcome, Severity, join, join_some};
 use crate::model::fix::{Action, Fix, Page, Tool};
@@ -14,7 +14,7 @@ use crate::sys::autostart::Source;
 use crate::sys::hooks::Kind;
 use crate::sys::security::Encryption;
 use crate::sys::signature::Signature;
-use crate::sys::{DAY, windows_folder};
+use crate::sys::{DAY, plain_date, system_drive, windows_folder};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -55,15 +55,21 @@ fn antivirus(f: &Facts) -> Judged {
     // It steps back when another one is there.
     let own = defender.filter(|d| d.enabled && !d.mode.contains("Passive"));
     if on.is_empty() && own.is_none() {
+        let mut out = Finding::new(
+            "antivirus",
+            AREA,
+            Severity::Critical,
+            "No antivirus is switched on",
+            "Nothing stops malware on this PC right now.",
+        );
+        for a in all {
+            out = out.evidence(&a.name, "Switched off, or run out");
+        }
+        if all.is_empty() {
+            out = out.evidence("Windows Security", "Knows of none");
+        }
         return found(
-            Finding::new(
-                "antivirus",
-                AREA,
-                Severity::Critical,
-                "No antivirus is switched on",
-                "Nothing stops malware on this PC right now.",
-            )
-            .step(
+            out.step(
                 "Open Windows Security and switch on virus and threat protection. If another \
                  antivirus is installed but has run out, uninstall it first. Windows' own then \
                  takes over.",
@@ -634,6 +640,7 @@ fn secure_boot(f: &Facts) -> Judged {
                     "Malware could start before Windows, where no antivirus sees it. Some games \
                      also ask for it.",
                 )
+                .evidence(READ_FROM, "System Information (msinfo32), at Secure Boot State")
                 .step(format!("Switch it on in the BIOS of the {}.", f.board()))
                 .step("Have the BitLocker key at hand if the drive is encrypted. It may be asked for once.")
                 .fix(Fix::search(format!("{} enable secure boot", f.board()))),
@@ -679,6 +686,7 @@ fn tpm(f: &Facts) -> Judged {
                 "It keeps keys safe, for encryption and for signing in with a PIN or your face. \
                  Windows 11 needs version 2.0.",
             )
+            .evidence("Version", old.map_or("None found".into(), |n| format!("{n}.x")))
             .step(
                 "Most PCs since 2016 have it, but switched off. Look in the BIOS for TPM, PTT \
                  (Intel) or fTPM (AMD).",
@@ -712,6 +720,8 @@ fn encryption(f: &Facts) -> Judged {
     };
     found(
         Finding::new("encryption", AREA, severity, title, detail)
+            .evidence("Drive", system_drive())
+            .evidence("BitLocker", if *state == Encryption::Off { "Off" } else { "Suspended" })
             .step(
                 "Switch it on, and keep the recovery key somewhere else than on this PC. Without \
                  it, nobody can help you if Windows ever asks for it.",
@@ -735,6 +745,13 @@ fn uac(f: &Facts) -> Judged {
             "Windows normally asks before a program changes something for everybody. That is \
              switched off, so malware gets full control without you noticing.",
         )
+        .evidence(
+            READ_FROM,
+            format!(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System, {}: 0",
+                if f.doors.uac { "ConsentPromptBehaviorAdmin" } else { "EnableLUA" }
+            ),
+        )
         .step("Open Start, enter \"UAC\", and move the slider to the second position from the top.")
         .fix(Fix::search("windows 11 turn on user account control")),
     )
@@ -754,6 +771,14 @@ fn memory_integrity(f: &Facts) -> Judged {
             "It keeps faulty and malicious drivers from changing the heart of Windows. It can cost \
              a few percent of speed in games, so some people leave it off on purpose.",
         )
+        .evidence("Memory integrity", if on { "On" } else { "Off" })
+        .evidence(
+            "Blocking dangerous drivers",
+            match f.doors.blocks_bad_drivers {
+                Some(false) => "Off",
+                _ => "On",
+            },
+        )
         .step("Switch it on under Core isolation. Windows says if a driver stands in the way.")
         .fix(security("devicesecurity")),
     )
@@ -771,6 +796,7 @@ fn smart_screen(f: &Facts) -> Judged {
             "Windows no longer warns about unknown programs",
             "SmartScreen is off. It stops many fake programs before they run for the first time.",
         )
+        .evidence(READ_FROM, r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer")
         .step("Switch on \"Check apps and files\".")
         .fix(security("appbrowser")),
     )
@@ -793,6 +819,7 @@ fn remote_desktop(f: &Facts) -> Judged {
                 "Remote Desktop is on. Whoever knows a user name and password of this PC can sign \
                  in from another one.",
             )
+            .evidence("Remote Desktop", "On, for those who can sign in")
             .step("If you do not use it, switch it off.")
             .step("If you do, use a long password, and never open port 3389 in your router.")
             .fix(Fix::settings("remotedesktop")),
@@ -807,6 +834,8 @@ fn remote_desktop(f: &Facts) -> Judged {
             "It shows the sign-in page before it asks who is there. Attackers have used that to get \
              in without a password.",
         )
+        .evidence("Remote Desktop", "On")
+        .evidence("Network Level Authentication", "Off")
         .step("Switch it off, or switch on \"Require devices to use Network Level Authentication\".")
         .fix(Fix::settings("remotedesktop"))
         .fix(Fix::Open(Page::Tool(Tool::RemoteSettings))),
@@ -823,16 +852,28 @@ fn remote_programs(f: &Facts) -> Judged {
         return fine("None of the common ones is installed");
     }
     let severity = if names.len() > 1 { Severity::Warning } else { Severity::Tip };
+    let mut out = Finding::new(
+        "remote-control",
+        AREA,
+        severity,
+        format!("{} can let somebody else use this PC", join(&names)),
+        "That is fine if you installed it for yourself or your helpdesk. If somebody on the phone \
+         asked you to, it was a swindler.",
+    );
+    for p in f.programs.iter().filter(|p| remote_control(&p.name).is_some()).take(5) {
+        out = out.evidence(
+            &p.name,
+            match p.installed {
+                0 => "Installed".into(),
+                at => format!("Installed on {}", plain_date(at)),
+            },
+        );
+    }
+    for s in f.services.iter().flatten().filter(|s| remote_control(&s.display).is_some()).take(5) {
+        out = out.evidence(&s.display, if s.running { "Runs right now" } else { "Does not run" });
+    }
     found(
-        Finding::new(
-            "remote-control",
-            AREA,
-            severity,
-            format!("{} can let somebody else use this PC", join(&names)),
-            "That is fine if you installed it for yourself or your helpdesk. If somebody on the \
-             phone asked you to, it was a swindler.",
-        )
-        .step("If you do not need it, uninstall it.")
+        out.step("If you do not need it, uninstall it.")
         .step(
             "If somebody on the phone made you install it: disconnect the PC from the internet, \
              uninstall it, and call your bank on the number of your card. Change your passwords \
@@ -855,6 +896,7 @@ fn file_sharing(f: &Facts) -> Judged {
             "SMB 1 is from the 1980s. The WannaCry worm used a hole in it to spread. Only very old \
              network drives and printers still need it.",
         )
+        .evidence("SMB 1", "Installed")
         .step("Open Windows features and remove the tick at \"SMB 1.0/CIFS File Sharing Support\".")
         .fix(Fix::Open(Page::Tool(Tool::WindowsFeatures))),
     )
@@ -873,6 +915,7 @@ fn sign_in(f: &Facts) -> Judged {
             "Windows signs in by itself. For that, your password is stored in the registry as \
              plain text.",
         )
+        .evidence(READ_FROM, r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon")
         .step(
             "Use Autologon from Microsoft's Sysinternals instead, which encrypts it, or sign in \
              with a PIN.",

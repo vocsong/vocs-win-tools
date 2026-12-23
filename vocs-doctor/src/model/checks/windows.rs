@@ -1,6 +1,6 @@
 //! Windows itself: whether it still gets updates, whether they arrive, and its safety nets.
 
-use super::{Check, Judged, check, day, fine, found, known, moment, times};
+use super::{Check, Judged, READ_FROM, check, day, fine, found, known, moment, times};
 use crate::model::facts::Facts;
 use crate::model::finding::{Area, Finding, Outcome, Severity, join, join_some};
 use crate::model::fix::{Action, Fix, Page, Tool};
@@ -101,6 +101,7 @@ fn updates(f: &Facts) -> Judged {
                 format!("Updates are paused until {}", day(*until)),
                 "Until then Windows does not close any holes.",
             )
+            .evidence("Paused until", date(*until))
             .step("Resume them as soon as the reason for the pause is gone.")
             .fix(Fix::settings("windowsupdate")),
         ),
@@ -193,7 +194,10 @@ fn failed_updates(f: &Facts) -> Judged {
         }
         out = out.fix(Fix::settings("windowsupdate"));
     } else {
-        out = out.fix(Fix::Open(Page::Web("ms-windows-store://downloadsandupdates".into())));
+        out = out
+            .step("Open the downloads in the Microsoft Store, and update them there.")
+            .step("If one still fails, uninstall it and install it again.")
+            .fix(Fix::Open(Page::Web("ms-windows-store://downloadsandupdates".into())));
     }
     found(out)
 }
@@ -211,8 +215,10 @@ fn restart(f: &Facts) -> Judged {
             AREA,
             Severity::Tip,
             "Windows wants to be restarted",
-            format!("{reasons}. Until then the old files stay in use."),
+            "Something was changed that is only finished then. Until that, the old files stay in \
+             use.",
         )
+        .evidence("Why", reasons)
         .step("Save your work and restart Windows.")
         .fix(Fix::settings("windowsupdate")),
     )
@@ -249,6 +255,7 @@ fn activation(f: &Facts) -> Judged {
                 "Windows is not activated",
                 "It works and gets updates, but its look cannot be changed.",
             )
+            .evidence(READ_FROM, "slmgr.vbs /xpr")
             .step("After replacing the motherboard, use the troubleshooter on that page.")
             .fix(Fix::settings("activation")),
         ),
@@ -289,6 +296,7 @@ fn restore_points(f: &Facts) -> Judged {
             "With them, a bad driver or update can be undone in a few minutes. They take a few \
              gigabytes.",
         )
+        .evidence("System protection", "Off")
         .step("Choose the drive with Windows, then Configure, and turn on system protection.")
         .fix(Fix::Open(Page::Tool(Tool::SystemProtection))),
     )
@@ -305,6 +313,10 @@ fn dumps(f: &Facts) -> Judged {
             Severity::Tip,
             "Windows keeps no record of blue screens",
             "If one happens, nobody can find out which driver it was.",
+        )
+        .evidence(
+            READ_FROM,
+            r"HKLM\SYSTEM\CurrentControlSet\Control\CrashControl, CrashDumpEnabled: 0",
         )
         .step(
             "Open the advanced system settings. Under Startup and Recovery, choose \"Automatic \
@@ -408,8 +420,8 @@ mod tests {
             f
         };
         assert_eq!(
-            one(&upkeep(|u| u.restart = vec!["an update is waiting"]), "restart").detail,
-            "An update is waiting. Until then the old files stay in use."
+            one(&upkeep(|u| u.restart = vec!["an update is waiting"]), "restart").evidence[0].value,
+            "An update is waiting"
         );
         assert_eq!(
             one(&upkeep(|u| u.restore_points = false), "restore-points").severity,

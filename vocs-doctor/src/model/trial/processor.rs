@@ -276,7 +276,7 @@ impl State for Processor {
         let wrong: u64 = self.threads.iter().map(|t| t.wrong).sum();
         if wrong == 0 {
             if !complete && self.seconds < 30.0 {
-                return Verdict::Good("Stopped before it could say anything.".into());
+                return super::too_early();
             }
             return Verdict::Good(format!(
                 "All {} sums were right in {}. A worn processor often fails only now and then, so a \
@@ -371,6 +371,7 @@ mod tests {
         // One thread of the processor flips a bit in every result.
         let bad = test(&|thread, result| if thread == 1 { result ^ 4 } else { result });
         let Verdict::Bad(found) = bad.judge(true) else { panic!("{bad:?}") };
+        found.iter().for_each(Finding::assert_complete);
         let core = bad.threads[1].core;
         assert_eq!(found[0].evidence[0].value, format!("core {core}"));
         assert_eq!(bad.threads.iter().filter(|t| t.wrong > 0).count(), 1);
@@ -384,7 +385,7 @@ mod tests {
                 Processor { name: name.into(), threads: vec![thread], ..Processor::default() };
             match state.judge(true) {
                 Verdict::Bad(found) => found[0].steps.join(" "),
-                Verdict::Good(text) => panic!("{text}"),
+                other => panic!("{other:?}"),
             }
         };
         assert!(of("Intel(R) Core(TM) i7-14700K").contains("Intel extended the warranty"));

@@ -101,6 +101,9 @@ fn found(finding: Finding) -> Judged {
     Ok(Outcome::Found(vec![finding]))
 }
 
+/// The label for where a setting stands, so that somebody can see it for themselves.
+const READ_FROM: &str = "Read from";
+
 /// `never`, `once`, `twice`, `5 times`
 fn times(n: usize) -> String {
     match n {
@@ -124,11 +127,14 @@ mod testing {
     use super::*;
 
     /// The outcome of one check for a made-up PC.
+    #[track_caller]
     pub fn outcome(facts: &Facts, id: &str) -> Outcome {
         let check = all().find(|c| c.id == id).unwrap_or_else(|| panic!("no check is called {id}"));
-        match (check.judge)(facts) {
-            Ok(outcome) | Err(outcome) => outcome,
+        let (Ok(outcome) | Err(outcome)) = (check.judge)(facts);
+        if let Outcome::Found(found) = &outcome {
+            found.iter().for_each(Finding::assert_complete);
         }
+        outcome
     }
 
     /// The only finding of a check.

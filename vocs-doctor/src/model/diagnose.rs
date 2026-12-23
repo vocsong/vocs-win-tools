@@ -10,7 +10,7 @@ use super::format::plural;
 use super::happenings::{Happening, Part, Trouble, What, of_windows};
 use super::known::{self, INTEL_FIX, INTEL_LATEST, Kind};
 use crate::sys::dump::{Dump, Module};
-use crate::sys::{DAY, LocalTime, Missing};
+use crate::sys::{DAY, LocalTime, Missing, system_drive};
 use std::collections::{HashMap, HashSet};
 
 /// Who was at work when Windows stopped.
@@ -125,6 +125,9 @@ fn day(at: i64) -> String {
 /// Everybody the clues speak against, the strongest case first.
 pub fn suspects(f: &Facts, screens: &[Screen]) -> Vec<Suspect> {
     let mut out = drivers(f, screens);
+    if out.is_empty() {
+        out.extend(newcomer(f, screens));
+    }
     out.push(memory_or_processor(f, screens, &out));
     out.push(graphics(f, screens));
     out.push(drives(f, screens));
@@ -189,6 +192,53 @@ fn drivers(f: &Facts, screens: &[Screen]) -> Vec<Suspect> {
         .collect();
     out.sort_by_key(|s| (std::cmp::Reverse(s.points), s.who.clone()));
     out
+}
+
+/// A driver that was new when it began, for as long as no dump names one.
+fn newcomer(f: &Facts, screens: &[Screen]) -> Option<Suspect> {
+    let first = screens.first()?.at;
+    // There has to be a good time to compare with, or everything was new. That is what it looks
+    // like after Windows was installed.
+    let oldest = f.happenings.iter().flatten().next()?.at;
+    if screens.len() < 2 || oldest > first - 14 * DAY {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let mut last = 0;
+    for h in f.happenings.iter().flatten().filter(|h| h.at > first - 3 * DAY && h.at <= first) {
+        let name = match &h.what {
+            _ if h.is_routine() => continue,
+            What::DriverInstalled { name, .. } => name,
+            What::DriverAdded { name, file } if !of_windows(file) => name,
+            _ => continue,
+        };
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+        last = h.at;
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some(Suspect {
+        who: "a driver that was new then".into(),
+        points: 4,
+        clues: vec![format!(
+            "There had been none for two weeks or more. On {} a driver was installed ({}), and on \
+             {} came the first one.",
+            day(last),
+            join_some(&names, 3),
+            day(first)
+        )],
+        steps: vec![
+            "Go back to the driver from before: open Device Manager, right-click the device, and \
+             choose Properties, Driver, Roll Back Driver."
+                .into(),
+            "If that is not offered, install the newest driver from the website of the maker."
+                .into(),
+        ],
+        fixes: vec![Fix::Open(Page::Tool(Tool::DeviceManager))],
+    })
 }
 
 fn memory_or_processor(f: &Facts, screens: &[Screen], drivers: &[Suspect]) -> Suspect {
@@ -343,11 +393,16 @@ fn drives(f: &Facts, screens: &[Screen]) -> Suspect {
         s.points += codes as u32 * 3;
         s.clues.push(format!("In {codes} of them, Windows could not read from its drive."));
     }
-    let bad =
-        f.count(30, |w| matches!(w, What::Drive { trouble, .. } if *trouble != Trouble::Vanished));
+    let own = f.drive_of(&system_drive()).map(|d| d.index);
+    let bad = f.count(30, |w| match w {
+        What::Drive { trouble: Trouble::Vanished, .. } => false,
+        // Trouble with another drive does not stop Windows.
+        What::Drive { drive, .. } => drive.is_none() || own.is_none() || *drive == own,
+        _ => false,
+    });
     if bad > 0 {
         s.points += 2 + (bad as u32).min(3);
-        s.clues.push(format!("Windows noted {} with a drive.", plural(bad, "problem", "problems")));
+        s.clues.push(format!("Windows noted {} with it.", plural(bad, "problem", "problems")));
     }
     s.steps = vec![
         "Back up what matters to you before anything else.".into(),
@@ -429,6 +484,10 @@ pub fn blue_screens(f: &Facts) -> Option<Finding> {
         out.clues.clone_from(&top.clues);
         out.steps.clone_from(&top.steps);
         out.fixes.clone_from(&top.fixes);
+    } else {
+        out = out
+            .step("Install the updates of Windows, and the newest driver of the graphics card.")
+            .step("If another one follows, check again. Several of them have more in common.");
     }
     if f.dumps == Err(Missing::NeedsAdmin) {
         out.steps.insert(
@@ -448,6 +507,16 @@ pub fn blue_screens(f: &Facts) -> Option<Finding> {
         out = out.evidence("Shortly before the first", before);
     }
     Some(out)
+}
+
+#[cfg(test)]
+impl Finding {
+    /// For tests of what `blue_screens` says.
+    #[track_caller]
+    fn complete(self) -> Self {
+        self.assert_complete();
+        self
+    }
 }
 
 /// What was new in the three days before trouble began.
@@ -526,7 +595,7 @@ mod tests {
 
     #[test]
     fn many_codes_and_strange_crashes_point_to_the_hardware() {
-        let found = blue_screens(&shaky()).unwrap();
+        let found = blue_screens(&shaky()).unwrap().complete();
         assert_eq!(found.severity, Severity::Serious);
         assert!(found.title.starts_with("5 blue screens since "), "{}", found.title);
         assert!(found.detail.starts_with("The clues point to the memory or the processor."));
@@ -551,7 +620,7 @@ mod tests {
     fn without_the_fix_the_bios_comes_first() {
         let mut f = shaky();
         f.machine.cpu.microcode = Some(0x11D);
-        let found = blue_screens(&f).unwrap();
+        let found = blue_screens(&f).unwrap().complete();
         assert!(found.clues.join("\n").contains("is not installed"));
         assert!(found.steps.iter().any(|s| s.contains("newest BIOS for the Contoso B760 PRO")));
         assert!(matches!(microcode(&f), Microcode::Missing));
@@ -594,7 +663,7 @@ mod tests {
         let kernel = module("ntoskrnl.exe", 0).file().to_lowercase();
         f.files.0.insert(real, f.files.0[r"c:\windows\system32\drivers\nvlddmkm.sys"].clone());
         f.files.0.insert(kernel, signed("Microsoft Windows"));
-        let found = blue_screens(&f).unwrap();
+        let found = blue_screens(&f).unwrap().complete();
         assert!(
             found.detail.contains("the driver nvlddmkm.sys from NVIDIA Corporation"),
             "{}",
@@ -608,7 +677,7 @@ mod tests {
             11,
             What::DriverInstalled { name: "NVIDIA, version 32.0.16".into(), device: String::new() },
         );
-        let found = blue_screens(&f).unwrap();
+        let found = blue_screens(&f).unwrap().complete();
         assert!(
             found.clues.iter().any(|c| c.contains("right before the first one")),
             "{:?}",
@@ -618,13 +687,61 @@ mod tests {
         assert!(before.label.contains("before") && before.value.contains("NVIDIA"), "{before:?}");
     }
 
+    /// Drivers of two days before the first blue screen, and a log that begins so many days ago.
+    fn renewed(oldest: i64) -> Facts {
+        let new = |name: &str| What::DriverInstalled { name: name.into(), device: String::new() };
+        let mut f = healthy()
+            .happened(oldest, What::Started)
+            .happened(12, new("Contoso Networks, version 7"))
+            .happened(12, new("Contoso Networks, version 7"));
+        f.dumps = Err(Missing::NeedsAdmin);
+        for (days, code) in [(10, 0xD1), (8, 0x139), (5, 0xD1), (2, 0x133)] {
+            f = f.happened(days, screen(code));
+        }
+        f
+    }
+
+    #[test]
+    fn what_was_new_when_it_began_is_suspected_before_the_dumps_are_read() {
+        let found = blue_screens(&renewed(40)).unwrap().complete();
+        assert!(found.detail.starts_with("It could be a driver that was new then."), "{found:?}");
+        assert!(found.detail.contains("possible: the memory or the processor"), "{found:?}");
+        assert_eq!(found.clues.len(), 1);
+        assert!(found.clues[0].contains("(Contoso Networks, version 7)"), "once");
+        assert_eq!(found.fixes[0], Fix::AsAdmin, "that still tells the most");
+        // Right after Windows was installed, every driver is new.
+        let fresh = blue_screens(&renewed(20)).unwrap().complete();
+        assert!(!fresh.detail.contains("new then"), "{}", fresh.detail);
+        // A dump that names a driver knows better.
+        let mut f = driven();
+        f = f.happened(40, What::Started).happened(
+            10,
+            What::DriverInstalled { name: "Other, version 1".into(), device: String::new() },
+        );
+        assert!(!blue_screens(&f).unwrap().complete().detail.contains("new then"));
+    }
+
+    #[test]
+    fn only_the_drive_windows_is_on_can_stop_it() {
+        let with = |number| {
+            let bad = What::Drive { drive: number, trouble: Trouble::BadBlock };
+            let mut f = healthy().happened(3, screen(0xD1)).happened(2, bad.clone());
+            f.drives[0].letters = system_drive();
+            blue_screens(&f.happened(1, bad)).unwrap().complete().detail
+        };
+        assert!(with(Some(0)).contains("the drive Windows is on"));
+        assert!(with(None).contains("the drive Windows is on"), "could be any of them");
+        assert!(!with(Some(1)).contains("the drive Windows is on"));
+    }
+
     #[test]
     fn one_alone_is_no_reason_to_worry() {
-        let found = blue_screens(&healthy().happened(20, screen(0xD1))).unwrap();
+        let found = blue_screens(&healthy().happened(20, screen(0xD1))).unwrap().complete();
         assert_eq!(found.severity, Severity::Warning);
         assert!(found.title.starts_with("A blue screen on "));
         assert!(found.detail.starts_with("One alone"), "{}", found.detail);
-        assert!(found.clues.is_empty() && found.steps.is_empty());
+        assert!(found.clues.is_empty());
+        assert_eq!(found.steps.len(), 2, "but there is always something to do");
         assert_eq!(blue_screens(&healthy()), None);
     }
 
@@ -636,18 +753,21 @@ mod tests {
         }
         f.machine.cpu.name = "Intel(R) Core(TM) i7-14700K".into();
         f.machine.cpu.microcode = Some(0x12F);
-        assert!(blue_screens(&f).unwrap().clues.is_empty(), "both are true for PCs that run well");
+        assert!(
+            blue_screens(&f).unwrap().complete().clues.is_empty(),
+            "both are true for PCs that run well"
+        );
     }
 
     #[test]
     fn three_in_a_week_are_critical() {
         let f = healthy().happened(1, screen(1)).happened(2, screen(1)).happened(3, screen(1));
-        assert_eq!(blue_screens(&f).unwrap().severity, Severity::Critical);
+        assert_eq!(blue_screens(&f).unwrap().complete().severity, Severity::Critical);
     }
 
     #[test]
     fn graphics_drives_and_power_have_their_own_codes() {
-        let top = |f: Facts| blue_screens(&f).unwrap().detail;
+        let top = |f: Facts| blue_screens(&f).unwrap().complete().detail;
         let twice = |code| healthy().happened(5, screen(code)).happened(9, screen(code));
         assert!(top(twice(0x116)).contains("the graphics card or its driver"));
         assert!(top(twice(0x7A)).contains("the drive Windows is on"));

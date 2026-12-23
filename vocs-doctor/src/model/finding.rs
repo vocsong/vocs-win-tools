@@ -144,6 +144,21 @@ impl Finding {
     pub fn is_problem(&self) -> bool {
         self.severity > Severity::Tip
     }
+
+    /// Every finding says what it means, what it rests on, and what to do about it. Tests call this
+    /// for each one they come across.
+    #[cfg(test)]
+    #[track_caller]
+    pub fn assert_complete(&self) {
+        let Self { id, title, detail, evidence, clues, steps, .. } = self;
+        assert!(!title.is_empty() && !title.ends_with('.'), "{id}: {title:?} is no title");
+        assert!(detail.ends_with('.'), "{id}: {detail:?} is no sentence");
+        assert!(!evidence.is_empty() || !clues.is_empty(), "{id} rests on nothing");
+        assert!(evidence.iter().all(|e| !e.value.trim().is_empty()), "{id}: {evidence:?}");
+        assert!(!steps.is_empty(), "{id} does not say what to do");
+        let sentence = |text: &String| text.ends_with(['.', '?', ')']);
+        assert!(clues.iter().chain(steps).all(sentence), "{id}: {clues:?} {steps:?}");
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

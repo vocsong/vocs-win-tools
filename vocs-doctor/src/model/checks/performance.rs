@@ -1,6 +1,6 @@
 //! What keeps this PC from being as fast as it could be.
 
-use super::{Check, Judged, check, fine, found, known, times};
+use super::{Check, Judged, READ_FROM, check, fine, found, known, moment, times};
 use crate::model::diagnose;
 use crate::model::facts::Facts;
 use crate::model::finding::{Area, Finding, Outcome, Severity, join, join_some};
@@ -211,6 +211,12 @@ fn throttling(f: &Facts) -> Judged {
         },
         "The firmware lowers the speed when the PC gets too hot or takes too much power.",
     );
+    if let Some(limit) = now {
+        out = out.evidence("Allowed right now", format!("{limit:.0}% of the full speed"));
+    }
+    if let Some(last) = f.lately(7).rev().find(|h| h.what == What::Throttled) {
+        out = out.evidence("Last time", moment(last.at));
+    }
     if f.machine.laptop {
         out = out.step("Use the charger that came with it. A weaker one causes this.");
     }
@@ -279,7 +285,9 @@ fn system_drive_kind(f: &Facts) -> Judged {
 
 fn trim(f: &Facts) -> Judged {
     let upkeep = known(&f.upkeep)?;
-    if !f.drives.iter().any(|d| d.solid_state == Some(true)) {
+    let drives: Vec<String> =
+        f.drives.iter().filter(|d| d.solid_state == Some(true)).map(|d| d.title()).collect();
+    if drives.is_empty() {
         return fine("There are none");
     }
     if upkeep.trim {
@@ -293,6 +301,11 @@ fn trim(f: &Facts) -> Judged {
             "Solid state drives get slower over time",
             "Windows does not tell them which blocks are free, as TRIM is switched off. So they \
              copy old data around for nothing.",
+        )
+        .evidence("Drives", join(&drives))
+        .evidence(
+            READ_FROM,
+            r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem, DisableDeleteNotification: 1",
         )
         .step("Switch TRIM on.")
         .fix(Fix::Do(Action::Trim(true))),
@@ -324,6 +337,8 @@ fn lanes(f: &Facts) -> Judged {
                 "It could move much more data than it does. Often it is in the wrong slot, or does \
                  not sit in it properly.",
             )
+            .evidence("Lanes in use", format!("{} of {}", link.lanes, link.most_lanes))
+            .evidence("Where", if d.location.is_empty() { &d.id } else { &d.location })
             .step(if card {
                 "Put the card into the slot closest to the processor, and push it in until it \
                  clicks."
@@ -470,6 +485,7 @@ fn uptime(f: &Facts) -> Judged {
         format!("Windows has not been restarted for {days} days"),
         "Over time programs keep memory they no longer need, and updates wait to be finished.",
     )
+    .evidence("Last start", moment(f.machine.booted))
     .step("Restart Windows once.");
     if f.power.as_ref().is_ok_and(|p| p.fast_startup) {
         out = out.step(

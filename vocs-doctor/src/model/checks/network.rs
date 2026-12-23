@@ -87,6 +87,9 @@ fn connection(f: &Facts) -> Judged {
     for a in hardware.iter().take(5) {
         out = out.evidence(&a.name, if a.up { "Connected" } else { "Not connected" });
     }
+    if hardware.is_empty() {
+        out = out.evidence("Network cards", "None in use");
+    }
     out = match () {
         () if main.is_some() => out
             .step("Switch the router off, wait half a minute, and switch it on again.")
@@ -221,6 +224,7 @@ fn name_servers(f: &Facts) -> Judged {
                 "Nobody looks up websites for this PC",
                 "It knows no name server, so it finds no website, even if the connection works.",
             )
+            .evidence(&main.name, "Has no DNS server")
             .step("Let the router set the DNS server, or enter one yourself, such as 1.1.1.1.")
             .fix(Fix::settings("network-status")),
         );
@@ -247,6 +251,7 @@ fn lookups(f: &Facts) -> Judged {
             format!("The name server did not answer {} in a week", times(count)),
             "Websites then open late or not at all, though the connection is there.",
         )
+        .evidence("Last time", last_time(f, &What::NameNotFound))
         .step("Test the connection. It shows how fast each name server answers.")
         .step("If yours is slow, use another one, such as 1.1.1.1 or 9.9.9.9.")
         .fix(Fix::Try(Trial::Connection))
@@ -289,6 +294,10 @@ fn ports(f: &Facts) -> Judged {
     )
 }
 
+fn last_time(f: &Facts, wanted: &What) -> String {
+    f.lately(30).rev().find(|h| h.what == *wanted).map(|h| moment(h.at)).unwrap_or_default()
+}
+
 fn address(f: &Facts) -> Judged {
     known(&f.happenings)?;
     let count = f.count(14, |w| *w == What::AddressTaken);
@@ -303,6 +312,7 @@ fn address(f: &Facts) -> Judged {
             format!("Another device had the same address as this PC {}", times(count)),
             "Both lose the connection now and then, as nobody knows who is meant.",
         )
+        .evidence("Last time", last_time(f, &What::AddressTaken))
         .step("Let the router choose the address of this PC, and of the other device.")
         .step("Restart the router.")
         .fix(Fix::settings("network-status")),

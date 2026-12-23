@@ -2,6 +2,7 @@
 
 use super::registry::{self, MACHINE};
 use super::{Got, Handle, Wide, from_wide};
+use std::marker::PhantomData;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
@@ -13,9 +14,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::{
-    BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION, BatteryInformation,
-    IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_TAG, PowerGetActiveScheme,
-    PowerReadACValueIndex, PowerReadFriendlyName,
+    BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION, BatteryInformation, ES_CONTINUOUS,
+    ES_SYSTEM_REQUIRED, IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_TAG,
+    PowerGetActiveScheme, PowerReadACValueIndex, PowerReadFriendlyName, SetThreadExecutionState,
 };
 use windows::core::GUID;
 
@@ -46,6 +47,25 @@ pub struct Power {
     pub batteries: Vec<Battery>,
     /// Shutting down only puts Windows to sleep, to start faster.
     pub fast_startup: bool,
+}
+
+/// Keeps the PC from going to sleep while this lives. The screen may still go dark.
+pub struct Awake {
+    /// Windows remembers it for the thread, so it has to end on the same one.
+    _here: PhantomData<*const ()>,
+}
+
+impl Awake {
+    pub fn keep() -> Self {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        Self { _here: PhantomData }
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
 }
 
 pub fn read() -> Got<Power> {

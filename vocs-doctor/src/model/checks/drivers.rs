@@ -1,6 +1,6 @@
 //! Devices, their drivers and the BIOS.
 
-use super::{Check, Judged, check, fine, found, known};
+use super::{Check, Judged, READ_FROM, check, fine, found, known};
 use crate::model::facts::Facts;
 use crate::model::finding::{Area, Finding, Severity, join_some};
 use crate::model::fix::{Action, Fix, Page, Tool};
@@ -261,6 +261,7 @@ fn test_mode(f: &Facts) -> Judged {
             "Test mode is on. It is meant for people who write drivers. Malware likes it too, as it \
              can then hide in the heart of Windows.",
         )
+        .evidence(READ_FROM, "bcdedit, at testsigning")
         .step(
             "If you do not need it: open Terminal as administrator, enter bcdedit /set testsigning \
              off, and restart Windows.",

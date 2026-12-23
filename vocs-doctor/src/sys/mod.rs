@@ -16,6 +16,7 @@ pub mod machine;
 pub mod net;
 pub mod nt;
 pub mod pdh;
+pub mod pick;
 pub mod power;
 pub mod programs;
 pub mod registry;

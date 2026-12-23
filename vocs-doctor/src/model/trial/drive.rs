@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Foundation::{ERROR_DISK_FULL, GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_DELETE,
@@ -37,7 +37,10 @@ pub struct DriveTest {
     pub worst_answer: f64,
     /// Pieces that came back different.
     pub wrong: u64,
+    /// Why it could not be tested.
     pub problem: Option<String>,
+    /// How it failed during the test, which a healthy drive never does.
+    pub fault: Option<String>,
     pub finished: bool,
 }
 
@@ -163,7 +166,7 @@ fn measure(path: &Path, size: u64, mut state: DriveTest, watch: Watch<'_, DriveT
             // Stopped.
             Ok(None) => return,
             Err(e) => {
-                state.problem = Some(e);
+                state.failed(if write { "written to" } else { "read from" }, &e);
                 watch(&state);
                 return;
             }
@@ -171,10 +174,19 @@ fn measure(path: &Path, size: u64, mut state: DriveTest, watch: Watch<'_, DriveT
     }
     state.step = "Looking for small pieces".into();
     if let Err(e) = small_pieces(&file, size, &mut state, watch) {
-        state.problem = Some(e);
+        state.failed("read from", &e);
     }
     (state.done, state.finished) = (1.0, true);
     watch(&state);
+}
+
+impl DriveTest {
+    fn failed(&mut self, what: &str, e: &windows::core::Error) {
+        let text = format!("It could not be {what}: {}", message(e.code().0 as u32));
+        // Somebody else filled it up meanwhile. That is no fault of the drive.
+        let full = e.code() == ERROR_DISK_FULL.to_hresult();
+        *(if full { &mut self.problem } else { &mut self.fault }) = Some(text);
+    }
 }
 
 /// Goes through the whole file, and says how fast that was. `None` if somebody stopped it.
@@ -184,7 +196,7 @@ fn stream(
     write: bool,
     state: &mut DriveTest,
     watch: Watch<'_, DriveTest>,
-) -> Result<Option<f64>, String> {
+) -> windows::core::Result<Option<f64>> {
     let pieces = size / PIECE as u64;
     let (next, done, wrong) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let stop = AtomicBool::new(false);
@@ -238,10 +250,7 @@ fn stream(
     if stop.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    result.map_err(|e| {
-        let what = if write { "written to" } else { "read from" };
-        format!("It could not be {what}: {}", message(e.code().0 as u32))
-    })?;
+    result?;
     Ok(Some(size as f64 / took.as_secs_f64().max(0.001)))
 }
 
@@ -250,9 +259,9 @@ fn small_pieces(
     size: u64,
     state: &mut DriveTest,
     watch: Watch<'_, DriveTest>,
-) -> Result<(), String> {
+) -> windows::core::Result<()> {
     const TIME: Duration = Duration::from_secs(2);
-    let event = event().map_err(|e| e.message())?;
+    let event = event()?;
     let mut memory = Aligned::new(SMALL);
     let buffer = memory.bytes(SMALL);
     let mut x = 0x2545_F491_4F6C_DD1Du64;
@@ -265,7 +274,7 @@ fn small_pieces(
         x ^= x << 17;
         let at = x % (size / SMALL as u64) * SMALL as u64;
         let one = Instant::now();
-        file.transfer(at, buffer, false, &event).map_err(|e| e.message())?;
+        file.transfer(at, buffer, false, &event)?;
         times.push(one.elapsed().as_secs_f64() * 1000.0);
         if told.elapsed() > Duration::from_millis(100) {
             told = Instant::now();
@@ -309,11 +318,27 @@ impl State for DriveTest {
                 .step("Replace the drive if the memory is fine."),
             ]);
         }
+        if let Some(fault) = &self.fault {
+            return Verdict::Bad(vec![
+                Finding::new(
+                    "drive-test",
+                    Area::Storage,
+                    Severity::Serious,
+                    format!("The drive {name} failed during the test"),
+                    "Unless somebody unplugged it, that should never happen. Some of what is on it \
+                     may not be readable any more.",
+                )
+                .evidence("What happened", fault)
+                .step("Copy what matters to you to another drive now.")
+                .step("Try another cable or slot, and test it again.")
+                .step("Replace the drive if it fails again."),
+            ]);
+        }
         if let Some(problem) = &self.problem {
-            return Verdict::Good(problem.clone());
+            return Verdict::Unknown(problem.clone());
         }
         if !self.finished {
-            return Verdict::Good("Stopped before it could say anything.".into());
+            return super::too_early();
         }
         // Far below what even the cheapest of their kind do.
         let (least, slowest) = match (self.bus.as_str(), self.solid_state) {
@@ -405,7 +430,24 @@ mod tests {
             last = s.clone();
             true
         });
-        assert!(last.problem.unwrap().starts_with("No file could be made"));
+        assert!(last.problem.as_ref().unwrap().starts_with("No file could be made"));
+        assert!(matches!(last.judge(true), Verdict::Unknown(_)), "says nothing about the drive");
+    }
+
+    #[test]
+    fn a_drive_that_fails_is_not_a_drive_that_cannot_be_tested() {
+        let after = |code: u32| {
+            let mut test = DriveTest { finished: false, ..good() };
+            let e = windows::Win32::Foundation::WIN32_ERROR(code).to_hresult().into();
+            test.failed("read from", &e);
+            test.judge(true)
+        };
+        // Data error (cyclic redundancy check).
+        let Verdict::Bad(found) = after(23) else { panic!() };
+        found.iter().for_each(Finding::assert_complete);
+        assert_eq!((found[0].severity, found.len()), (Severity::Serious, 1));
+        assert!(found[0].evidence[0].value.starts_with("It could not be read from: "));
+        assert!(matches!(after(112), Verdict::Unknown(_)), "it is only full");
     }
 
     #[test]
@@ -423,12 +465,14 @@ mod tests {
         assert!(matches!(good().judge(true), Verdict::Good(t) if t.ends_with("as it should be.")));
         let slow = DriveTest { read: 90e6, ..good() };
         let Verdict::Bad(found) = slow.judge(true) else { panic!() };
+        found.iter().for_each(Finding::assert_complete);
         assert_eq!(found[0].severity, Severity::Warning);
         // The same is fine for a hard disk.
         let disk = DriveTest { bus: "SATA".into(), solid_state: Some(false), answer: 9.0, ..slow };
         assert!(matches!(disk.judge(true), Verdict::Good(_)));
         let lying = DriveTest { wrong: 2, ..good() };
         let Verdict::Bad(found) = lying.judge(true) else { panic!() };
+        found.iter().for_each(Finding::assert_complete);
         assert_eq!(found[0].severity, Severity::Critical);
     }
 }

@@ -94,7 +94,9 @@ pub fn describe(f: &Facts) -> Vec<Group> {
         let mut parts = vec![bytes(d.bytes), kind.trim().to_owned()];
         parts.extend(d.health.worn.map(|w| format!("{w}% worn")));
         parts.extend(d.health.hours.map(|n| format!("{} hours", count(n))));
-        parts.extend(Some(format!("firmware {}", d.firmware)).filter(|_| !d.firmware.is_empty()));
+        if !d.firmware.is_empty() {
+            parts.push(format!("firmware {}", d.firmware));
+        }
         drives.push(row(d.title(), parts.join(", ")));
     }
     for v in &f.volumes {

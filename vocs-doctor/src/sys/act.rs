@@ -100,6 +100,20 @@ struct Inner {
 }
 
 impl Watched {
+    /// One that nobody works on, and that has said this already.
+    #[cfg(test)]
+    pub fn saying(lines: &[&str]) -> Self {
+        let watched = Self::default();
+        lines.iter().for_each(|line| watched.say(line, false));
+        watched
+    }
+
+    /// Ends it, as if the work were done.
+    #[cfg(test)]
+    pub fn end(&self, result: Result<String, String>) {
+        *self.0.done.lock().unwrap() = Some(result);
+    }
+
     pub fn lines(&self) -> Vec<String> {
         self.0.lines.lock().unwrap().clone()
     }
@@ -150,6 +164,8 @@ pub fn start(action: Action, wake: impl Fn() + Send + Sync + 'static) -> Watched
     let watched = Watched::default();
     let own = watched.clone();
     std::thread::spawn(move || {
+        // A scan can take hours.
+        let _awake = action.takes_long().then(super::power::Awake::keep);
         let work = std::panic::AssertUnwindSafe(|| {
             if action.needs_admin() && !is_elevated() {
                 through_helper(&action, &own, &wake)

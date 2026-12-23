@@ -210,7 +210,7 @@ pub fn list() -> Vec<Drive> {
     drives
 }
 
-fn letters() -> Vec<String> {
+pub fn letters() -> Vec<String> {
     const FIXED: u32 = 3;
     const REMOVABLE: u32 = 2;
     let mask = unsafe { GetLogicalDrives() };

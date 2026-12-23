@@ -66,6 +66,11 @@ const PATTERNS: [(&str, Pattern); 8] = [
     ("More noise", Pattern::Noise(0xD1B5_4A32_D192_ED03)),
 ];
 
+/// The names of all of them, in the order they are used.
+pub fn patterns() -> [&'static str; 8] {
+    PATTERNS.map(|(name, _)| name)
+}
+
 impl Pattern {
     /// What belongs into the place with this number.
     #[inline(always)]
@@ -254,7 +259,7 @@ impl State for Memory {
 
     fn judge(&self, complete: bool) -> Verdict {
         if self.no_room {
-            return Verdict::Good(
+            return Verdict::Unknown(
                 "There is not enough free memory for a test. Close some programs and try again."
                     .into(),
             );
@@ -262,7 +267,7 @@ impl State for Memory {
         if self.errors == 0 {
             let part = self.bytes as f64 * 100.0 / self.total.max(1) as f64;
             let how = match (complete || self.rounds > 0, self.rounds) {
-                (false, _) => return Verdict::Good("Stopped before it could say anything.".into()),
+                (false, _) => return super::too_early(),
                 (_, n) => plural(n.max(1) as usize, "round", "rounds"),
             };
             return Verdict::Good(format!(
@@ -359,6 +364,7 @@ mod tests {
         let state = test(&|words| words[5000] |= 1 << 40);
         assert!(state.errors > 0 && !state.examples.is_empty());
         let Verdict::Bad(found) = state.judge(true) else { panic!("{state:?}") };
+        found.iter().for_each(Finding::assert_complete);
         assert_eq!(found[0].severity, Severity::Critical);
         assert!(found[0].evidence[1].value.ends_with("1 bit"), "{:?}", found[0].evidence);
     }
@@ -375,16 +381,13 @@ mod tests {
         assert_eq!(room(&m(20 * GB, 35 * GB)), GB, "little can still be promised");
         assert_eq!(room(&m(GB, 10 * GB)), 0);
         assert!(
-            matches!(Memory { no_room: true, ..Memory::default() }.judge(true), Verdict::Good(t) if t.contains("Close some"))
+            matches!(Memory { no_room: true, ..Memory::default() }.judge(true), Verdict::Unknown(t) if t.contains("Close some"))
         );
     }
 
     #[test]
     fn stopping_it_early_says_so() {
         let state = Memory { bytes: GB, total: 32 * GB, ..Memory::default() };
-        assert_eq!(
-            state.judge(false),
-            Verdict::Good("Stopped before it could say anything.".into())
-        );
+        assert_eq!(state.judge(false), super::super::too_early());
     }
 }

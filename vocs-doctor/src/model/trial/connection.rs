@@ -36,27 +36,31 @@ pub struct Connection {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Hop {
     pub address: String,
-    pub sent: u32,
-    /// Milliseconds of each answer.
-    pub times: Vec<f32>,
+    /// Milliseconds until each answer, and nothing where none came.
+    pub knocks: Vec<Option<f32>>,
 }
 
 impl Hop {
+    fn times(&self) -> Vec<f32> {
+        self.knocks.iter().flatten().copied().collect()
+    }
+
     pub fn lost(&self) -> f32 {
-        if self.sent == 0 { 0.0 } else { 1.0 - self.times.len() as f32 / self.sent as f32 }
+        let lost = self.knocks.iter().filter(|k| k.is_none()).count();
+        if lost == 0 { 0.0 } else { lost as f32 / self.knocks.len() as f32 }
     }
 
     pub fn answers(&self) -> bool {
-        !self.times.is_empty()
+        self.knocks.iter().any(Option::is_some)
     }
 
     pub fn typical(&self) -> f32 {
-        middle(&self.times)
+        middle(&self.times())
     }
 
     /// How much the answers differ, which is what makes calls choppy.
     pub fn unrest(&self) -> f32 {
-        let steps: Vec<f32> = self.times.windows(2).map(|w| (w[0] - w[1]).abs()).collect();
+        let steps: Vec<f32> = self.times().windows(2).map(|w| (w[0] - w[1]).abs()).collect();
         if steps.is_empty() { 0.0 } else { steps.iter().sum::<f32>() / steps.len() as f32 }
     }
 }
@@ -77,7 +81,14 @@ pub enum Web {
     Fine(f32),
     /// Somebody else answered in its place.
     Changed,
-    Failed,
+    /// It does not open, and what Windows says about that.
+    Failed(String),
+}
+
+impl Server {
+    pub fn typical(&self) -> f32 {
+        middle(&self.times)
+    }
 }
 
 fn middle(times: &[f32]) -> f32 {
@@ -139,12 +150,14 @@ pub fn run(watch: Watch<'_, Connection>) {
         let mut work = Vec::new();
         if let Some(ip) = router {
             work.push(scope.spawn(move || {
-                knock(ip, &|time| step(&|s| note(s.router.as_mut().expect("there is one"), time)));
+                knock(ip, &|time| {
+                    step(&|s| s.router.as_mut().expect("there is one").knocks.push(time));
+                });
             }));
         }
         for (i, ip) in OUTSIDE.into_iter().enumerate() {
             work.push(scope.spawn(move || {
-                knock(ip, &|time| step(&|s| note(&mut s.internet[i], time)));
+                knock(ip, &|time| step(&|s| s.internet[i].knocks.push(time)));
             }));
         }
         for i in 0..count {
@@ -180,11 +193,6 @@ pub fn run(watch: Watch<'_, Connection>) {
     let mut state = state.into_inner().unwrap();
     (state.done, state.finished) = (1.0, true);
     watch(&state);
-}
-
-fn note(hop: &mut Hop, time: Option<f32>) {
-    hop.sent += 1;
-    hop.times.extend(time);
 }
 
 /// Asks an address for an echo again and again.
@@ -258,29 +266,44 @@ fn ask(server: IpAddr, n: u32) -> Option<f32> {
     is_answer(id, &reply[..size]).then(|| begin.elapsed().as_secs_f32() * 1000.0)
 }
 
-/// The page that Windows itself uses to find out whether there is internet.
+/// Opens the page that Windows itself uses to find out whether there is internet.
 fn visit() -> Web {
-    const HOST: &str = "www.msftconnecttest.com";
-    let begin = Instant::now();
-    let read = || {
-        let address = (HOST, 80).to_socket_addrs().ok()?.next()?;
-        let wait = Duration::from_secs(4);
-        let mut stream = TcpStream::connect_timeout(&address, wait).ok()?;
-        stream.set_read_timeout(Some(wait)).ok()?;
-        let ask =
-            format!("GET /connecttest.txt HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
-        stream.write_all(ask.as_bytes()).ok()?;
-        let mut page = Vec::new();
-        stream.take(20_000).read_to_end(&mut page).ok()?;
-        Some(String::from_utf8_lossy(&page).into_owned())
-    };
-    match read() {
-        Some(page) if page.contains("Microsoft Connect Test") => {
-            Web::Fine(begin.elapsed().as_secs_f32() * 1000.0)
+    let mut why = String::new();
+    for attempt in 0..3 {
+        // Once can be chance.
+        std::thread::sleep(Duration::from_millis(400) * attempt);
+        let begin = Instant::now();
+        match open_page("www.msftconnecttest.com", "/connecttest.txt") {
+            Ok(page) if page.contains("Microsoft Connect Test") => {
+                return Web::Fine(begin.elapsed().as_secs_f32() * 1000.0);
+            }
+            Ok(_) => return Web::Changed,
+            Err(e) => why = e.to_string(),
         }
-        Some(_) => Web::Changed,
-        None => Web::Failed,
     }
+    Web::Failed(why)
+}
+
+fn open_page(host: &str, path: &str) -> std::io::Result<String> {
+    const WAIT: Duration = Duration::from_secs(3);
+    let mut last = std::io::Error::other("It has no address.");
+    // A browser tries all of them too.
+    for address in (host, 80).to_socket_addrs()?.take(3) {
+        let mut stream = match TcpStream::connect_timeout(&address, WAIT) {
+            Ok(stream) => stream,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        stream.set_read_timeout(Some(WAIT))?;
+        let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(ask.as_bytes())?;
+        let mut page = Vec::new();
+        stream.take(20_000).read_to_end(&mut page)?;
+        return Ok(String::from_utf8_lossy(&page).into_owned());
+    }
+    Err(last)
 }
 
 /// How many seconds the clock of this PC is ahead of a time server.
@@ -315,7 +338,7 @@ fn ahead(reply: &[u8], sent: f64, received: f64) -> Option<f64> {
 impl Connection {
     /// The better of the two places outside. Some networks block one of them.
     pub fn outside(&self) -> Option<&Hop> {
-        self.internet.iter().filter(|h| h.sent > 0).min_by(|a, b| {
+        self.internet.iter().filter(|h| !h.knocks.is_empty()).min_by(|a, b| {
             a.lost().total_cmp(&b.lost()).then_with(|| a.typical().total_cmp(&b.typical()))
         })
     }
@@ -328,7 +351,7 @@ impl State for Connection {
 
     fn judge(&self, _complete: bool) -> Verdict {
         if !self.finished {
-            return Verdict::Good("Stopped before it could say anything.".into());
+            return super::too_early();
         }
         let web = matches!(self.web, Some(Web::Fine(_)));
         let finding = |id: &str, severity, title: String, detail: &str| {
@@ -343,6 +366,7 @@ impl State for Connection {
                     "This PC knows no way to the internet".into(),
                     "There is no router it could send anything to.",
                 )
+                .evidence("Router", "None known")
                 .step("Check the cable, or that Wi-Fi is on and connected.")
                 .fix(Fix::settings("network-status")),
             ]);
@@ -385,16 +409,21 @@ impl State for Connection {
                 .step("Restart the router.")
                 .step("If it stays, call your provider and tell them these numbers."),
             ),
-            Some(h) if !h.answers() && !web => out.push(
-                finding(
+            Some(h) if !h.answers() && !web => {
+                let mut f = finding(
                     "test-internet",
                     Severity::Serious,
                     "Nothing behind your router answers".into(),
                     "This PC and your home network work. The connection of the router does not.",
-                )
-                .step("Restart the router and wait until its lights are steady.")
-                .step("If that does not help, see whether your provider reports trouble."),
-            ),
+                );
+                for h in &self.internet {
+                    f = f.evidence(&h.address, "Does not answer");
+                }
+                out.push(
+                    f.step("Restart the router and wait until its lights are steady.")
+                        .step("If that does not help, see whether your provider reports trouble."),
+                );
+            }
             _ => {}
         }
         let own: Vec<&Server> = self.servers.iter().filter(|s| s.own && s.asked > 0).collect();
@@ -444,8 +473,28 @@ impl State for Connection {
                     "In hotels and trains that is the page to sign in on. Anywhere else it is a \
                      filter, a proxy, or something that should not be there.",
                 )
+                .evidence("Asked for", "http://www.msftconnecttest.com/connecttest.txt")
+                .evidence("Should say", "Microsoft Connect Test")
                 .step("Open any website in the browser, and see whether a page to sign in appears.")
                 .step("If not, look at the findings about security, the proxy above all."),
+            );
+        }
+        // Only if nothing else explains it.
+        if let (Some(Web::Failed(why)), true) = (&self.web, out.is_empty()) {
+            out.push(
+                finding(
+                    "test-web",
+                    Severity::Warning,
+                    "The internet answers, but a website did not open".into(),
+                    "The way there is fine, so something on this PC or in the router is in \
+                     between: another firewall, a VPN, a proxy, or an antivirus that looks into \
+                     connections.",
+                )
+                .evidence("Tried", "www.msftconnecttest.com, three times")
+                .evidence("Windows says", why)
+                .step("Open any other website. If that works, only this page of Microsoft is blocked. Windows may then say that there is no internet although there is.")
+                .step("Switch off a VPN or another firewall for a moment, and test again.")
+                .step("Restart the PC if it has been running for weeks. It can run out of connections."),
             );
         }
         if let Some(ahead) = self.clock.filter(|s| s.abs() > 60.0) {
@@ -461,6 +510,7 @@ impl State for Connection {
                     "Websites and programs then say that certificates are not valid, and signing in \
                      fails.",
                 )
+                .evidence("Compared with", "time.windows.com")
                 .step("Switch on \"Set time automatically\", and choose Sync now.")
                 .step("If it happens again, the battery on the motherboard is empty. It is a cheap CR2032.")
                 .fix(Fix::settings("dateandtime")),
@@ -488,7 +538,8 @@ mod tests {
     use super::*;
 
     fn hop(answers: u32, ms: f32) -> Hop {
-        Hop { address: "x".into(), sent: 20, times: vec![ms; answers as usize] }
+        let knocks = (0..20).map(|n| (n < answers).then_some(ms)).collect();
+        Hop { address: "x".into(), knocks }
     }
 
     fn server(own: bool, times: &[f32]) -> Server {
@@ -515,8 +566,11 @@ mod tests {
 
     fn found(c: &Connection) -> Vec<(String, Severity)> {
         match c.judge(true) {
-            Verdict::Bad(list) => list.into_iter().map(|f| (f.id, f.severity)).collect(),
-            Verdict::Good(_) => Vec::new(),
+            Verdict::Bad(list) => {
+                list.iter().for_each(Finding::assert_complete);
+                list.into_iter().map(|f| (f.id, f.severity)).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -549,7 +603,7 @@ mod tests {
         assert!(found(&one_is_down).is_empty());
         let dead = Connection {
             internet: vec![hop(0, 0.0), hop(0, 0.0)],
-            web: Some(Web::Failed),
+            web: Some(Web::Failed(String::new())),
             servers: vec![server(true, &[]), server(false, &[])],
             ..good()
         };
@@ -558,6 +612,9 @@ mod tests {
             [("test-internet".into(), Severity::Serious)],
             "the name server is not to blame"
         );
+        // Everything answers, but nothing opens. That must not be called good.
+        let blocked = Connection { web: Some(Web::Failed("timed out".into())), ..good() };
+        assert_eq!(found(&blocked), [("test-web".into(), Severity::Warning)]);
         assert_eq!(found(&Connection { router: None, ..good() })[0].1, Severity::Serious);
     }
 
@@ -651,7 +708,8 @@ mod tests {
 
     #[test]
     fn unrest_is_the_step_from_one_answer_to_the_next() {
-        let h = Hop { address: String::new(), sent: 4, times: vec![10.0, 30.0, 10.0] };
+        let knocks = vec![Some(10.0), Some(30.0), None, Some(10.0)];
+        let h = Hop { address: String::new(), knocks };
         assert_eq!((h.unrest(), h.typical(), h.lost()), (20.0, 10.0, 0.25));
         assert_eq!(Hop::default().unrest(), 0.0);
     }

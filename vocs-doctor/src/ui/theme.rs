@@ -31,17 +31,10 @@ pub struct Palette {
     /// Text on top of `accent`.
     pub on_accent: Color32,
 
-    pub cpu: Color32,
-    pub memory: Color32,
-    pub disk: Color32,
-    pub network: Color32,
-    pub gpu: Color32,
-    /// Read, received.
-    pub incoming: Color32,
-    /// Written, sent.
-    pub outgoing: Color32,
-    /// Parts of the memory, in this order. The first is the colour memory has everywhere.
-    pub parts: [Color32; 3],
+    // For the lanes of the timeline.
+    pub blue: Color32,
+    pub violet: Color32,
+    pub orange: Color32,
 
     pub good: Color32,
     pub warning: Color32,
@@ -71,18 +64,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0x474747),
         accent: rgb(0x338ced),
         on_accent: rgb(0xffffff),
-        cpu: rgb(0x338ced),
-        memory: rgb(0x9887ef),
-        disk: rgb(0x00a888),
-        network: rgb(0xe76624),
-        gpu: rgb(0xe24d8b),
-        incoming: rgb(0x338ced),
-        outgoing: rgb(0xe76624),
+        blue: rgb(0x338ced),
+        violet: rgb(0x9887ef),
+        orange: rgb(0xe76624),
         good: rgb(0x0aac23),
         warning: rgb(0xfbb315),
         serious: rgb(0xf18a59),
         critical: rgb(0xeb6263),
-        parts: [rgb(0x9887ef), rgb(0xd28e05), rgb(0x00a888)],
     },
     Palette {
         name: "Midnight",
@@ -100,18 +88,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0x424242),
         accent: rgb(0xededed),
         on_accent: rgb(0x0a0a0a),
-        cpu: rgb(0x4c9aff),
-        memory: rgb(0xa288f2),
-        disk: rgb(0x1cb59d),
-        network: rgb(0xeb7932),
-        gpu: rgb(0xef5f9c),
-        incoming: rgb(0x4c9aff),
-        outgoing: rgb(0xeb7932),
+        blue: rgb(0x4c9aff),
+        violet: rgb(0xa288f2),
+        orange: rgb(0xeb7932),
         good: rgb(0x0aac23),
         warning: rgb(0xfbb315),
         serious: rgb(0xf18a59),
         critical: rgb(0xeb6263),
-        parts: [rgb(0xa288f2), rgb(0xc8930c), rgb(0x1cb59d)],
     },
     Palette {
         name: "Nord",
@@ -129,18 +112,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0x5c616b),
         accent: rgb(0x88c0d0),
         on_accent: rgb(0x242933),
-        cpu: rgb(0x5ea4db),
-        memory: rgb(0xaa76b6),
-        disk: rgb(0x009585),
-        network: rgb(0xda8459),
-        gpu: rgb(0xf16e69),
-        incoming: rgb(0x5ea4db),
-        outgoing: rgb(0xda8459),
+        blue: rgb(0x5ea4db),
+        violet: rgb(0xaa76b6),
+        orange: rgb(0xda8459),
         good: rgb(0x0aac23),
         warning: rgb(0xfbb315),
         serious: rgb(0xf18a59),
         critical: rgb(0xeb6263),
-        parts: [rgb(0xaa76b6), rgb(0xc19448), rgb(0x009585)],
     },
     Palette {
         name: "Tokyo Night",
@@ -158,18 +136,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0x474958),
         accent: rgb(0x7aa2f7),
         on_accent: rgb(0x16161e),
-        cpu: rgb(0x739bef),
-        memory: rgb(0xa988e5),
-        disk: rgb(0x0db797),
-        network: rgb(0xe08146),
-        gpu: rgb(0xee6d85),
-        incoming: rgb(0x739bef),
-        outgoing: rgb(0xe08146),
+        blue: rgb(0x739bef),
+        violet: rgb(0xa988e5),
+        orange: rgb(0xe08146),
         good: rgb(0x0aac23),
         warning: rgb(0xfbb315),
         serious: rgb(0xf18a59),
         critical: rgb(0xeb6263),
-        parts: [rgb(0xa988e5), rgb(0xc4934a), rgb(0x0db797)],
     },
     Palette {
         name: "Catppuccin",
@@ -187,18 +160,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0x484a5e),
         accent: rgb(0xcba6f7),
         on_accent: rgb(0x1e1e2e),
-        cpu: rgb(0x729ee0),
-        memory: rgb(0xad86e8),
-        disk: rgb(0x3eb39e),
-        network: rgb(0xd4894d),
-        gpu: rgb(0xe47686),
-        incoming: rgb(0x729ee0),
-        outgoing: rgb(0xd4894d),
+        blue: rgb(0x729ee0),
+        violet: rgb(0xad86e8),
+        orange: rgb(0xd4894d),
         good: rgb(0x0aac23),
         warning: rgb(0xfbb315),
         serious: rgb(0xf18a59),
         critical: rgb(0xeb6263),
-        parts: [rgb(0xad86e8), rgb(0xc19548), rgb(0x3eb39e)],
     },
     Palette {
         name: "Rosé Pine",
@@ -216,18 +184,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0x4b4959),
         accent: rgb(0xebbcba),
         on_accent: rgb(0x191724),
-        cpu: rgb(0x4da8d5),
-        memory: rgb(0xa98dd5),
-        disk: rgb(0x35b2a7),
-        network: rgb(0xd78562),
-        gpu: rgb(0xf06888),
-        incoming: rgb(0x4da8d5),
-        outgoing: rgb(0xd78562),
+        blue: rgb(0x4da8d5),
+        violet: rgb(0xa98dd5),
+        orange: rgb(0xd78562),
         good: rgb(0x0aac23),
         warning: rgb(0xfbb315),
         serious: rgb(0xf18a59),
         critical: rgb(0xeb6263),
-        parts: [rgb(0xa98dd5), rgb(0xc49349), rgb(0x35b2a7)],
     },
     Palette {
         name: "Forest",
@@ -245,18 +208,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0x575a5a),
         accent: rgb(0xa7c080),
         on_accent: rgb(0x1e2326),
-        cpu: rgb(0x46aad1),
-        memory: rgb(0x9c8ae1),
-        disk: rgb(0x57b288),
-        network: rgb(0xdd834a),
-        gpu: rgb(0xeb6f87),
-        incoming: rgb(0x46aad1),
-        outgoing: rgb(0xdd834a),
+        blue: rgb(0x46aad1),
+        violet: rgb(0x9c8ae1),
+        orange: rgb(0xdd834a),
         good: rgb(0x0aac23),
         warning: rgb(0xfbb315),
         serious: rgb(0xf18a59),
         critical: rgb(0xeb6263),
-        parts: [rgb(0x9c8ae1), rgb(0xc79320), rgb(0x57b288)],
     },
     Palette {
         name: "Snow",
@@ -274,18 +232,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0xc2c2c2),
         accent: rgb(0x1b64be),
         on_accent: rgb(0xffffff),
-        cpu: rgb(0x257de0),
-        memory: rgb(0x6a4ce2),
-        disk: rgb(0x00b894),
-        network: rgb(0xf47230),
-        gpu: rgb(0xee7fac),
-        incoming: rgb(0x257de0),
-        outgoing: rgb(0xf47230),
+        blue: rgb(0x257de0),
+        violet: rgb(0x6a4ce2),
+        orange: rgb(0xf47230),
         good: rgb(0x008a17),
         warning: rgb(0xb97a00),
         serious: rgb(0xc2541d),
         critical: rgb(0xc62f30),
-        parts: [rgb(0x6a4ce2), rgb(0xf2a600), rgb(0x00b894)],
     },
     Palette {
         name: "Mono",
@@ -303,18 +256,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0xc8c8c8),
         accent: rgb(0x18181b),
         on_accent: rgb(0xffffff),
-        cpu: rgb(0x2563eb),
-        memory: rgb(0x7c3aed),
-        disk: rgb(0x0d9488),
-        network: rgb(0xea580c),
-        gpu: rgb(0xdb2777),
-        incoming: rgb(0x2563eb),
-        outgoing: rgb(0xea580c),
+        blue: rgb(0x2563eb),
+        violet: rgb(0x7c3aed),
+        orange: rgb(0xea580c),
         good: rgb(0x008a17),
         warning: rgb(0xb97a00),
         serious: rgb(0xc2541d),
         critical: rgb(0xc62f30),
-        parts: [rgb(0x7c3aed), rgb(0xc28402), rgb(0x0d9488)],
     },
     Palette {
         name: "Paper",
@@ -332,18 +280,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0xc9c6bf),
         accent: rgb(0xa8472a),
         on_accent: rgb(0xffffff),
-        cpu: rgb(0x386ea7),
-        memory: rgb(0x7657a5),
-        disk: rgb(0x19947b),
-        network: rgb(0xcf6a2a),
-        gpu: rgb(0xcb5680),
-        incoming: rgb(0x386ea7),
-        outgoing: rgb(0xcf6a2a),
+        blue: rgb(0x386ea7),
+        violet: rgb(0x7657a5),
+        orange: rgb(0xcf6a2a),
         good: rgb(0x008a17),
         warning: rgb(0xb47808),
         serious: rgb(0xc2541d),
         critical: rgb(0xc62f30),
-        parts: [rgb(0x7657a5), rgb(0xb48712), rgb(0x19947b)],
     },
     Palette {
         name: "Latte",
@@ -361,18 +304,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0xc8cad2),
         accent: rgb(0x7d35dd),
         on_accent: rgb(0xffffff),
-        cpu: rgb(0x2066f5),
-        memory: rgb(0x8738ee),
-        disk: rgb(0x0d9299),
-        network: rgb(0xef5d02),
-        gpu: rgb(0xd362b6),
-        incoming: rgb(0x2066f5),
-        outgoing: rgb(0xef5d02),
+        blue: rgb(0x2066f5),
+        violet: rgb(0x8738ee),
+        orange: rgb(0xef5d02),
         good: rgb(0x008a17),
         warning: rgb(0xb47808),
         serious: rgb(0xc2541d),
         critical: rgb(0xc62f30),
-        parts: [rgb(0x8738ee), rgb(0xcb7d00), rgb(0x0d9299)],
     },
     Palette {
         name: "Dawn",
@@ -390,18 +328,13 @@ pub static ALL: [Palette; 12] = [
         axis: rgb(0xd2cdd0),
         accent: rgb(0xa34a63),
         on_accent: rgb(0xffffff),
-        cpu: rgb(0x04628b),
-        memory: rgb(0x9a83cc),
-        disk: rgb(0x039b92),
-        network: rgb(0xd37456),
-        gpu: rgb(0xba5562),
-        incoming: rgb(0x04628b),
-        outgoing: rgb(0xd37456),
+        blue: rgb(0x04628b),
+        violet: rgb(0x9a83cc),
+        orange: rgb(0xd37456),
         good: rgb(0x008a17),
         warning: rgb(0xb97a00),
         serious: rgb(0xc2541d),
         critical: rgb(0xc62f30),
-        parts: [rgb(0x9a83cc), rgb(0xbf7f08), rgb(0x039b92)],
     },
 ];
 
@@ -423,49 +356,36 @@ impl Palette {
     }
 }
 
-pub const MENU_WIDTH: f32 = 250.0;
-
 /// Glyphs in the icon font that comes with Windows.
 pub mod glyph {
-    pub const PROCESSES: &str = "\u{E71D}";
-    pub const PERFORMANCE: &str = "\u{E9D9}";
-    pub const NETWORK: &str = "\u{E774}";
-    pub const SERVICES: &str = "\u{E9F5}";
-    pub const STARTUP: &str = "\u{E7B5}";
-    pub const INSIGHTS: &str = "\u{EA80}";
-    pub const LOCK: &str = "\u{E72E}";
-    pub const ACTIVITY: &str = "\u{E81C}";
+    pub const HEALTH: &str = "\u{E95E}";
+    pub const TIMELINE: &str = "\u{E81C}";
+    pub const TESTS: &str = "\u{E9D9}";
+    pub const CHECKS: &str = "\u{E9D5}";
+    pub const PC: &str = "\u{E977}";
     pub const SETTINGS: &str = "\u{E713}";
     pub const SEARCH: &str = "\u{E721}";
     pub const CLOSE: &str = "\u{E711}";
-    pub const DELETE: &str = "\u{E74D}";
-    pub const PAUSE: &str = "\u{E769}";
-    pub const PLAY: &str = "\u{E768}";
-    pub const STOP: &str = "\u{E71A}";
-    pub const REFRESH: &str = "\u{E72C}";
-    pub const RIGHT: &str = "\u{E76C}";
     pub const DOWN: &str = "\u{E70D}";
-    pub const UP: &str = "\u{E70E}";
-    pub const FOLDER: &str = "\u{E838}";
-    pub const COPY: &str = "\u{E8C8}";
+    pub const RIGHT: &str = "\u{E76C}";
     pub const WARNING: &str = "\u{E7BA}";
-    pub const INFO: &str = "\u{E946}";
+    pub const TIP: &str = "\u{EA80}";
     pub const ERROR: &str = "\u{EA39}";
     pub const CHECK: &str = "\u{E73E}";
     pub const OK: &str = "\u{E930}";
     pub const SHIELD: &str = "\u{EA18}";
-    pub const LEAF: &str = "\u{E8BE}";
-    pub const MORE: &str = "\u{E712}";
-    pub const COLUMNS: &str = "\u{E80A}";
-    pub const OPEN: &str = "\u{E8A7}";
-    pub const TERMINAL: &str = "\u{E756}";
-    pub const SAVE: &str = "\u{E74E}";
-    pub const DETAILS: &str = "\u{E946}";
-    pub const CPU: &str = "\u{EEA1}";
-    pub const TREE: &str = "\u{E8FD}";
-    pub const ADD: &str = "\u{E710}";
-    pub const PROGRAM: &str = "\u{E737}";
-    pub const USER: &str = "\u{E77B}";
+    pub const UNKNOWN: &str = "\u{E9CE}";
+    pub const SHARE: &str = "\u{E72D}";
+    pub const STABILITY: &str = "\u{E945}";
+    pub const DRIVERS: &str = "\u{E950}";
+    pub const SPEED: &str = "\u{EC4A}";
+    pub const STORAGE: &str = "\u{EDA2}";
+    pub const NETWORK: &str = "\u{E774}";
+    pub const WINDOWS: &str = "\u{E8A9}";
+    pub const MEMORY: &str = "\u{E964}";
+    pub const PROCESSOR: &str = "\u{EEA1}";
+    pub const GLOBE: &str = "\u{E12B}";
+    pub const ROUTER: &str = "\u{E968}";
 }
 
 pub fn bold() -> FontFamily {
@@ -575,7 +495,7 @@ fn style(p: &Palette, dark: bool) -> Style {
     let radius = CornerRadius::same(7);
     let edges = [
         (&mut v.widgets.noninteractive, p.surface, p.line, p.text),
-        (&mut v.widgets.inactive, p.raised, Color32::TRANSPARENT, p.text),
+        (&mut v.widgets.inactive, p.raised, p.line, p.text),
         (&mut v.widgets.hovered, p.hover, p.axis, p.text),
         (&mut v.widgets.active, p.selected, p.accent, p.text),
         (&mut v.widgets.open, p.hover, p.axis, p.text),

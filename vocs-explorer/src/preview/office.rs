@@ -4,7 +4,7 @@ use super::rich::{self, Block, Span, base64, entities, plain};
 use super::{Loaded, View, picture};
 use crate::model::format::{count, many};
 use crate::sys::long;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -265,16 +265,19 @@ fn word(zip: &mut Zip) -> Option<Vec<Block>> {
 /// relationship IDs, preserving the actual part path for each slide's pictures.
 fn slide_order(zip: &mut Zip) -> Option<Vec<String>> {
     let presentation = part_text(zip, "ppt/presentation.xml")?;
-    let doc = roxmltree::Document::parse(&presentation).ok()?;
+    let doc = super::elements(&presentation)?;
     let ids = doc.root_element().children().find(|n| n.has_tag_name("sldIdLst"))?;
     let targets = relations(zip, "ppt", "presentation.xml");
+    let mut seen = HashSet::new();
     ids.children()
         .filter(|n| n.has_tag_name("sldId"))
         .map(|slide| {
             // The unqualified numeric id is distinct from r:id.
             let id = slide.attributes().find(|a| a.name() == "id" && a.namespace().is_some())?;
             let target = targets.get(id.value())?;
-            zip.index_for_name(target).map(|_| target.clone())
+            zip.index_for_name(target)?;
+            // No slide is in it twice, or a small file could go on for ever.
+            seen.insert(target).then(|| target.clone())
         })
         .collect()
 }
@@ -290,9 +293,14 @@ fn slides(zip: &mut Zip) -> Option<(Vec<Block>, usize)> {
         numbers.into_iter().map(|n| format!("ppt/slides/slide{n}.xml")).collect()
     });
     let mut out = Vec::new();
-    let mut left = 60;
+    let (mut left, mut size) = (60, 0);
     for (i, path) in order.iter().enumerate() {
+        if size > LARGEST as usize {
+            out.push(Block::Note("The slides go on from here.".into()));
+            break;
+        }
         let text = part_text(zip, path)?;
+        size += text.len();
         let (folder, name) = path.rsplit_once('/')?;
         let files = relations(zip, folder, name);
         if i > 0 {

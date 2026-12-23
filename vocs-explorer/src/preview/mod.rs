@@ -527,8 +527,12 @@ mod tests {
     fn sound_and_paper_say_how_long_they_are() {
         let s = Scratch::new("length");
         let l = look(&s.file("a.wav", &crate::sys::media::tests::tone()));
-        assert!(matches!(l.view, View::Media(..)));
-        assert_eq!(fact(&l, "Length"), "0:00");
+        let View::Media(player, _) = &l.view else { panic!("not shown as a sound") };
+        if player.error() == Some(crate::sys::media::SILENT) {
+            eprintln!("not tested: this PC has nothing to play sound with");
+        } else {
+            assert_eq!(fact(&l, "Length"), "0:00");
+        }
         let l = look(&s.file("a.pdf", &crate::sys::pdf::tests::sample()));
         assert_eq!(fact(&l, "Pages"), "2");
     }

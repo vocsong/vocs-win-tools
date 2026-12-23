@@ -3,7 +3,10 @@
 use super::com::Com;
 use super::wic::{Pixels, factory};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Once};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -12,8 +15,8 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFMediaEngine, IMFMediaEngineClassFactory,
-    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
-    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDDATA,
+    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_E_NO_AUDIO_PLAYBACK_DEVICE,
+    MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDDATA,
     MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
     MFCreateAttributes, MFSTARTUP_FULL, MFStartup,
 };
@@ -25,7 +28,12 @@ use windows_core::implement;
 struct State {
     ready: AtomicBool,
     error: AtomicU32,
+    /// What Windows says about the error, or 0.
+    reason: AtomicU32,
 }
+
+/// Without a sound device, Windows does not even open what it could play.
+pub const SILENT: &str = "This PC has nothing to play sound with.";
 
 #[implement(IMFMediaEngineNotify)]
 struct Listener {
@@ -34,13 +42,14 @@ struct Listener {
 }
 
 impl IMFMediaEngineNotify_Impl for Listener_Impl {
-    fn EventNotify(&self, event: u32, first: usize, _second: u32) -> Result<()> {
+    fn EventNotify(&self, event: u32, first: usize, second: u32) -> Result<()> {
         let is =
             |e: windows::Win32::Media::MediaFoundation::MF_MEDIA_ENGINE_EVENT| e.0 as u32 == event;
         if is(MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) || is(MF_MEDIA_ENGINE_EVENT_LOADEDDATA) {
             self.state.ready.store(true, Relaxed);
         } else if is(MF_MEDIA_ENGINE_EVENT_ERROR) {
-            self.state.error.store((first as u32).max(1), Relaxed);
+            self.state.reason.store(second, Relaxed);
+            self.state.error.store((first as u32).max(1), Release);
         }
         (self.wake)();
         Ok(())
@@ -96,9 +105,12 @@ impl Player {
     }
 
     pub fn error(&self) -> Option<&'static str> {
-        match self.state.error.load(Relaxed) {
+        let error = self.state.error.load(Acquire);
+        let silent = self.state.reason.load(Relaxed) == MF_E_NO_AUDIO_PLAYBACK_DEVICE.0 as u32;
+        match error {
             0 => None,
             5 => Some("This is protected against playing here."),
+            _ if silent => Some(SILENT),
             _ => Some("Windows has no codec for this."),
         }
     }
@@ -237,7 +249,12 @@ pub mod tests {
         let s = Scratch::new("media");
         let player = Player::open(&s.file("a.wav", &tone()), 0.0, || {}).unwrap();
         wait(&player);
-        assert_eq!(player.error(), None);
+        if player.error() == Some(SILENT) {
+            eprintln!("not tested: this PC has nothing to play sound with");
+            return;
+        }
+        let reason = player.state.reason.load(Relaxed);
+        assert_eq!(player.error(), None, "Windows says {reason:08X}");
         assert!((player.duration() - 0.5).abs() < 0.05, "{}", player.duration());
         assert!(!player.has_video() && !player.is_playing());
         let bad = Player::open(&s.file("bad.mp4", b"no film"), 0.0, || {}).unwrap();

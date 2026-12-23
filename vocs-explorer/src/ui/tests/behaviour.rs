@@ -659,3 +659,53 @@ fn a_frame_takes_what_it_touches_on_both_sides_of_the_line() {
         assert_eq!(stage.chosen(), touched, "from {from:?} to {to:?}");
     }
 }
+
+/// A search for "txt" in `small`, with the file furthest down selected.
+fn found_and_selected(s: &Scratch) -> Stage {
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.type_text("txt");
+    stage.select("deep.txt");
+    assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt", "deep.txt"]);
+    stage
+}
+
+/// Whoever presses Delete next means the file that was selected, and no other.
+#[test]
+fn a_change_in_the_folder_leaves_what_was_found_and_selected_alone() {
+    let s = small("stays");
+    let mut stage = found_and_selected(&s);
+    for i in 1..=4 {
+        let before = stage.tab().revision;
+        std::fs::write(s.path().join("busy.log"), vec![b'x'; i * 100]).unwrap();
+        stage.wait_for("it was noticed", |app| app.tabs[0].revision != before);
+        assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt", "deep.txt"], "change {i}");
+        assert_eq!(stage.chosen(), ["deep.txt"], "change {i}");
+        assert!(!stage.tab().is_searching(), "it says nothing about the folders below");
+    }
+}
+
+#[test]
+fn looking_again_keeps_what_is_selected() {
+    for (name, modifiers, key) in
+        [("refresh", Modifiers::NONE, Key::F5), ("hidden", CTRL, Key::H)]
+    {
+        let s = small(name);
+        let mut stage = found_and_selected(&s);
+        std::fs::remove_file(s.path().join(r"dir\b3.txt")).unwrap();
+        s.file(r"dir\b4.txt", b"four");
+        stage.press(modifiers, key);
+        assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b4.txt", "deep.txt"], "{name}");
+        assert_eq!(stage.chosen(), ["deep.txt"], "{name}");
+    }
+}
+
+#[test]
+fn nothing_takes_the_place_of_a_found_file_that_was_deleted() {
+    let s = small("successor");
+    let mut stage = found_and_selected(&s);
+    stage.press(SHIFT, Key::Delete);
+    stage.click("Delete for good");
+    assert!(!s.path().join(r"dir\inner\deep.txt").exists());
+    assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt"]);
+    assert_eq!(stage.chosen(), Vec::<String>::new(), "or the next press would delete that as well");
+}

@@ -602,6 +602,8 @@ pub fn folder_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::entry::FOLDER;
+
     #[test]
     fn late_listing_cannot_replace_a_newer_folder_or_refresh() {
         let ctx = Context::default();
@@ -643,5 +645,26 @@ mod tests {
         tab.set_search(String::new());
         assert_eq!(tab.len(), 2);
         assert!(!tab.is_searching());
+    }
+
+    /// Nothing below is watched, but what was in a folder that is gone is gone as well.
+    #[test]
+    fn what_was_found_in_a_folder_leaves_together_with_it() {
+        let ctx = Context::default();
+        let mut tab = Tab::new(&ctx, None, Sort::default(), false);
+        tab.folder = Some("top".into());
+        let [stays, goes] = ["stays", "goes"].map(|n| Entry::new(n, FOLDER));
+        tab.pretend(vec![stays.clone(), goes, Entry::new("note", 0)]);
+        tab.set_search("text:hello".into());
+        let hit = |below: &str| Entry { below: Some(below.into()), ..Entry::new("hit", 0) };
+        tab.found = ["stays", "goes", r"goes\deeper"].map(hit).into();
+        // Matches for text can be in the folder itself.
+        tab.found.push(Entry::new("note", 0));
+        tab.arrange();
+        tab.select_all();
+        let (request, folder) = (tab.request, "top".into());
+        tab.take(&ctx, Listed { request, folder, entries: Ok(vec![stays]), watch: None });
+        assert_eq!(tab.chosen_paths(), [Path::new(r"top\stays\hit")]);
+        assert_eq!(tab.len(), 1);
     }
 }

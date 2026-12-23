@@ -14,3 +14,4 @@ pub mod known;
 pub mod pc;
 pub mod scan;
 pub mod timeline;
+pub mod trial;

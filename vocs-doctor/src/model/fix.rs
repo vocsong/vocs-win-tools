@@ -377,7 +377,6 @@ impl Action {
             Self::Startup { source, .. } => source.for_everyone(),
             Self::Plan { .. }
             | Self::Proxy(_)
-            | Self::ForgetNames
             | Self::UpdateSignatures
             | Self::QuickScan
             | Self::FullScan => false,

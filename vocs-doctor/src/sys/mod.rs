@@ -1,5 +1,6 @@
 //! Everything that talks to Windows. No UI types live here, so the CLI and tests use it directly.
 
+pub mod act;
 pub mod appx;
 pub mod autostart;
 pub mod conns;

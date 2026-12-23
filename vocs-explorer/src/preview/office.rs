@@ -821,6 +821,46 @@ mod tests {
         assert_eq!(b[5], Block::Heading(2, plain("two")));
     }
 
+    /// A presentation with three slides that all say the same. `list` is what it says about them.
+    fn presentation(s: &Scratch, before: &str, list: [u8; 3], slide: &str) -> Zip {
+        let ids = r#"<p:sldId r:id="a"/><p:sldId r:id="b"/><p:sldId r:id="c"/>"#;
+        let text = format!(
+            r#"<p:presentation xmlns:p="urn:p" xmlns:r="urn:r">{before}<p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"#
+        );
+        let to = |(id, n)| format!(r#"<Relationship Id="{id}" Target="slides/slide{n}.xml"/>"#);
+        let links: String = ["a", "b", "c"].into_iter().zip(list).map(to).collect();
+        let parts = [
+            ("ppt/slides/slide1.xml", slide.as_bytes()),
+            ("ppt/slides/slide2.xml", slide.as_bytes()),
+            ("ppt/slides/slide3.xml", slide.as_bytes()),
+            ("ppt/presentation.xml", text.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", links.as_bytes()),
+        ];
+        let file = std::fs::File::open(pack(s, "a.pptx", &parts)).unwrap();
+        zip::ZipArchive::new(BufReader::new(file)).unwrap()
+    }
+
+    /// A few kilobytes can name the same slide a million times, or hold millions of elements.
+    #[test]
+    fn slides_are_not_listed_without_end() {
+        let s = Scratch::new("slide-list");
+        let many = "<a/>".repeat(3_000_000);
+        let found = [("", [3, 1, 2]), (&many[..], [3, 1, 2]), ("", [1, 1, 1])]
+            .map(|(before, list)| slide_order(&mut presentation(&s, before, list, "")))
+            .map(|order| order.map(|o| o.len()));
+        assert_eq!(found, [Some(3), None, None], "in order, with too much else, all the same");
+    }
+
+    #[test]
+    fn slides_stop_before_they_fill_the_memory() {
+        let s = Scratch::new("slide-size");
+        let long = format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>", "x".repeat(40 << 20));
+        let (blocks, all) = slides(&mut presentation(&s, "", [1, 2, 3], &long)).unwrap();
+        let letters = rich::words(&blocks).len();
+        assert!(all == 3 && letters < 90 << 20, "{letters} letters from {all} slides");
+        assert_eq!(blocks.last(), Some(&Block::Note("The slides go on from here.".into())));
+    }
+
     #[test]
     fn books_and_open_documents() {
         let s = Scratch::new("books");

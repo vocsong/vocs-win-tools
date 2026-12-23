@@ -41,6 +41,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Make this server play sounds and show thumbnails, as every PC does
+        if: matrix.tool == 'vocs-explorer'
+        shell: powershell
+        run: |
+          Install-WindowsFeature Server-Media-Foundation | Format-List
+          $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+          New-Item $advanced -Force | Out-Null
+          Set-ItemProperty $advanced IconsOnly 0 -Type DWord
       - name: Install Rust
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy,rustfmt

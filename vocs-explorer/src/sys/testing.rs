@@ -9,8 +9,8 @@ impl Scratch {
     pub fn new(name: &str) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("vocs-explorer-{name}-{}-{n}", std::process::id()));
+        let path = super::places::whole(std::env::temp_dir())
+            .join(format!("vocs-explorer-{name}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }

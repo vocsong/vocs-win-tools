@@ -52,7 +52,9 @@ mod tests {
     #[test]
     fn knows_where_it_runs() {
         let m = super::Machine::read();
-        assert!(m.os.starts_with("Windows 1"), "{}", m.os);
+        // The last one is what GitHub runs these tests on.
+        let known = ["Windows 10", "Windows 11", "Windows Server 20"];
+        assert!(known.iter().any(|k| m.os.starts_with(k)), "{}", m.os);
         assert!(m.logical() >= 1 && !m.host.is_empty() && !m.user.is_empty());
     }
 }

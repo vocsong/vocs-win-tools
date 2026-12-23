@@ -231,19 +231,23 @@ mod tests {
         };
         let window = Window(window.unwrap());
         window.listen_for_keys();
-        let press = |held: &[VIRTUAL_KEY], key: VIRTUAL_KEY| unsafe {
+        let press = |held: &[VIRTUAL_KEY], key: VIRTUAL_KEY, notice: fn() -> Special| unsafe {
             let mut keys = [0u8; 256];
             held.iter().for_each(|k| keys[usize::from(k.0)] = 0x80);
             SetKeyboardState(&keys).unwrap();
             SendMessageW(window.0, WM_KEYDOWN, Some(WPARAM(key.0.into())), Some(LPARAM(0)));
             SetKeyboardState(&[0; 256]).unwrap();
-            let s = special_keys();
+            let s = notice();
             (s.paste, s.erase)
         };
-        assert_eq!(press(&[VK_CONTROL], VK_V), (true, false));
-        assert_eq!(press(&[VK_SHIFT], VK_DELETE), (false, true));
-        assert_eq!(press(&[], VK_DELETE), (false, false));
-        assert_eq!(press(&[], VK_V), (false, false));
+        assert_eq!(press(&[VK_CONTROL], VK_V, special_keys), (true, false));
+        assert_eq!(press(&[VK_SHIFT], VK_DELETE, special_keys), (false, true));
+        assert_eq!(press(&[], VK_DELETE, special_keys), (false, false));
+        assert_eq!(press(&[], VK_V, special_keys), (false, false));
+        // Another test that runs beside this one would paste what is really on the clipboard.
+        let elsewhere = || std::thread::spawn(special_keys).join().unwrap();
+        assert_eq!(press(&[VK_CONTROL], VK_V, elsewhere), (false, false));
+        assert!(special_keys().paste);
         unsafe { DestroyWindow(window.0) }.unwrap();
     }
 }

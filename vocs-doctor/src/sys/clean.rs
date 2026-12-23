@@ -28,10 +28,10 @@ type Tell<'a> = &'a dyn Fn(&str, bool) -> bool;
 /// Does what a plan says. `before` is what another part of it has freed already.
 pub fn run(plan: &Plan, before: u64, tell: Tell<'_>) -> Freed {
     let mut freed = Freed::default();
-    let running = load::names();
     for spot in &plan.spots {
         let name = spot.name();
-        if let Some((_, program)) = spot.program().filter(|(exe, _)| running.contains(*exe)) {
+        // Asked anew each time, as those before it may have taken minutes.
+        if let Some((_, program)) = spot.program().filter(|(exe, _)| load::names().contains(*exe)) {
             tell(&format!("{name}: {program} is open, so this stays"), false);
             continue;
         }
@@ -96,6 +96,8 @@ fn empty_bin(tally: &Tally) {
     }
 }
 
+const STAYS: &str = "It is in use, or too large for the recycle bin";
+
 /// Moves a file to the recycle bin, and never deletes it for good.
 fn recycle(file: &Large) -> Result<(), String> {
     let changed = || "It has changed since, so it stays".to_owned();
@@ -117,8 +119,8 @@ fn recycle(file: &Large) -> Result<(), String> {
         work.join().map_err(|_| "It could not be moved".to_owned())?
     })?;
     match Path::new(&file.path).symlink_metadata() {
-        Err(_) => Ok(()),
-        Ok(_) => Err("It is in use, or too large for the recycle bin".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(STAYS.into()),
     }
 }
 
@@ -132,8 +134,11 @@ fn recycle_here(path: &Wide) -> Result<(), String> {
         let item: IShellItem = SHCreateItemFromParsingName(path.as_pcwstr(), None).map_err(text)?;
         let sink: IFileOperationProgressSink = OnlyToTheBin.into();
         op.DeleteItem(&item, &sink).map_err(text)?;
-        // Whether it worked shows in whether the file is still there.
-        let _ = op.PerformOperations();
+        // It can end well although nothing was moved.
+        if op.PerformOperations().is_err() || op.GetAnyOperationsAborted().map_err(text)?.as_bool()
+        {
+            return Err(STAYS.into());
+        }
     }
     Ok(())
 }

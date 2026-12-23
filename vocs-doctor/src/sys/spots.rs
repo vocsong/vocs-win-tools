@@ -106,10 +106,10 @@ impl Spot {
     /// What it is, for somebody who has never heard of it.
     pub fn about(self) -> &'static str {
         match self {
-            Self::Temporary => "What programs left behind. Only what nobody has touched for a week",
+            Self::Temporary => "What programs left behind. Only what has not changed for a week",
             Self::WindowsTemporary => "The same for Windows and its services",
             Self::Updates => "Older than a week. Windows downloads again what it still needs",
-            Self::Crashes => "For the makers of programs that crashed",
+            Self::Crashes => "They help the makers of programs to find out why",
             Self::Reports => "What Windows wrote down for Microsoft about errors",
             Self::Graphics => "Games may take longer to start once",
             Self::Chrome | Self::Edge | Self::Brave | Self::Firefox => {
@@ -133,8 +133,6 @@ impl Spot {
             Self::Temporary
             | Self::WindowsTemporary
             | Self::Updates
-            | Self::Crashes
-            | Self::Reports
             | Self::Graphics
             | Self::Chrome
             | Self::Edge
@@ -148,7 +146,11 @@ impl Spot {
             | Self::Cargo
             | Self::Go
             | Self::Playwright => Group::Download,
-            Self::RecycleBin | Self::WindowsCrashes | Self::HuggingFace => Group::Yours,
+            Self::RecycleBin
+            | Self::Crashes
+            | Self::Reports
+            | Self::WindowsCrashes
+            | Self::HuggingFace => Group::Yours,
         }
     }
 

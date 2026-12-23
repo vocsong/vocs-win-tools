@@ -94,8 +94,8 @@ pub struct Shell {
     pub dialog: Option<Dialog>,
     /// Somewhere another page wants to take the user.
     pub go: Option<Go>,
-    /// Something was cleaned up, so what is known about it is old.
-    pub cleaned: bool,
+    /// Something was cleaned up, so what is known about it is old. Holds whether it went well.
+    pub cleaned: Option<bool>,
     /// Where results and settings are kept.
     pub home: Option<PathBuf>,
 }
@@ -217,7 +217,7 @@ impl App {
                 notes: Notes::default(),
                 dialog: None,
                 go: None,
-                cleaned: false,
+                cleaned: None,
                 home: None,
             },
         }

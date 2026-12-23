@@ -356,11 +356,10 @@ fn only_what_is_safe_is_ticked_at_first() {
         "Downloaded updates, 6.00 GB",
         "Cache of the graphics driver, 3.00 GB",
         "Cache of Chrome, 1.27 GB",
-        "Crash dumps of programs, 420 MB",
     ];
     assert_eq!(ticked(&s), safe);
-    assert!(s.says("Clean up 31.7 GB…") && s.says("61.0 GB free") && s.says("→ 92.7 GB"));
-    s.click("Clean up 31.7 GB…");
+    assert!(s.says("Clean up 31.3 GB…") && s.says("61.0 GB free") && s.says("→ 92.3 GB"));
+    s.click("Clean up 31.3 GB…");
     let all = asked(&mut s);
     for no in ["Edge", "npm", "Recycle", "iso", r"C:\Windows\Temp"] {
         assert!(!all.contains(no), "{no} in {all}");
@@ -371,13 +370,13 @@ fn only_what_is_safe_is_ticked_at_first() {
 fn every_tick_shows_at_once_what_it_gives() {
     let mut s = cleaning();
     s.click("Cache of npm, 7.00 GB");
-    assert!(s.says("Clean up 38.7 GB…") && s.says("→ 99.7 GB") && s.says("Goes 38.7 GB"));
+    assert!(s.says("Clean up 38.3 GB…") && s.says("→ 99.3 GB") && s.says("Goes 38.3 GB"));
     s.click("Temporary files, 21.0 GB");
-    assert!(s.says("Clean up 17.7 GB…"));
+    assert!(s.says("Clean up 17.3 GB…"));
     // The box of a group ticks the rest of it, and then takes all of it away.
-    s.click("Safe to remove, 32.6 GB");
-    assert!(s.says("Clean up 38.7 GB…"));
-    s.click("Safe to remove, 32.6 GB");
+    s.click("Safe to remove, 32.1 GB");
+    assert!(s.says("Clean up 38.3 GB…"));
+    s.click("Safe to remove, 32.1 GB");
     assert_eq!(ticked(&s), ["Cache of npm, 7.00 GB"]);
     s.click("Untick all");
     assert!(ticked(&s).is_empty() && s.mentions("Nothing is ticked") && !s.mentions("→"));
@@ -391,8 +390,8 @@ fn what_an_open_browser_needs_cannot_be_ticked() {
     let row = s.0.get_by_label("Cache of Edge, 900 MB").accesskit_node();
     assert_eq!(row.description().as_deref(), Some("Edge is open. Close it first"));
     s.click("Cache of Edge, 900 MB");
-    assert_eq!(ticked(&s).len(), 5);
-    assert!(s.says("Clean up 31.7 GB…"));
+    assert_eq!(ticked(&s).len(), 4);
+    assert!(s.says("Clean up 31.3 GB…"));
 }
 
 #[test]
@@ -442,7 +441,7 @@ fn after_cleaning_up_nothing_is_ticked_any_more_and_it_is_written_down() {
 
 #[test]
 fn what_is_still_added_up_never_ticks_itself_after_a_no() {
-    for no in ["Untick all", "Safe to remove, 25.6 GB"] {
+    for no in ["Untick all", "Safe to remove, 25.1 GB"] {
         let mut s = demo_pc();
         s.app().cleanup = demo::cleanup("looking");
         s.app().page = Page::CleanUp;
@@ -453,7 +452,7 @@ fn what_is_still_added_up_never_ticks_itself_after_a_no() {
         assert_eq!(row.description().as_deref(), Some("Still adding it up"));
         s.0.get_by_label("Temporary files, 14.0 GB").click();
         s.0.run_steps(4);
-        assert_eq!(ticked(&s).len(), 4, "nobody knows yet how much that is");
+        assert_eq!(ticked(&s).len(), 3, "nobody knows yet how much that is");
         // The box of a group ticks the rest first.
         while !ticked(&s).is_empty() {
             s.0.get_by_label(no).click();
@@ -465,6 +464,77 @@ fn what_is_still_added_up_never_ticks_itself_after_a_no() {
         s.click("Temporary files, 21.0 GB");
         assert_eq!(ticked(&s).len(), 1);
     }
+}
+
+#[test]
+fn a_click_never_ends_on_another_row() {
+    let mut s = demo_pc();
+    s.app().cleanup = demo::cleanup("looking");
+    s.app().page = Page::CleanUp;
+    s.0.run_steps(4);
+    let at = s.0.get_by_label("Downloaded updates, 6.00 GB").rect().center();
+    let press = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: NONE,
+    };
+    s.0.hover_at(at);
+    s.0.event(press(true));
+    s.0.run_steps(2);
+    // The rows are sorted now, and another one is under the pointer.
+    s.app().cleanup.now_sees(demo::seen());
+    s.0.run_steps(2);
+    let there = s.0.get_by_label("Downloaded updates, 6.00 GB").rect();
+    assert!(!there.contains(at), "it has moved");
+    // At most the row where it began may change.
+    let others = |s: &Stage| {
+        let all = ticked(s).into_iter();
+        all.filter(|l| !l.starts_with("Downloaded")).collect::<Vec<_>>()
+    };
+    let before = others(&s);
+    s.0.event(press(false));
+    s.settle();
+    assert_eq!(others(&s), before);
+}
+
+#[test]
+fn a_group_says_that_only_some_of_it_is_ticked() {
+    let mut s = cleaning();
+    let state = |s: &Stage| s.0.get_by_label("Safe to remove, 32.1 GB").accesskit_node().toggled();
+    assert_eq!(state(&s), Some(egui::accesskit::Toggled::Mixed));
+    s.click("Untick all");
+    assert_eq!(state(&s), Some(egui::accesskit::Toggled::False));
+}
+
+#[test]
+fn a_no_to_windows_keeps_what_was_ticked() {
+    let mut s = cleaning();
+    let before = ticked(&s);
+    let plan = Plan { spots: vec![Spot::Updates], bytes: 6 << 30, ..Plan::default() };
+    let (dialog, watched) = Dialog::running(Action::CleanUp(plan), &[]);
+    s.app().shell.dialog = Some(dialog);
+    s.0.run_steps(4);
+    watched.end(Err("You said no to administrator rights, so nothing was changed.".into()));
+    s.settle();
+    s.click("Close");
+    assert!(s.app().shell.doctor.changes().0.is_empty());
+    s.app().cleanup.now_sees(demo::seen());
+    s.settle();
+    assert_eq!(ticked(&s), before);
+}
+
+#[test]
+fn the_question_fits_into_the_smallest_window() {
+    let mut s = Stage::demo((560.0, 400.0));
+    s.go(Page::CleanUp);
+    s.click("Clean up 31.3 GB…");
+    for button in ["Start", "Cancel"] {
+        let at = s.0.get_by_label(button).rect();
+        assert!(at.top() > 0.0 && at.bottom() < 400.0, "{button} at {at:?}");
+    }
+    s.press(NONE, Key::Escape);
+    assert!(s.app().shell.dialog.is_none());
 }
 
 #[test]

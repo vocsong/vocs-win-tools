@@ -92,6 +92,7 @@ impl Freed {
 
     pub fn sentence(self) -> String {
         let mut out = match (self.stopped, self.bytes) {
+            (true, 0) if self.recycled > 0 => "Stopped.".to_owned(),
             (true, 0) => "Stopped before anything was removed.".to_owned(),
             (true, n) => format!("Stopped. Until then it freed {}.", bytes(n)),
             (false, 0) if self.recycled > 0 => String::new(),
@@ -103,8 +104,9 @@ impl Freed {
             out += &format!(" {went} went to the recycle bin. Empty it to get that room too.");
         }
         if self.left > 0 {
-            let stay = if self.left == 1 { "is in use and stays" } else { "are in use and stay" };
-            out += &format!(" {} {stay}.", plural(self.left as usize, "file", "files"));
+            let stay = if self.left == 1 { "stays" } else { "stay" };
+            let files = plural(self.left as usize, "file", "files");
+            out += &format!(" {files} {stay}, in use or changed since.");
         }
         out.trim_start().to_owned()
     }
@@ -285,7 +287,7 @@ fn new_temporary(go: &(dyn Fn() -> bool + Sync)) -> Option<Other> {
         name: "New temporary files",
         bytes: stays.bytes,
         how: format!(
-            "Used within the last week, so they stay. The largest is {} with {}. Delete it \
+            "Changed within the last week, so they stay. The largest is {} with {}. Delete it \
              yourself if you know that nothing needs it",
             stays.largest.0,
             bytes(stays.largest.1)
@@ -387,12 +389,14 @@ mod tests {
         const GB: u64 = 1 << 30;
         let freed = Freed { bytes: 3 * GB, recycled: 0, left: 1, stopped: false };
         assert_eq!(Freed::from_code(&freed.code()), Some(freed));
-        assert_eq!(freed.sentence(), "Freed 3.00 GB. 1 file is in use and stays.");
+        assert_eq!(freed.sentence(), "Freed 3.00 GB. 1 file stays, in use or changed since.");
         let all = freed.plus(Freed { recycled: 2 * GB, stopped: true, ..Freed::default() });
         assert_eq!(Freed::from_code(&all.code()), Some(all));
         assert!(all.sentence().starts_with("Stopped. Until then it freed 3.00 GB. 2.00 GB went"));
         let moved = Freed { recycled: GB, ..Freed::default() };
         assert!(moved.sentence().starts_with("1.00 GB went to the recycle bin."));
+        let halfway = Freed { stopped: true, ..moved };
+        assert!(halfway.sentence().starts_with("Stopped. 1.00 GB went to the recycle bin."));
         assert_eq!(Freed::default().sentence(), "Nothing was removed.");
         assert_eq!((Freed::from_code("1 2 3"), Freed::from_code("a 0 0 0")), (None, None));
     }

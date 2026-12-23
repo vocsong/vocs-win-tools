@@ -57,17 +57,17 @@ It can also start what Windows has itself: scans of the antivirus, checking and 
 
 ![What can go, with a tick in front of it, and how much room that gives](docs/clean-up.png)
 
-The page **Clean up** finds what takes up room. Tick what can go, and the bar at the top shows at once how much room that gives. Before anything is removed, you see every folder and file once more.
+The page **Clean up** finds what takes up room. Tick what can go, and the bar at the top shows at once how much room that gives. Before anything is removed, you see once more which folders it is about, and which of your files.
 
 | Group | What's in it | Ticked at first |
 | --- | --- | --- |
-| **Safe to remove** | Temporary files, downloaded updates, crash dumps, error reports, the caches of browsers and of the graphics driver | Yes |
+| **Safe to remove** | Temporary files, downloaded updates, the caches of browsers and of the graphics driver | Yes |
 | **Has to be downloaded again** | Packages of npm, Yarn, pip, NuGet, Gradle, Cargo, Go and Playwright | No |
-| **Only you know** | The recycle bin, large crash dumps of Windows, models of Hugging Face | No |
+| **Only you know** | The recycle bin, crash dumps, error reports, models of Hugging Face | No |
 | **Your largest files** | Files of 500 MB and more in Downloads, Desktop, Documents, Pictures, Music and Videos | No |
 | **Also large** | New temporary files, the previous version of Windows, hibernation, the disks of Docker. It says how they go, but doesn't remove them | |
 
-- **Temporary files stay for a week.** Something that was touched since then, or that runs, may still be needed.
+- **Temporary files stay for a week.** If anything in a folder changed since then, or a program runs from it, all of that folder stays.
 - **Your own files only go to the recycle bin.** If one doesn't fit in there, it stays where it is.
 - **Everything else is deleted for good.** There's no undo for that.
 - **A browser has to be closed first.** You stay signed in, and bookmarks, passwords and the history stay.

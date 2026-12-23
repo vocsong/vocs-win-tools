@@ -348,9 +348,11 @@ impl Action {
                         .iter()
                         .map(|p| p.folder.join(p.only.unwrap_or_default()).display().to_string())
                         .collect();
+                    let quiet = parts.iter().any(|p| p.untouched_since.is_some());
+                    let only = if quiet { ", only what has not changed for a week" } else { "" };
                     match places.is_empty() {
                         true => format!("{}: all of it", spot.name()),
-                        false => format!("{}: {}", spot.name(), places.join(", ")),
+                        false => format!("{}: {}{only}", spot.name(), places.join(", ")),
                     }
                 });
                 let files = plan.files.iter().map(|f| format!("To the recycle bin: {}", f.path));

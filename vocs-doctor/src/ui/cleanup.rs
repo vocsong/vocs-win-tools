@@ -11,6 +11,7 @@ use crate::model::fix::{Action, Fix, Page};
 use crate::model::format::{bytes, plural};
 use crate::sys::spots::{Group, Spot};
 use crate::sys::{LocalTime, is_elevated};
+use eframe::egui::accesskit::Toggled;
 use eframe::egui::{
     self, Align, Button, Color32, FontId, Id, Label, Layout, Rect, RichText, Sense, Spinner,
     Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, accesskit::Role, pos2, vec2,
@@ -76,11 +77,13 @@ fn can_be_ticked(row: &Row) -> bool {
 
 impl CleanUp {
     pub fn step(&mut self, shell: &mut Shell, ctx: &egui::Context) {
-        if std::mem::take(&mut shell.cleaned) {
-            // What was chosen is gone, and nothing else should go because of it the next time.
-            self.ticked.clear();
-            self.files.clear();
-            self.decided.clear();
+        if let Some(worked) = shell.cleaned.take() {
+            if worked {
+                // What was chosen is gone, and the next time nothing goes that nobody chose.
+                self.ticked.clear();
+                self.files.clear();
+                self.decided.extend(Spot::ALL);
+            }
             if self.scan.take().is_some() && self.by_itself {
                 self.look(ctx);
             }
@@ -197,7 +200,7 @@ impl CleanUp {
         let files = seen.files.iter().flatten().map(|f| f.bytes);
         let most = sizes.chain(files).max().unwrap_or(0).max(1);
         for (group, title, text) in [
-            (Group::Safe, "Safe to remove", "Windows and programs make it again by themselves"),
+            (Group::Safe, "Safe to remove", "Windows and programs make again what they need"),
             (
                 Group::Download,
                 "Has to be downloaded again",
@@ -217,7 +220,7 @@ impl CleanUp {
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
-                self.group(ui, title, text, &rows);
+                self.group(ui, group, (title, text), &rows);
                 for row in rows {
                     self.place(ui, shell, row, most);
                 }
@@ -240,7 +243,7 @@ impl CleanUp {
     }
 
     /// The head of a card, with a box for all that is in it.
-    fn group(&mut self, ui: &mut Ui, title: &str, text: &str, rows: &[&Row]) {
+    fn group(&mut self, ui: &mut Ui, group: Group, words: (&str, &str), rows: &[&Row]) {
         let free: Vec<Spot> = rows.iter().filter(|r| can_be_ticked(r)).map(|r| r.spot).collect();
         let on = free.iter().filter(|s| self.ticked.contains(s)).count();
         let state = match on {
@@ -249,10 +252,10 @@ impl CleanUp {
             _ => Tick::Some,
         };
         let total: u64 = rows.iter().map(|r| known(r)).sum();
-        if title_row(ui, title, text, Some((state, !free.is_empty())), total) {
-            // Those still being added up must not tick themselves after a no.
+        if title_row(ui, words, Some((state, !free.is_empty())), total) {
+            // The others, still being added up or in use, must not tick themselves after a no.
             if state == Tick::On {
-                self.decided.extend(rows.iter().map(|r| r.spot));
+                self.decided.extend(Spot::ALL.into_iter().filter(|s| s.group() == group));
             }
             for spot in free {
                 match state {
@@ -279,6 +282,7 @@ impl CleanUp {
             _ => None,
         };
         let entry = Entry {
+            key: spot.name(),
             name: spot.name(),
             about: &about,
             tick: if on { Tick::On } else { Tick::Off },
@@ -310,7 +314,7 @@ impl CleanUp {
             ui.spacing_mut().item_spacing.y = 2.0;
             let text = "In Downloads, Documents, Videos and the like. They go to the recycle bin";
             let total = files.iter().map(|f| f.bytes).sum();
-            title_row(ui, "Your largest files", text, None, total);
+            title_row(ui, ("Your largest files", text), None, total);
             let shown = if self.all_files { files.len() } else { FEW };
             for file in files.iter().take(shown) {
                 self.file(ui, shell, file, most);
@@ -334,6 +338,7 @@ impl CleanUp {
         let folder = path.parent().unwrap_or(path).to_string_lossy();
         let since = LocalTime::from_filetime(file.at).map(|t| t.date()).unwrap_or_default();
         let entry = Entry {
+            key: &file.path,
             name: &name,
             about: &format!("{since}  ·  {folder}"),
             tick: if self.files.contains(&file.path) { Tick::On } else { Tick::Off },
@@ -471,7 +476,7 @@ fn others(ui: &mut Ui, shell: &mut Shell, others: &[Other]) {
         ui.set_width(ui.available_width());
         let total = others.iter().map(|o| o.bytes).sum();
         let text = "Not removed from here, but this is how it goes";
-        title_row(ui, "Also large", text, None, total);
+        title_row(ui, ("Also large", text), None, total);
         for o in others {
             ui.add_space(4.0);
             ui.horizontal_top(|ui| {
@@ -534,14 +539,14 @@ const END: f32 = 32.0;
 /// The head of a card. Says whether its box was clicked, if it has one.
 fn title_row(
     ui: &mut Ui,
-    title: &str,
-    text: &str,
+    (title, text): (&str, &str),
     state: Option<(Tick, bool)>,
     total: u64,
 ) -> bool {
     let p = Palette::of(ui.visuals());
     let sense = if state.is_some() { Sense::click() } else { Sense::hover() };
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), sense);
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 40.0));
+    let r = ui.interact(rect, Id::unique(("clean up", title)), sense);
     let mut left = rect.left();
     let lit = r.hovered() || r.has_focus();
     if let Some((state, enabled)) = state {
@@ -563,6 +568,10 @@ fn title_row(
     match state {
         Some((_, enabled)) => {
             r.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, &said));
+            if matches!(state, Some((Tick::Some, _))) {
+                let some = |node: &mut egui::accesskit::Node| node.set_toggled(Toggled::Mixed);
+                ui.ctx().accesskit_node_builder(r.id, some);
+            }
             r.clicked() && enabled
         }
         None => {
@@ -581,6 +590,9 @@ fn focus(ui: &Ui, r: &egui::Response, rect: Rect) {
 
 /// Something with a box in front of it.
 struct Entry<'a> {
+    /// Nothing else has it. Rows move while more is found, and a click that began on one of them
+    /// must not end on another.
+    key: &'a str,
     name: &'a str,
     about: &'a str,
     tick: Tick,
@@ -599,7 +611,9 @@ impl Entry<'_> {
     /// Says whether it was clicked, and whether somebody wants to see it in its folder.
     fn show(self, ui: &mut Ui) -> (bool, bool) {
         let p = Palette::of(ui.visuals());
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+        let id = Id::unique(("clean up", self.key));
+        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 42.0));
+        let r = ui.interact(rect, id, Sense::click());
         let lit = (r.hovered() || r.has_focus()) && self.enabled;
         if lit {
             let tint = p.text.gamma_multiply(0.05);
@@ -643,7 +657,10 @@ impl Entry<'_> {
             Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(28.0, 26.0));
         let button = Button::new(icon(glyph::FOLDER).color(p.dim)).frame_when_inactive(false);
         let name = format!("Show in its folder: {}", self.name);
-        let open = named(ui.place(place, button), Role::Button, &name);
+        let own = UiBuilder::new().scope_id(id.with("folder")).max_rect(place);
+        let middle = Layout::centered_and_justified(egui::Direction::TopDown);
+        let open = ui.new_child(own.layout(middle)).add(button);
+        let open = named(open, Role::Button, &name);
         let shown = open.on_hover_text("Show in its folder").clicked();
         let r = match self.hint {
             Some(hint) => r.on_hover_text(hint),

@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND,
 };
-use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -541,7 +541,14 @@ fn wait_for_helper(pipe: &Handle, helper: &Handle) -> Result<(), String> {
         }
         // Whichever comes first: it reports, or it is gone.
         let first = WaitForMultipleObjects(&[event.0, helper.0], false, INFINITE);
-        if first == WAIT_OBJECT_0 { Ok(()) } else { Err(failed()) }
+        if first == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        // Windows writes into `overlapped` until it has let go of it.
+        let _ = CancelIoEx(pipe.0, Some(&overlapped));
+        let mut none = 0;
+        let _ = GetOverlappedResult(pipe.0, &overlapped, &mut none, true);
+        Err(failed())
     }
 }
 

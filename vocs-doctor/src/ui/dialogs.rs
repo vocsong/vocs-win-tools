@@ -14,6 +14,8 @@ use eframe::egui::{
 /// One thing to do, from the question until it is over.
 pub struct Dialog {
     action: Action,
+    /// What it does in detail. Asked once, as it has to look at folders for that.
+    exactly: Vec<String>,
     stage: Stage,
     /// It goes on while somebody looks at the pages.
     hidden: bool,
@@ -38,20 +40,24 @@ enum Answer {
 const MARGIN: f32 = 20.0;
 
 impl Dialog {
+    fn at(action: Action, stage: Stage) -> Self {
+        Self { exactly: action.exactly(), action, stage, hidden: false }
+    }
+
     pub fn ask(action: Action) -> Self {
-        Self { action, stage: Stage::Asking(None), hidden: false }
+        Self::at(action, Stage::Asking(None))
     }
 
     /// One that runs with nothing behind it, and the other end of it.
     #[cfg(test)]
     pub fn running(action: Action, lines: &[&str]) -> (Self, Watched) {
         let watched = Watched::saying(lines);
-        (Self { action, stage: Stage::Running(watched.clone()), hidden: false }, watched)
+        (Self::at(action, Stage::Running(watched.clone())), watched)
     }
 
     #[cfg(test)]
     pub fn over(action: Action, result: Result<String, String>, lines: Vec<String>) -> Self {
-        Self { action, stage: Stage::Over(result, lines), hidden: false }
+        Self::at(action, Stage::Over(result, lines))
     }
 
     #[cfg(test)]
@@ -100,12 +106,16 @@ impl Dialog {
         let Stage::Running(w) = &self.stage else { return true };
         let Some(result) = w.done() else { return true };
         let lines = w.lines();
+        let mut nothing = false;
         if let Action::CleanUp(plan) = &mut self.action {
+            // From here on it says what was done, and no longer what was asked for.
             plan.bytes = w.freed();
+            plan.files.retain(|f| !std::path::Path::new(&f.path).exists());
+            nothing = plan.bytes == 0 && plan.files.is_empty();
             // Also after a no, as some of it may be gone.
-            shell.cleaned = true;
+            shell.cleaned = Some(result.is_ok());
         }
-        if result.is_ok() {
+        if result.is_ok() && !nothing {
             shell.doctor.changed(self.action.clone());
             // What this was about should be gone now.
             shell.doctor.check();
@@ -172,7 +182,7 @@ impl Dialog {
         ui.add_space(2.0);
         ui.label(RichText::new("Exactly this").font(theme::small()).color(p.dim));
         // Many files may have been chosen, and the buttons have to stay in view.
-        output(ui, &self.action.exactly(), false);
+        output(ui, &self.exactly, false);
         if self.action.needs_admin() && !is_elevated() {
             sign(ui, glyph::SHIELD, p.accent, "Windows will ask for administrator rights.");
         }

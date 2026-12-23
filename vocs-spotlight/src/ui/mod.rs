@@ -99,6 +99,8 @@ pub struct App {
     serial: u64,
     /// Which rows the user could see when pressing a numbered shortcut.
     rendered: Option<u64>,
+    /// A refresh removed the selected target. Wait for its replacement to be drawn.
+    selection_replaced: bool,
     asked_at: Option<Instant>,
     /// What was known when it was asked.
     revision: u64,
@@ -198,6 +200,7 @@ impl App {
             asked: Question::default(),
             serial: 0,
             rendered: None,
+            selection_replaced: false,
             asked_at: None,
             revision: 0,
             selected: 0,
@@ -310,6 +313,7 @@ impl App {
         self.problem = None;
         self.waiting = None;
         self.rendered = None;
+        self.selection_replaced = false;
         self.armed = None;
         if self.closed.is_none_or(|at| at.elapsed() > KEEP_TEXT) {
             self.text.clear();
@@ -526,8 +530,14 @@ impl App {
             return;
         }
         // The same question again. What is selected must not become something else under the finger.
-        let selected = self.hit().filter(|_| self.shown.to == answer.to).map(|h| h.target.clone());
-        let still = selected.and_then(|t| answer.hits.iter().position(|h| h.target == t));
+        let selected = self.hit().filter(|_| self.shown.to == answer.to);
+        let still =
+            selected.and_then(|old| answer.hits.iter().position(|h| h.target == old.target));
+        if selected.is_some() && still.is_none() {
+            // Input for this frame was sent while the previous answer was on screen.
+            self.selection_replaced = true;
+            self.armed = None;
+        }
         self.shown = answer;
         // A background check may have finished while the answer was pending. Revisit its
         // revision even if this was the final wake from any worker.
@@ -554,7 +564,7 @@ impl App {
 
     /// Does it to the selected result.
     fn act(&mut self, ctx: &egui::Context, how: How) {
-        if !self.current() || !self.has_list() {
+        if self.selection_replaced || !self.current() || !self.has_list() {
             return;
         }
         let Some(hit) = self.hit().cloned() else { return };
@@ -705,6 +715,7 @@ impl App {
                 if self.has_list() {
                     self.results(ui, p);
                     self.rendered = Some(self.shown.serial);
+                    self.selection_replaced = false;
                 }
             }
             Page::Settings => {
@@ -861,6 +872,7 @@ impl App {
 
     /// Something else is wanted now.
     fn changed(&mut self) {
+        self.selection_replaced = false;
         self.selected = 0;
         self.reveal = true;
         self.armed = None;

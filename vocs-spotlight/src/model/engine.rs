@@ -3,7 +3,7 @@
 use super::config::{Config, Web};
 use super::files::{Files, Status};
 use super::index::Index;
-use super::query::{Hit, KnownApp, Scope, World, as_path, browse, search};
+use super::query::{Hit, KnownApp, Scope, Target, World, as_path, browse, search};
 use super::usage::Usage;
 use crate::sys::{self, Com, apps, walk, winlist};
 use std::collections::HashMap;
@@ -131,6 +131,14 @@ impl Engine {
         let serial = self.shared.serial.fetch_add(1, Relaxed) + 1;
         let answer = self.shared.find(serial, asked, &|| false).expect("nobody stops it");
         *self.shared.answer.lock().unwrap() = answer.clone();
+        answer
+    }
+
+    /// The CLI has no next frame in which to remove a stale favourite. Give only the recent
+    /// picks in this answer a single shared deadline, after releasing all index and UI locks.
+    pub fn terminal_answer(&self, asked: Asked) -> Answer {
+        let mut answer = (*self.answer_now(asked)).clone();
+        self.shared.presence.confirm(&mut answer.hits, Duration::from_millis(150));
         answer
     }
 
@@ -327,6 +335,7 @@ impl Shared {
 struct Presence {
     paths: Arc<Mutex<HashMap<String, Check>>>,
     queue: SyncSender<String>,
+    checked: Arc<Condvar>,
     revision: Arc<AtomicU64>,
 }
 
@@ -339,7 +348,13 @@ struct Check {
 impl Presence {
     fn new(wake: Wake, exists: impl Fn(&str) -> bool + Send + 'static) -> Self {
         let (queue, work) = sync_channel::<String>(600);
-        let this = Self { paths: Arc::default(), queue, revision: Arc::default() };
+        let this = Self {
+            paths: Arc::default(),
+            queue,
+            checked: Arc::default(),
+            revision: Arc::default(),
+        };
+        let checked = this.checked.clone();
         let paths = this.paths.clone();
         let revision = this.revision.clone();
         let _ = std::thread::Builder::new().name("recent paths".into()).spawn(move || {
@@ -349,6 +364,7 @@ impl Presence {
                     .lock()
                     .unwrap()
                     .insert(path, Check { present, checked: Some(Instant::now()) });
+                checked.notify_all();
                 if previous.is_some_and(|p| p.present != present) {
                     revision.fetch_add(1, Relaxed);
                     wake();
@@ -356,6 +372,26 @@ impl Presence {
             }
         });
         this
+    }
+
+    fn confirm(&self, hits: &mut Vec<Hit>, timeout: Duration) {
+        let (paths, _) = self
+            .checked
+            .wait_timeout_while(self.paths.lock().unwrap(), timeout, |paths| {
+                hits.iter().any(|hit| match &hit.target {
+                    Target::File { path, .. } => {
+                        paths.get(path).is_some_and(|p| p.checked.is_none())
+                    }
+                    _ => false,
+                })
+            })
+            .unwrap();
+        hits.retain(|hit| match &hit.target {
+            Target::File { path, .. } => {
+                paths.get(path).is_none_or(|p| p.present && p.checked.is_some())
+            }
+            _ => true,
+        });
     }
 
     fn cached(&self, path: &str) -> bool {
@@ -380,6 +416,18 @@ mod tests {
     use super::*;
     use crate::model::query::tests::pc;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn terminal_omits_stale_favourites() {
+        let pc = pc();
+        let mut engine = Engine::still(pc.apps, pc.index, pc.usage, Arc::new(|| {}));
+        Arc::get_mut(&mut engine.shared).unwrap().presence =
+            Presence::new(Arc::new(|| {}), |_| false);
+        engine.picked(r"file:C:\gone\lost-note.txt".into(), "lost-note");
+        let answer =
+            engine.terminal_answer(Asked { text: "lost-note".into(), scope: Scope::Files });
+        assert!(answer.hits.is_empty());
+    }
 
     #[test]
     fn a_blocked_recent_path_cannot_block_local_search_or_the_index_writer() {
@@ -411,6 +459,8 @@ mod tests {
             });
             check.recv_timeout(limit).unwrap();
             assert_eq!(result.recv_timeout(limit).unwrap(), "Notepad");
+            // There is no second frame in the CLI. It must omit the unresolved favourite.
+            assert!(engine.terminal_answer(Asked::default()).hits.is_empty());
             release.send(()).unwrap();
         });
         updated.recv_timeout(limit).unwrap();

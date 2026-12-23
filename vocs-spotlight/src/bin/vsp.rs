@@ -61,7 +61,7 @@ fn main() {
         engine.close();
     }
     engine.refresh_now();
-    let answer = engine.answer_now(Asked { text, scope });
+    let answer = engine.terminal_answer(Asked { text, scope });
     if paths {
         for path in file_paths(&answer.hits) {
             println!("{path}");

@@ -354,6 +354,15 @@ fn batch(
 
 const CANCELLED: &str = "Nothing was changed.";
 
+// Count the same work in the progress summary that we send to the shell.
+fn needs_move(path: &Path, to: &Path) -> bool {
+    path.parent() != Some(to)
+}
+
+fn needs_rename(path: &Path, name: &str) -> bool {
+    path.file_name().is_none_or(|n| n.to_string_lossy() != name)
+}
+
 impl Op {
     pub fn run(self, owner: Owner) -> Result<Done, String> {
         let sources: Vec<PathBuf> = match &self {
@@ -397,7 +406,7 @@ impl Op {
             Self::Move { items, to } => {
                 refuse_into_itself(&items, &to)?;
                 let items: Vec<PathBuf> =
-                    items.into_iter().filter(|i| i.parent() != Some(&to)).collect();
+                    items.into_iter().filter(|i| needs_move(i, &to)).collect();
                 if items.is_empty() {
                     return Ok(Done::default());
                 }
@@ -483,11 +492,13 @@ impl Op {
     /// For a message: "Moved 3 items".
     pub fn told(&self, done: &Done) -> (bool, String) {
         let requested = match self {
-            Self::Copy { items, .. }
-            | Self::Move { items, .. }
-            | Self::Recycle(items)
-            | Self::Erase(items) => Some(items.len()),
-            Self::Rename(list) => Some(list.len()),
+            Self::Copy { items, .. } | Self::Recycle(items) | Self::Erase(items) => {
+                Some(items.len())
+            }
+            Self::Move { items, to } => Some(items.iter().filter(|i| needs_move(i, to)).count()),
+            Self::Rename(list) => {
+                Some(list.iter().filter(|(path, name)| needs_rename(path, name)).count())
+            }
             _ => None,
         };
         let count = |n: usize| crate::model::format::many(n as u64, "item", "items");
@@ -526,10 +537,10 @@ impl Op {
             }
         }
         if done.limited_undo {
-            text.push_str(if done.undo.is_some() {
-                ". Only new items can be undone"
-            } else {
-                ". This cannot be undone"
+            text.push_str(match (self, &done.undo) {
+                (_, None) => ". This cannot be undone",
+                (Self::Recycle(_), Some(_)) => ". Only items in the recycle bin can be restored",
+                _ => ". Only new items can be undone",
             });
         }
         (!partial && !done.limited_undo, text)
@@ -605,10 +616,8 @@ fn delete(owner: Owner, flags: FILEOPERATION_FLAGS, items: &[PathBuf]) -> Ran {
 }
 
 fn rename_all(owner: Owner, list: Vec<(PathBuf, String)>) -> Result<Done, String> {
-    let list: Vec<(PathBuf, String)> = list
-        .into_iter()
-        .filter(|(path, name)| path.file_name().is_none_or(|n| n.to_string_lossy() != **name))
-        .collect();
+    let list: Vec<(PathBuf, String)> =
+        list.into_iter().filter(|(path, name)| needs_rename(path, name)).collect();
     if list.is_empty() {
         return Ok(Done::default());
     }
@@ -1191,6 +1200,38 @@ mod tests {
             !good && text.contains("Copied 1 item") && text.contains("9 items outstanding"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn unchanged_names_and_items_already_at_the_destination_are_not_outstanding() {
+        let rename = Op::Rename(vec![
+            ("apple.txt".into(), "Apple.txt".into()),
+            ("berry.txt".into(), "berry.txt".into()),
+        ]);
+        let moving = Op::Move {
+            items: vec!["from/apple.txt".into(), "to/berry.txt".into()],
+            to: "to".into(),
+        };
+        let done = Done { completed: 1, ..Done::default() };
+        assert_eq!(rename.told(&done), (true, "Renamed 1 item".into()));
+        assert_eq!(moving.told(&done), (true, "Moved 1 item".into()));
+        for op in [rename, moving] {
+            let (good, text) = op.told(&Done::default());
+            assert!(!good && text.contains("1 item outstanding"), "{text}");
+        }
+    }
+
+    #[test]
+    fn mixed_recycle_and_permanent_deletion_explains_what_can_be_restored() {
+        let op = Op::Recycle(vec!["one".into(), "two".into()]);
+        let done = Done {
+            completed: 2,
+            limited_undo: true,
+            undo: Some(Undo::new(How::Restore(vec![("bin/item".into(), "one".into())]))),
+            ..Done::default()
+        };
+        let (good, text) = op.told(&done);
+        assert!(!good && text.contains("Only items in the recycle bin can be restored"), "{text}");
     }
 
     #[test]

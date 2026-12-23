@@ -448,6 +448,27 @@ fn a_new_file_appears_without_moving_what_is_selected() {
 }
 
 #[test]
+fn enter_cannot_open_a_replacement_that_has_not_been_drawn() {
+    for modifiers in [Modifiers::NONE, CTRL, CTRL | Modifiers::SHIFT] {
+        let mut stage = Stage::new(|_| {});
+        stage.type_text("budget");
+        assert_eq!(stage.selected(), "Budget 2026.xlsx");
+        stage.app().engine.plant(|index| {
+            *index = Index::default();
+            plant(index, r"D:\budget.txt", 0);
+        });
+        // The new answer is ready, but the screen still shows Budget 2026.xlsx.
+        stage.app().ask();
+        stage.press(modifiers, Key::Enter);
+        assert_eq!(stage.opened(), "");
+        assert!(stage.app().open && stage.app().waiting.is_none());
+        assert_eq!(stage.selected(), "budget.txt");
+        stage.press(Modifiers::NONE, Key::Enter);
+        assert!(stage.opened().contains("budget.txt"));
+    }
+}
+
+#[test]
 fn tab_does_not_complete_from_another_folder() {
     let mut stage = Stage::new(|_| {});
     stage.type_text(r"C:\Win");

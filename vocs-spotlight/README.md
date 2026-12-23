@@ -62,7 +62,7 @@ vsp --time report        # also how long it took
 
 `vsp --help` lists the rest. For a path such as `~\Downloads\`, `--files` shows only files. The `--folders` option includes the folder itself and its subfolders. App, window and settings filters return no results for paths.
 
-Searches can start from a saved index. The `--index` option waits for a fresh scan. If the indexer fails to start or the wait reaches 15 minutes, `vsp` prints a diagnostic and exits with status 1.
+Searches can start from a saved index. The CLI allows up to 150 ms in total to confirm previously picked paths and omits any still unverified at that point. The `--index` option waits for a fresh scan. If the indexer fails to start or the wait reaches 15 minutes, `vsp` prints a diagnostic and exits with status 1.
 
 ## How fast is it?
 

@@ -295,7 +295,7 @@ mod tests {
         let (mut ran, mut wrong) = (Vec::new(), Vec::new());
         for (way, marks, prepare) in ways {
             let s = Scratch::new("git");
-            let (at, mark) = (s.path().join("downloaded"), s.path().join("it ran.txt"));
+            let (at, mark) = (s.path().join("downloaded"), s.path().join("ran.txt"));
             repository(&at);
             let text = mark.display().to_string().replace('\\', "/");
             prepare(&at, &format!("sh -c 'echo ran > {text}'"));

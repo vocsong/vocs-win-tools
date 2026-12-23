@@ -6,10 +6,10 @@ Press **Win+Space**, type a few letters, press **Enter**. One search box for you
 
 ## Get it
 
-There's no download yet, so for now you [build it yourself](#build-from-source). Then:
-
-1. Put `vocs-spotlight.exe` somewhere permanent and double-click it.
+1. Install it with [vocs-win-tools](../vocs-win-tools/), which also keeps it up to date. Or download **[vocs-spotlight.exe](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-spotlight.exe)**, put it somewhere permanent and double-click it.
 2. Press **Win+Space**.
+
+If Windows says it "protected your PC", choose **More info**, then **Run anyway**. The program isn't code-signed.
 
 The first time, it reads the names of all files on your drives. You can already search while it does.
 

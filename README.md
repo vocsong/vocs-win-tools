@@ -4,10 +4,10 @@ The Windows tools you use all day, rebuilt to be simple and fast. Written in Rus
 
 ## Download and use
 
-1. Download **[vocs-taskmgr.exe](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-taskmgr.exe)**.
-2. Double-click it.
+1. Download **[vocs-win-tools.exe](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-win-tools.exe)** and double-click it.
+2. Choose **Install** next to the tools you want. From then on, it also shows what's new and updates them.
 
-That's it. There's no installer, no account and nothing else to set up.
+Only want one? Every tool is a single `.exe` that also works by itself: [vocs-taskmgr](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-taskmgr.exe), [vocs-explorer](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-explorer.exe), [vocs-spotlight](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-spotlight.exe). There's no account and nothing else to set up.
 
 > [!NOTE]
 > The programs aren't code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
@@ -19,8 +19,9 @@ That's it. There's no installer, no account and nothing else to set up.
 | Tool | What it's for | Status |
 | --- | --- | --- |
 | [**vocs-taskmgr**](vocs-taskmgr/) | A task manager that shows more and tells you what's wrong | Ready |
-| [**vocs-explorer**](vocs-explorer/) | A file explorer that previews nearly everything | Ready, but [build it yourself](vocs-explorer/#build-from-source) for now |
-| [**vocs-spotlight**](vocs-spotlight/) | Press Win+Space to find apps, files and settings | Ready, but [build it yourself](vocs-spotlight/#build-from-source) for now |
+| [**vocs-explorer**](vocs-explorer/) | A file explorer that previews nearly everything | Ready |
+| [**vocs-spotlight**](vocs-spotlight/) | Press Win+Space to find apps, files and settings | Ready |
+| [**vocs-win-tools**](vocs-win-tools/) | Installs the others and keeps them up to date | Ready |
 
 Each one stands alone. Take only what you want.
 
@@ -63,6 +64,8 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 ```
 
 Every tool is its own Cargo project in its own folder, so there's nothing to build at the top level.
+
+Merging a change into `main` publishes the tools it changed. [How that works](vocs-win-tools/#for-developers).
 
 ## License
 

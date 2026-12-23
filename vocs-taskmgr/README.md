@@ -10,6 +10,8 @@ A task manager for Windows that shows more and doesn't make you wait. Written in
 
 No installer needed. If Windows says it "protected your PC", choose **More info**, then **Run anyway**. The program isn't code-signed.
 
+[vocs-win-tools](../vocs-win-tools/) can install it too, and keeps it up to date.
+
 **Want it on Ctrl+Shift+Esc?** Put the file somewhere permanent, then turn on **Settings → Open with Ctrl+Shift+Esc**. It asks for administrator rights once.
 
 ![The process list, with live graphs for the selected program on the right](docs/details.png)

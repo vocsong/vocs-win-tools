@@ -6,7 +6,9 @@ A simple file explorer for Windows that previews nearly everything. Written in R
 
 ## Try it
 
-There's no download yet. [Build it from source](#build-from-source), then double-click `vocs-explorer.exe`. It needs no installer and changes nothing in Windows. Explorer stays as it is.
+Install it with [vocs-win-tools](../vocs-win-tools/), which also keeps it up to date. Or download **[vocs-explorer.exe](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-explorer.exe)** and double-click it. It changes nothing in Windows. Explorer stays as it is.
+
+If Windows says it "protected your PC", choose **More info**, then **Run anyway**. The program isn't code-signed.
 
 1. Select a file. Its contents appear beside the list.
 2. Press **Space** to fill the window with it.

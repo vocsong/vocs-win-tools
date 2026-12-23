@@ -89,7 +89,7 @@ On the developer's PC, next to Windows' own tools doing the same work:
 | --- | --- | --- |
 | Find a word in the code of a folder with 45,763 files | 0.3 s | 4.5 s |
 | Find files by name in that folder | 77 ms | 852 ms |
-| Add up its size | 54 ms | 555 ms |
+| Add up its size, now with 52,770 files | 0.2 s | 0.9 s |
 | Delete one nested tree of 6,000 files | 0.3 s | 4.8 s |
 | Open a folder in a new window | 343 ms | 635 ms |
 

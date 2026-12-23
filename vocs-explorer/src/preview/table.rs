@@ -23,7 +23,9 @@ const MOST: usize = 100_000;
 const SOME: usize = 1000;
 /// More columns than this are not kept. Nobody gets that far to the right.
 const WIDEST: usize = 100_000;
-/// All texts of a sheet together, in bytes. Cells can share one, so a small file can have the same
+/// Rows times columns that are shown at most.
+pub const CELLS: usize = 2_000_000;
+/// All texts of a file together, in bytes. Cells can share one, so a small file can have the same
 /// long text in every cell.
 pub const LETTERS: usize = 64 << 20;
 
@@ -40,6 +42,11 @@ impl Sheet {
             })
             .collect();
         Self { name, columns, rows, total: None, numbers }
+    }
+
+    /// How long all texts are together.
+    pub fn letters(&self) -> usize {
+        self.columns.iter().chain(self.rows.iter().flatten()).map(String::len).sum()
     }
 
     pub fn cell(&self, row: usize, column: usize) -> &str {
@@ -123,8 +130,6 @@ struct Cells {
 impl Cells {
     const COLUMNS: u32 = 400;
     const ROWS: u32 = 25_000;
-    /// Rows times columns that are shown at most.
-    const ALL: usize = 2_000_000;
 
     /// False if there is no need to go on.
     fn add(&mut self, row: u32, column: u32, text: String) -> bool {
@@ -136,7 +141,7 @@ impl Cells {
                 self.filled.push((row, column, text));
             }
         }
-        self.filled.len() < Self::ALL && self.letters < LETTERS
+        self.filled.len() < CELLS && self.letters < LETTERS
     }
 
     fn sheet(self, name: String) -> Sheet {
@@ -144,7 +149,7 @@ impl Cells {
             |of: fn(&(u32, u32, String)) -> u32| self.filled.iter().map(of).min().unwrap_or(0);
         let (top, left) = (least(|c| c.0), least(|c| c.1));
         let width = self.filled.iter().map(|c| c.1 - left + 1).max().unwrap_or(0) as usize;
-        let most = (Self::ALL / width.max(1)).min(Self::ROWS as usize);
+        let most = (CELLS / width.max(1)).min(Self::ROWS as usize);
         let all = if self.filled.is_empty() { 0 } else { (self.last - top) as usize + 1 };
         let mut rows = vec![Vec::new(); all.min(most)];
         for (row, column, text) in self.filled {
@@ -225,10 +230,10 @@ pub fn workbook(path: &Path, ending: &str) -> Option<Vec<Sheet>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok()?
 }
 
-/// Many sheets that are each nearly empty but wide would add up.
+/// Many sheets that are each nearly empty but wide would add up, and so would their texts.
 pub fn has_room(sheets: &[Sheet]) -> bool {
     let all: usize = sheets.iter().map(|s| s.rows.len() * s.columns.len()).sum();
-    all < 2 * Cells::ALL
+    all < 2 * CELLS && sheets.iter().map(Sheet::letters).sum::<usize>() < LETTERS
 }
 
 /// For formats that are read elsewhere.
@@ -504,7 +509,7 @@ mod tests {
         let far = r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><v>2</v></c></row>"#;
         let sheets = workbook(&excel(&s, "far.xlsx", far), "xlsx").unwrap();
         assert_eq!((sheets[0].rows[0][0].as_str(), sheets[0].total), ("1", Some(1_048_576)));
-        assert!(sheets[0].rows.len() * sheets[0].columns.len() <= Cells::ALL);
+        assert!(sheets[0].rows.len() * sheets[0].columns.len() <= CELLS);
     }
 
     #[test]
@@ -575,7 +580,7 @@ mod tests {
     fn shared_texts_do_not_add_up_without_end() {
         let long = "x".repeat(10_000);
         let sheet = from_cells("S".into(), (0..20_000).map(|row| (row, 0, long.clone())));
-        let all: usize = sheet.rows.iter().flatten().map(String::len).sum();
-        assert!(all <= 70 << 20, "{all} letters");
+        assert!(sheet.letters() <= 70 << 20, "{} letters", sheet.letters());
+        assert!(!has_room(&[sheet]), "nor may the next sheet begin anew");
     }
 }

@@ -1,6 +1,7 @@
 //! The text of documents: Word, PowerPoint, OpenDocument, e-books, RTF and mail. Not their layout.
 
 use super::rich::{self, Block, Span, base64, entities, plain};
+use super::table::{CELLS, LETTERS};
 use super::{Loaded, View, picture};
 use crate::model::format::{count, many};
 use crate::sys::long;
@@ -377,25 +378,34 @@ pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
     let mut name = String::new();
     let mut cells: Vec<(u32, u32, String)> = Vec::new();
     let mut line: Vec<(u32, String)> = Vec::new();
+    // How long all texts are together, in the table and in the row.
+    let (mut letters, mut long) = (0, 0);
     let (mut row, mut column, mut rows, mut times) = (0u32, 0u32, 1u32, 1u32);
     let mut now = String::new();
     let mut inside = false;
     let many =
         |tag: &str, name: &str| attribute(tag, name).and_then(|n| n.parse().ok()).unwrap_or(1);
-    let put = |now: &mut String, line: &mut Vec<(u32, String)>, column: &mut u32, times: u32| {
+    let put = |now: &mut String,
+               line: &mut Vec<(u32, String)>,
+               long: &mut usize,
+               column: &mut u32,
+               times: u32| {
         let text = std::mem::take(now);
         if !text.is_empty() && line.len() < 5000 {
-            line.extend((0..times.min(OFTEN)).map(|i| (*column + i, text.clone())));
+            let room = (LETTERS.saturating_sub(*long) / text.len()) as u32;
+            let often = times.min(OFTEN).min(room);
+            *long += often as usize * text.len();
+            line.extend((0..often).map(|i| (*column + i, text.clone())));
         }
         *column = column.saturating_add(times);
     };
     xml(&text, |x| match x {
         Xml::Open("table", tag, _) => {
             name = entities(attribute(tag, "name").unwrap_or_default());
-            (row, cells) = (0, Vec::new());
+            (row, cells, letters) = (0, Vec::new(), 0);
         }
         Xml::Open("table-row", tag, _) => {
-            (rows, column) = (many(tag, "number-rows-repeated"), 0);
+            (rows, column, long) = (many(tag, "number-rows-repeated"), 0, 0);
             line.clear();
         }
         Xml::Open("table-cell" | "covered-table-cell", tag, single) => {
@@ -403,20 +413,21 @@ pub fn tables(path: &Path) -> Option<Vec<super::table::Sheet>> {
             now.clear();
             inside = !single;
             if single {
-                put(&mut now, &mut line, &mut column, times);
+                put(&mut now, &mut line, &mut long, &mut column, times);
             }
         }
         Xml::Close("table-cell" | "covered-table-cell") => {
-            put(&mut now, &mut line, &mut column, times);
+            put(&mut now, &mut line, &mut long, &mut column, times);
             inside = false;
         }
         Xml::Open("p", ..) if inside && !now.is_empty() => now.push(' '),
         Xml::Text(text) if inside => now.push_str(entities(text).trim_matches(['\r', '\n'])),
         Xml::Close("table-row") => {
             for i in 0..rows.min(OFTEN) {
-                if cells.len() > 2_000_000 {
+                if cells.len() > CELLS || letters > LETTERS {
                     break;
                 }
+                letters += long;
                 cells.extend(line.iter().map(|(c, t)| (row.saturating_add(i), *c, t.clone())));
             }
             row = row.saturating_add(rows);
@@ -895,6 +906,16 @@ mod tests {
         assert_eq!((sheets[0].name.as_str(), sheets.len()), ("A & B", 1));
         assert_eq!([0, 1, 2, 3].map(|c| sheets[0].cell(0, c)), ["x", "7", "7", ""]);
         assert_eq!(sheets[0].rows[1][3], "z");
+        // A long one is not as often in it as it says.
+        for (rows, columns) in [(1, 1000), (1000, 1), (30, 30)] {
+            let text = format!(
+                r#"<table:table table:name="A"><table:table-row table:number-rows-repeated="{rows}"><table:table-cell table:number-columns-repeated="{columns}"><text:p>{}</text:p></table:table-cell></table:table-row></table:table>"#,
+                "x".repeat(200_000)
+            );
+            let sheets = tables(&pack(&s, "b.ods", &[("content.xml", text.as_bytes())])).unwrap();
+            let all = sheets[0].letters();
+            assert!(all > 60 << 20 && all < 130 << 20, "{all} letters in {rows} rows");
+        }
     }
 
     #[test]

@@ -325,6 +325,10 @@ fn times(a: &Matrix, b: &Matrix) -> Matrix {
 const SAME: Matrix = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
 
 fn glb(b: &[u8]) -> Option<Raw> {
+    glb_up_to(b, MOST)
+}
+
+fn glb_up_to(b: &[u8], most: usize) -> Option<Raw> {
     if !b.starts_with(b"glTF") {
         return None;
     }
@@ -375,7 +379,7 @@ fn glb(b: &[u8]) -> Option<Raw> {
     let mut seen = 0;
     while let Some((i, above, depth)) = nodes.pop() {
         seen += 1;
-        if seen > PARTS || points.len() > MOST || triangles.len() > MOST {
+        if seen > PARTS {
             break;
         }
         let node = &json["nodes"][i as usize];
@@ -421,7 +425,10 @@ fn glb(b: &[u8]) -> Option<Raw> {
         }
         let Some(mesh) = node["mesh"].as_u64() else { continue };
         for part in json["meshes"][mesh as usize]["primitives"].as_array().into_iter().flatten() {
-            if part["mode"].as_u64().unwrap_or(4) != 4 || points.len() > MOST {
+            if points.len() > most || triangles.len() > most {
+                break;
+            }
+            if part["mode"].as_u64().unwrap_or(4) != 4 {
                 continue;
             }
             // Packed in ways that need a decoder of their own.
@@ -544,5 +551,15 @@ mod tests {
         let nested: Vec<String> = parts.chain([r#"{"mesh":0}"#.to_owned()]).collect();
         let all = model(&nested.join(","), 3);
         assert!(all < 2_000_000, "{all} points");
+
+        // A hundred parts with three points each, and all with the same thousand triangles.
+        let part = r#"{"attributes":{"POSITION":0},"indices":1}"#;
+        let json = format!(
+            r#"{{"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3}},{{"bufferView":1,"componentType":5121,"count":3000}}],"bufferViews":[{{}},{{"byteOffset":36}}]}}"#,
+            [part; 100].join(",")
+        );
+        let file = packed(&json, &[0; 3036]);
+        assert_eq!(glb(&file).unwrap().1.len(), 100_000);
+        assert_eq!(glb_up_to(&file, 5_000).unwrap().1.len(), 6_000, "one part more at most");
     }
 }

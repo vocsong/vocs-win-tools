@@ -173,7 +173,8 @@ fn svg(bytes: &[u8], most: u32) -> Option<Decoded> {
         return None;
     }
     let mut options = usvg::Options::default();
-    if memchr::memmem::find(bytes, b"<text").is_some() {
+    // It can have a prefix, as in `<svg:text>`.
+    if [&b"<text"[..], b":text"].iter().any(|t| memchr::memmem::find(bytes, t).is_some()) {
         options.fontdb = FONTS.clone();
     }
     // Files that it names are not opened. A picture has no business reading others.
@@ -373,6 +374,18 @@ mod tests {
         let p = Pixels { size: [1, 1], rgba: vec![100, 0, 0, 128] };
         let back = image::load_from_memory(&png(&p).unwrap()).unwrap().into_rgba8();
         assert_eq!(back.get_pixel(0, 0).0, [199, 0, 0, 128]);
+    }
+
+    /// Some programs write a prefix in front of everything.
+    #[test]
+    fn lettering_is_there_with_and_without_a_prefix() {
+        for (p, x) in [("", "xmlns"), ("svg:", "xmlns:svg")] {
+            let text = format!(
+                "<{p}svg {x}='http://www.w3.org/2000/svg' width='60' height='30'><{p}text y='20' font-family='Arial'>WWW</{p}text></{p}svg>"
+            );
+            let picture = svg(text.as_bytes(), 60).unwrap();
+            assert!(picture.pixels.rgba.as_chunks::<4>().0.iter().any(|c| c[3] > 0), "{p:?}");
+        }
     }
 
     /// As large as a wall, in a few bytes.

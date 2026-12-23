@@ -57,7 +57,8 @@ impl Shown {
             View::Text(t) => t.text.len() + t.tokens.len() * 8,
             // Every cell is a text of its own.
             View::Tables(sheets) => {
-                sheets.iter().flat_map(|s| &s.rows).map(|r| 24 + r.len() * 32).sum()
+                let rows = sheets.iter().flat_map(|s| &s.rows).map(|r| 24 + r.len() * 32);
+                rows.sum::<usize>() + sheets.iter().map(|s| s.letters()).sum::<usize>()
             }
             View::Model(mesh) => mesh.points.len() * 12 + mesh.triangles.len() * 12,
             _ => 0,
@@ -1013,10 +1014,9 @@ fn tables(ui: &mut Ui, p: &Palette, rect: Rect, sheets: &[Sheet], state: &mut St
                         x += w;
                         at.x < x
                     });
-                    if let Some(cell) =
-                        column.and_then(|c| sheet.rows.get(row.wrapping_sub(1))?.get(c))
-                    {
-                        ui.ctx().copy_text(cell.clone());
+                    let row = row.wrapping_sub(1);
+                    if let Some(column) = column.filter(|_| row < sheet.rows.len()) {
+                        ui.ctx().copy_text(sheet.cell(row, column).to_owned());
                         ui.ctx().data_mut(|d| d.insert_temp(Id::unique("copied"), ()));
                     }
                 }

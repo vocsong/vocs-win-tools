@@ -93,7 +93,8 @@ impl Globals {
         let mut waiting = None;
         let mut letters = 0;
         for (kind, data) in records(part) {
-            if letters > table::LETTERS {
+            let before = out.len();
+            if letters > table::LETTERS || before > table::CELLS {
                 break;
             }
             let (Some(row), Some(column)) = (le16(data, 0), le16(data, 2)) else { continue };
@@ -135,8 +136,8 @@ impl Globals {
                 }
                 _ => None,
             };
-            letters += value.as_ref().map_or(0, String::len);
             out.extend(value.map(|v| (at.0, at.1, v)));
+            letters += out[before..].iter().map(|(.., text)| text.len()).sum::<usize>();
         }
         out
     }
@@ -542,5 +543,14 @@ mod tests {
         let cells = all.cells(&record(0x00FD, &[0; 10]).repeat(20_000));
         let text: usize = cells.iter().map(|(.., t)| t.len()).sum();
         assert!(text <= 70 << 20, "{text} letters");
+    }
+
+    /// Many sheets can lead to the same place in the file, so this counts again and again.
+    #[test]
+    fn numbers_side_by_side_are_counted_too() {
+        let all = Globals { modern: true, ..Globals::default() };
+        let many = [&[0; 4][..], &[0; 6].repeat(255), &[0; 2]].concat();
+        let cells = all.cells(&record(0x00BD, &many).repeat(10_000));
+        assert!(cells.len() <= table::CELLS + 300, "{} cells", cells.len());
     }
 }

@@ -59,8 +59,8 @@ const SIGNS: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 fn is_reserved(name: &str) -> bool {
     const RESERVED: [&str; 4] = ["con", "prn", "aux", "nul"];
     let stem = name.split('.').next().unwrap_or_default().to_lowercase();
-    let numbered =
-        |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+    let number = |n: &str| matches!(n, "¹" | "²" | "³") || matches!(n.as_bytes(), [b'1'..=b'9']);
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(number);
     RESERVED.contains(&stem.as_str()) || numbered("com") || numbered("lpt")
 }
 
@@ -150,6 +150,7 @@ mod tests {
             ("a.txt:Zone.Identifier", "a.txt_Zone.Identifier"),
             ("NUL.tar.gz", "NUL_.tar.gz"),
             ("com1", "com1_"),
+            ("LPT².txt", "LPT²_.txt"),
             ("end. ", "end._"),
             ("...", ".._"),
             ("a\tb", "a_b"),

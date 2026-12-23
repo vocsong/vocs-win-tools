@@ -13,8 +13,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    GetFileInformationByHandle, MoveFileW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+    GetFileInformationByHandle, MoveFileW, SetFileAttributesW,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
@@ -478,15 +479,10 @@ impl Op {
             }
             Self::Extract { archive, to } => {
                 std::fs::create_dir(long(&to)).map_err(|e| reason(&e))?;
-                let links = unpack(&archive, &to).inspect_err(|_| {
+                let note = unpack(&archive, &to).inspect_err(|_| {
                     // Only goes if nothing came out.
                     let _ = std::fs::remove_dir(&to);
                 })?;
-                let note = match links {
-                    0 => None,
-                    1 => Some("One link was left out".into()),
-                    n => Some(format!("{n} links were left out")),
-                };
                 let made = vec![to];
                 Ok(Done {
                     undo: Some(Undo::new(How::Remove(made.clone()))),
@@ -928,10 +924,43 @@ fn zip_time(modified: i64) -> zip::DateTime {
         .unwrap_or_default()
 }
 
-/// Says how many links were left out. One can lead anywhere, also to a server, where Windows would
-/// sign in by itself.
-fn unpack(archive: &Path, to: &Path) -> Result<usize, String> {
-    let origin = origin::read(archive);
+/// What did not come out of an archive.
+#[derive(Default)]
+struct Left {
+    links: usize,
+    files: usize,
+    /// Why the first of the files did not.
+    why: Option<String>,
+}
+
+impl Left {
+    fn file(&mut self, name: &str, why: &str) {
+        self.files += 1;
+        self.why.get_or_insert_with(|| format!("{name}: {why}"));
+    }
+
+    /// Nobody misses the links, but the files.
+    fn told(self) -> Result<Option<String>, String> {
+        let links = match self.links {
+            0 => None,
+            1 => Some("One link was left out".to_owned()),
+            n => Some(format!("{n} links were left out")),
+        };
+        let Some(why) = self.why else { return Ok(links) };
+        let files = match self.files {
+            1 => "One file is missing".to_owned(),
+            n => format!("{n} files are missing"),
+        };
+        let links = links.map(|l| l + ". ").unwrap_or_default();
+        Err(format!("{links}{files}. {why}"))
+    }
+}
+
+/// Links are left out. One can lead anywhere, also to a server, where Windows would sign in by
+/// itself.
+fn unpack(archive: &Path, to: &Path) -> Result<Option<String>, String> {
+    let origin = origin::read(archive).filter(|_| origin::is_kept_in(to));
+    let origin = origin.as_deref();
     let file = std::fs::File::open(long(archive)).map_err(|e| reason(&e))?;
     if let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) {
         let all = 0..zip.len();
@@ -943,43 +972,35 @@ fn unpack(archive: &Path, to: &Path) -> Result<usize, String> {
         let known = [CompressionMethod::Stored, CompressionMethod::Deflated];
         let mut other = |i| zip.by_index_raw(i).is_ok_and(|f| !known.contains(&f.compression()));
         if !all.clone().any(&mut other) {
-            return unzip(&mut zip, to, origin.as_deref());
+            return unzip(&mut zip, to, origin).told();
         }
     }
+    // It knows nothing of marks, and makes every link. So nobody should see the folder before that
+    // is settled, also for what came out before it gave up.
+    hide(to, true);
     let mut tar = tar();
     tar.arg("-xf").arg(archive).arg("-C").arg(to);
     let done = finish(tar);
-    // Also what came out before it gave up.
-    let links = settle(to, origin.as_deref());
-    done.map(|()| links)
+    let left = settle(to, origin);
+    hide(to, false);
+    done.and_then(|()| left.told())
 }
 
 /// File by file, so that one that does not work leaves the others alone.
-fn unzip<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
-    to: &Path,
-    origin: Option<&[u8]>,
-) -> Result<usize, String> {
-    let (mut links, mut missing, mut first) = (0, 0, None);
+fn unzip<R: Read + Seek>(zip: &mut ZipArchive<R>, to: &Path, origin: Option<&[u8]>) -> Left {
+    let mut left = Left::default();
     for i in 0..zip.len() {
-        let done = match zip.by_index(i) {
-            Ok(f) if f.is_symlink() => {
-                links += 1;
-                continue;
+        match zip.by_index(i) {
+            Ok(f) if f.is_symlink() => left.links += 1,
+            Ok(mut f) => {
+                if let Err(why) = take_out(&mut f, to, origin) {
+                    left.file(f.name(), &why);
+                }
             }
-            Ok(mut f) => take_out(&mut f, to, origin).map_err(|e| format!("{}: {e}", f.name())),
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(why) = done {
-            missing += 1;
-            first.get_or_insert(why);
+            Err(e) => left.file(&format!("Number {}", i + 1), &e.to_string()),
         }
     }
-    match first {
-        None => Ok(links),
-        Some(why) if missing == 1 => Err(format!("One file is missing. {why}")),
-        Some(why) => Err(format!("{missing} files are missing. {why}")),
-    }
+    left
 }
 
 fn take_out(
@@ -1015,35 +1036,53 @@ fn take_out(
         file => file,
     }
     .map_err(io)?;
-    // Before there is anything in it that could be started.
-    if let Some(origin) = origin {
-        origin::write(&path, origin);
-    }
-    std::io::copy(f, &mut file).map(drop).map_err(|e| {
+    // The mark comes before there is anything in it that could be started.
+    let marked = origin.map_or(Ok(()), |origin| origin::write(&path, origin));
+    marked.and_then(|()| std::io::copy(f, &mut file)).map(drop).map_err(|e| {
         let _ = std::fs::remove_file(long(&path));
         reason(&e)
     })
 }
 
 /// What `unzip` does along the way, for something that Windows unpacked.
-fn settle(to: &Path, origin: Option<&[u8]>) -> usize {
-    let mut links = 0;
+fn settle(to: &Path, origin: Option<&[u8]>) -> Left {
+    let mut left = Left::default();
     let mut waiting = vec![to.to_owned()];
     while let Some(folder) = waiting.pop() {
-        for e in super::list::read(&folder).unwrap_or_default() {
+        let entries = super::list::read(&folder).unwrap_or_else(|e| {
+            left.file(&folder.file_name().unwrap_or_default().to_string_lossy(), &reason(&e));
+            Vec::new()
+        });
+        for e in entries {
             let path = e.path(&folder);
+            let long = long(&path);
             if e.link {
-                let long = long(&path);
+                left.links += 1;
                 let gone = std::fs::remove_file(&long).or_else(|_| std::fs::remove_dir(&long));
-                links += usize::from(gone.is_ok());
+                if gone.is_err() {
+                    left.file(&e.name, "This is a link, and it could not be removed.");
+                }
             } else if e.is_folder() {
                 waiting.push(path);
-            } else if let Some(origin) = origin {
-                origin::write(&path, origin);
+            } else if let Some(origin) = origin
+                && let Err(why) = origin::add(&path, origin)
+            {
+                // Better no file than one that Windows starts without a warning.
+                let _ = std::fs::remove_file(&long);
+                left.file(&e.name, &reason(&why));
             }
         }
     }
-    links
+    left
+}
+
+fn hide(folder: &Path, on: bool) {
+    let name = Wide::new(long(folder));
+    unsafe {
+        let now = FILE_FLAGS_AND_ATTRIBUTES(GetFileAttributesW(name.as_pcwstr()));
+        let then = if on { now | FILE_ATTRIBUTE_HIDDEN } else { now & !FILE_ATTRIBUTE_HIDDEN };
+        let _ = SetFileAttributesW(name.as_pcwstr(), then);
+    }
 }
 
 /// The archiver that comes with Windows. It reads and writes far more than its name says.
@@ -1431,7 +1470,11 @@ mod tests {
             let archive = match ending {
                 "zip" => zipped(&s, |z| add(z, "dir/tool.exe", b"MZ")),
                 _ => {
-                    s.file(r"dir\tool.exe", b"MZ");
+                    let tool = s.file(r"dir\tool.exe", b"MZ");
+                    // It comes out as write-protected as it went in.
+                    let mut rights = std::fs::metadata(&tool).unwrap().permissions();
+                    rights.set_readonly(true);
+                    std::fs::set_permissions(&tool, rights).unwrap();
                     let archive = s.path().join("in.tar.gz");
                     let mut tar = tar();
                     tar.args(["-caf", "in.tar.gz", "dir"]).current_dir(s.path());
@@ -1463,7 +1506,50 @@ mod tests {
         let (done, names) = unpacked(&s, &archive);
         assert!(begin.elapsed().as_secs() < 5, "asked a server: {:?}", begin.elapsed());
         assert_eq!(names, ["first.txt", "last.txt"]);
-        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(done.unwrap().note.as_deref(), Some("One link was left out"));
+        // Windows' own archiver makes them where it may, which is not everywhere.
+        std::fs::remove_dir_all(s.path().join("out")).unwrap();
+        let (done, names) = unpacked(&s, &s.file("in.tar", &tar_with_a_link()));
+        assert_eq!(names, ["first.txt"]);
+        if let Ok(done) = done {
+            assert_eq!(done.note.as_deref(), Some("One link was left out"));
+        }
+        assert!(!is_hidden(&s.path().join("out")), "only while it is not settled");
+    }
+
+    fn is_hidden(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0
+    }
+
+    /// `first.txt`, and `link.txt` that leads to it. Written by hand, as few may make a link.
+    fn tar_with_a_link() -> Vec<u8> {
+        let part = |name: &str, kind: &str, to: &str, size: usize| {
+            let mut head = [0u8; 512];
+            let size = format!("{size:011o}");
+            for (at, text) in [
+                (0, name),
+                (100, "0000644"),
+                (108, "0000000"),
+                (116, "0000000"),
+                (124, &size),
+                (136, "00000000000"),
+                (148, "        "),
+                (156, kind),
+                (157, to),
+                (257, "ustar"),
+                (263, "00"),
+            ] {
+                head[at..at + text.len()].copy_from_slice(text.as_bytes());
+            }
+            let sum: u32 = head.iter().map(|b| u32::from(*b)).sum();
+            head[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            head
+        };
+        let mut contents = [0u8; 512];
+        contents[0] = b'1';
+        let link = part("link.txt", "2", "first.txt", 0);
+        [&part("first.txt", "0", "", 1)[..], &contents, &link, &[0; 1024]].concat()
     }
 
     #[test]
@@ -1508,12 +1594,36 @@ mod tests {
         let archive = zipped(&s, |z| {
             add(z, "first.txt", b"1");
             add(z, "../outside.txt", b"2");
+            let options = zip::write::SimpleFileOptions::default();
+            z.add_symlink("link.txt", "first.txt", options).unwrap();
             add(z, "last.txt", b"3");
         });
         let (done, names) = unpacked(&s, &archive);
         assert_eq!(names, ["first.txt", "last.txt"]);
-        assert!(done.is_err_and(|e| e.contains("outside.txt")), "says what is missing");
+        let told = "One link was left out. One file is missing. ../outside.txt: It would lead out of the folder.";
+        assert_eq!(done, Err(told.into()));
         assert!(!s.path().join("outside.txt").exists());
+    }
+
+    #[test]
+    fn a_damaged_file_is_named_and_does_not_come_out() {
+        let s = Scratch::new("damaged");
+        let archive = zipped(&s, |z| {
+            use std::io::Write;
+            let options = zip::write::SimpleFileOptions::default();
+            let options = options.compression_method(CompressionMethod::Stored);
+            z.start_file("bad.txt", options).unwrap();
+            z.write_all(b"as it was").unwrap();
+            add(z, "good.txt", b"1");
+        });
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let at = memchr::memmem::find(&bytes, b"as it was").unwrap();
+        bytes[at] = b'X';
+        std::fs::write(&archive, bytes).unwrap();
+        let (done, names) = unpacked(&s, &archive);
+        assert_eq!(names, ["good.txt"]);
+        let told = done.unwrap_err();
+        assert!(told.starts_with("One file is missing. bad.txt: "), "{told}");
     }
 
     /// Packed with bzip2.

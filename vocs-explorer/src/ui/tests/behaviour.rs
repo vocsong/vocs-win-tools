@@ -514,7 +514,9 @@ fn what_is_only_in_the_cloud_takes_up_no_space() {
         ("a folder that is not", "trip 0 B, 64.0 MB more in the cloud"),
         ("a file that is not", "away.jpg 0 B, 5.00 MB more in the cloud"),
     ] {
-        assert!(stage.says(says), "{name} should say: {says}");
+        // A late note about a change can make it add up once more.
+        println!("{name}");
+        stage.wait_until_it_says(says);
     }
     // What takes up space comes first, then what would if it were downloaded.
     let top = |name: &str| stage.row(name).top();
@@ -591,8 +593,11 @@ fn many_large_photos_do_not_fill_the_memory() {
     let each = side * (side * 4 / 5) * 4;
     for i in 0..6 {
         stage.select(&format!("{i}.bmp"));
-        let (kept, shown) = stage.app().look.weights();
-        assert_eq!(shown / 100_000, each / 100_000, "once, and not on both sides");
+        // A late note about a change can make it load once more.
+        stage.wait_for("it is there once, and not on both sides", |app| {
+            app.look.weights().1 / 100_000 == each / 100_000
+        });
+        let kept = stage.app().look.weights().0;
         assert!(kept <= 96 << 20, "{kept} after {i}");
     }
     // Going back to the last one still costs nothing.

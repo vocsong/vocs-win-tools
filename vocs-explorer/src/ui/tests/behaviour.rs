@@ -632,3 +632,30 @@ fn deselecting_the_focused_file_reconciles_preview_and_rename() {
         assert_eq!(stage.app().s.renaming.as_ref().unwrap().path, scratch.path().join("b2.txt"));
     }
 }
+
+/// The line "In the folders below" is as high as a row, but it is none.
+#[test]
+fn a_frame_takes_what_it_touches_on_both_sides_of_the_line() {
+    let s = small("frame");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    stage.type_text("txt");
+    assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt", "deep.txt"]);
+    let rows = ["b2.txt", "b10.txt", "b3.txt", "deep.txt"].map(|n| stage.row(n));
+    let [first, second, third, last] = rows;
+    let x = third.left() + 300.0;
+    let line = pos2(x, (second.bottom() + third.top()) / 2.0);
+    let below = pos2(x, last.bottom() + 40.0);
+    let at = |row: Rect| pos2(x + 50.0, row.center().y);
+    for (from, to, touched) in [
+        (line, at(third), vec!["b3.txt"]),
+        (line, at(second), vec!["b10.txt"]),
+        (line, at(first), vec!["b2.txt", "b10.txt"]),
+        (line, line + vec2(50.0, 4.0), vec![]),
+        (below, at(last), vec!["deep.txt"]),
+        (below, at(third), vec!["b3.txt", "deep.txt"]),
+        (below, at(second), vec!["b10.txt", "b3.txt", "deep.txt"]),
+    ] {
+        stage.pull(from, to);
+        assert_eq!(stage.chosen(), touched, "from {from:?} to {to:?}");
+    }
+}

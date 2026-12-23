@@ -471,6 +471,18 @@ mod tests {
         assert!(Query::parse("node").problem.is_none());
     }
 
+    /// Everything else would end, as with `vtm kill -9`, which means something else on other systems.
+    #[test]
+    fn leaving_something_out_is_not_enough_to_end_the_rest() {
+        for invalid in ["-9", "-node", "!node -python", "node | -python", "-python or node"] {
+            assert!(Query::for_termination(invalid).is_err(), "{invalid}");
+        }
+        for valid in ["node -python", "-python node", "node -a | python -b", "--port"] {
+            assert_eq!(Query::for_termination(valid).err(), None, "{valid}");
+        }
+        assert!(Query::parse("-node").problem.is_none(), "fine for looking at the list");
+    }
+
     #[test]
     fn termination_requires_complete_alternatives() {
         for invalid in [

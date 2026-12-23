@@ -4,8 +4,8 @@ use super::theme::Palette;
 use crate::sys::arrive;
 use eframe::egui::{Color32, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::Cell;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -132,9 +132,6 @@ impl Window {
     }
 }
 
-static PASTE: AtomicBool = AtomicBool::new(false);
-static ERASE: AtomicBool = AtomicBool::new(false);
-
 /// Keys that egui does not pass on as what they are.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Special {
@@ -144,9 +141,14 @@ pub struct Special {
     pub erase: bool,
 }
 
+thread_local! {
+    /// Of the window that belongs to this thread. No other one may take them for its own.
+    static PRESSED: Cell<Special> = const { Cell::new(Special { paste: false, erase: false }) };
+}
+
 /// What was pressed since the last call.
 pub fn special_keys() -> Special {
-    Special { paste: PASTE.swap(false, Relaxed), erase: ERASE.swap(false, Relaxed) }
+    PRESSED.take()
 }
 
 unsafe extern "system" fn notice_keys(
@@ -161,10 +163,11 @@ unsafe extern "system" fn notice_keys(
         if message == WM_KEYDOWN {
             let down = |key: VIRTUAL_KEY| GetKeyState(i32::from(key.0)) < 0;
             let is = |key: VIRTUAL_KEY| w.0 == usize::from(key.0);
+            let before = PRESSED.get();
             if is(VK_V) && down(VK_CONTROL) && !down(VK_SHIFT) {
-                PASTE.store(true, Relaxed);
+                PRESSED.set(Special { paste: true, ..before });
             } else if is(VK_DELETE) && down(VK_SHIFT) {
-                ERASE.store(true, Relaxed);
+                PRESSED.set(Special { erase: true, ..before });
             }
         }
         DefSubclassProc(window, message, w, l)

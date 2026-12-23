@@ -159,7 +159,7 @@ fn body(ui: &mut Ui, shell: &mut Shell, f: &Finding, last: &CheckUp) {
             }
         }
         let quiet = Button::new(RichText::new("Ignore").color(p.dim)).frame_when_inactive(false);
-        let r = ui.add(quiet).on_hover_text("Never mention this again. Settings can bring it back");
+        let r = ui.add(quiet).on_hover_text("Not mentioned again, unless it gets worse");
         if named(r, Role::Button, &format!("Ignore: {}", f.title)).clicked() {
             shell.ignore(f);
         }

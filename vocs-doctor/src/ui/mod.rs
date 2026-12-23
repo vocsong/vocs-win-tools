@@ -17,7 +17,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
-use crate::model::config::{Config, Ignored, Theme};
+use crate::model::config::{Config, Theme};
 use crate::model::doctor::Doctor;
 use crate::model::finding::Finding;
 use crate::model::fix::{Fix, Trial};
@@ -117,16 +117,15 @@ impl Shell {
     }
 
     pub fn ignore(&mut self, finding: &Finding) {
-        let (id, title) = (finding.id.clone(), finding.title.clone());
-        self.config.ignored.push(Ignored { id, title });
-        self.notes.good("It is not mentioned any more. Settings can bring it back.");
+        self.config.ignore(finding);
+        self.notes.good("Not mentioned again, unless it gets worse. Settings can bring it back.");
     }
 
     /// The findings that are to be shown, the worst first.
     pub fn findings(&self) -> Vec<Finding> {
         let last = self.doctor.last();
         let mut all = last.map(|l| l.findings()).unwrap_or_default();
-        all.retain(|f| !self.config.ignores(&f.id));
+        all.retain(|f| !self.config.ignores(f));
         all
     }
 }
@@ -241,12 +240,25 @@ impl App {
         let ctx = ui.ctx().clone();
         let p = Palette::of(ui.visuals());
         self.shortcuts(&ctx);
+        self.hold_open(&ctx);
         self.chrome(ui, p);
         dialogs::show(&mut self.shell, &ctx);
         self.shell.notes.show(&ctx);
         if let Some(go) = self.shell.go.take() {
             self.go(&ctx, &go);
             ctx.request_repaint();
+        }
+    }
+
+    /// Whatever this app has started ends with it, and a repair of Windows must not end halfway.
+    fn hold_open(&mut self, ctx: &egui::Context) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        let running = self.shell.dialog.as_mut().filter(|d| closing && d.is_running());
+        if let Some(dialog) = running {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            dialog.reveal();
+            let text = "Wait until this is done, or stop it. Then the window can close.";
+            self.shell.notes.problem(text);
         }
     }
 

@@ -61,12 +61,12 @@ impl CheckUp {
         self.checked.iter().filter(|c| c.outcome == Outcome::NeedsAdmin).count()
     }
 
-    pub fn tally(&self, area: Area, ignored: impl Fn(&str) -> bool) -> Tally {
+    pub fn tally(&self, area: Area, ignored: impl Fn(&Finding) -> bool) -> Tally {
         let mut out = Tally::default();
         for c in self.checked.iter().filter(|c| c.area == area) {
             match &c.outcome {
                 Outcome::Found(found) => {
-                    for f in found.iter().filter(|f| !ignored(&f.id)) {
+                    for f in found.iter().filter(|f| !ignored(f)) {
                         *(if f.is_problem() { &mut out.problems } else { &mut out.tips }) += 1;
                         out.worst = out.worst.max(Some(f.severity));
                     }
@@ -205,7 +205,8 @@ mod tests {
         let c = check_up(&f);
         let tally = c.tally(Area::Security, |_| false);
         assert_eq!((tally.problems, tally.tips, tally.worst), (1, 1, Some(Severity::Serious)));
-        assert_eq!(c.tally(Area::Security, |id| id == "file-sharing").worst, Some(Severity::Tip));
+        let ignored = |f: &Finding| f.id == "file-sharing";
+        assert_eq!(c.tally(Area::Security, ignored).worst, Some(Severity::Tip));
         assert_eq!(c.tally(Area::Storage, |_| false), Tally::default());
     }
 

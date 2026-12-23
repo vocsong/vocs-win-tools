@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::model::fix::Action;
+use crate::model::happenings::What;
 use crate::sys::act::Watched;
 use crate::ui::dialogs::Dialog;
 use eframe::egui::Rect;
@@ -60,6 +61,48 @@ fn what_is_ignored_is_gone_until_somebody_wants_it_back() {
     s.click("Show again");
     s.go(Page::Overview);
     assert!(s.says(&head) && s.says("4 things need attention"));
+}
+
+#[test]
+fn what_is_ignored_comes_back_when_it_gets_worse() {
+    let mut s = demo_pc();
+    let (title, head) = finding(&mut s, "blue-screens");
+    s.click(&format!("Ignore: {title}"));
+    assert!(!s.says(&head));
+    // Three more within a week make it critical.
+    let mut worse = demo::facts();
+    for days in [1, 2, 3] {
+        let dump = String::new();
+        worse = worse.happened(days, What::BlueScreen { code: 0xD1, params: [0; 4], dump });
+    }
+    let config = s.app().shell.config.clone();
+    let mut s = Stage::of((1180.0, 2400.0), worse, |app| app.shell.config = config);
+    let (_, head) = finding(&mut s, "blue-screens");
+    assert!(head.starts_with("Critical: 7 blue screens") && s.says(&head));
+}
+
+/// Asks to close the window, as a click on its cross does. Says whether it stays open.
+fn stays_open(s: &mut Stage) -> bool {
+    let window = s.0.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default();
+    window.events.push(egui::ViewportEvent::Close);
+    s.0.step();
+    let output = &s.0.output().viewport_output[&egui::ViewportId::ROOT];
+    output.commands.contains(&ViewportCommand::CancelClose)
+}
+
+#[test]
+fn the_window_does_not_close_in_the_middle_of_a_repair() {
+    let mut s = demo_pc();
+    assert!(!stays_open(&mut s), "nothing is going on");
+    let watched = scanning(&mut s);
+    s.0.get_by_label("Go on in the background").click();
+    s.0.run_steps(4);
+    assert!(stays_open(&mut s));
+    s.0.run_steps(4);
+    assert!(s.says("Go on in the background"), "shows what it is waiting for");
+    watched.end(Ok("The quick scan is done".into()));
+    s.settle();
+    assert!(!stays_open(&mut s));
 }
 
 #[test]

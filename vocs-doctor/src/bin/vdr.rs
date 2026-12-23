@@ -259,7 +259,7 @@ fn look() -> (CheckUp, Vec<Finding>, usize) {
     let path = home.map(|h| h.join("config.json"));
     let config = path.filter(|p| p.exists()).map(|p| Config::load(&p)).unwrap_or_default();
     let (ignored, findings): (Vec<Finding>, _) =
-        last.findings().into_iter().partition(|f| config.ignores(&f.id));
+        last.findings().into_iter().partition(|f| config.ignores(f));
     (last, findings, ignored.len())
 }
 

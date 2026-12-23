@@ -207,7 +207,7 @@ impl Overview {
             let at =
                 vec2((i % columns) as f32 * (each + GAP), (i / columns) as f32 * (HEIGHT + GAP));
             let rect = Rect::from_min_size(place.min + at, vec2(each, HEIGHT));
-            let tally = last.map(|l| l.tally(area, |id| shell.config.ignores(id)));
+            let tally = last.map(|l| l.tally(area, |f| shell.config.ignores(f)));
             if tile(ui, rect, area, tally, self.area == Some(area), checking) {
                 self.area = if self.area == Some(area) { None } else { Some(area) };
             }

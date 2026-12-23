@@ -1,5 +1,6 @@
 //! Settings, kept in `%APPDATA%\vocs-doctor\config.json`, and how all files of this app are written.
 
+use super::finding::{Finding, Severity};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -12,12 +13,13 @@ pub enum Theme {
     Light,
 }
 
-/// A finding that somebody does not want to see again.
+/// A finding that somebody does not want to see again, unless it gets worse.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ignored {
     pub id: String,
     /// As it was called then, to recognise it in the settings.
     pub title: String,
+    pub severity: Severity,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,8 +90,14 @@ impl Config {
         save(self, path)
     }
 
-    pub fn ignores(&self, id: &str) -> bool {
-        self.ignored.iter().any(|i| i.id == id)
+    pub fn ignore(&mut self, f: &Finding) {
+        self.ignored.retain(|i| i.id != f.id);
+        let (id, title) = (f.id.clone(), f.title.clone());
+        self.ignored.push(Ignored { id, title, severity: f.severity });
+    }
+
+    pub fn ignores(&self, f: &Finding) -> bool {
+        self.ignored.iter().any(|i| i.id == f.id && f.severity <= i.severity)
     }
 }
 
@@ -129,6 +137,7 @@ pub fn save<T: Serialize>(value: &T, path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::finding::Area;
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
@@ -139,11 +148,17 @@ mod tests {
     fn survives_being_saved_and_damaged() {
         let folder = folder("saved");
         let path = folder.join("config.json");
-        let ignored = vec![Ignored { id: "x".into(), title: "X".into() }];
-        let config = Config { theme: Theme::Light, zoom: 1.25, ignored, ..Config::default() };
+        let of = |id: &str, severity| Finding::new(id, Area::Storage, severity, "X", "");
+        let mut config = Config { theme: Theme::Light, zoom: 1.25, ..Config::default() };
+        config.ignore(&of("x", Severity::Warning));
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
-        assert!(config.ignores("x") && !config.ignores("y"));
+        assert!(
+            config.ignores(&of("x", Severity::Tip)) && !config.ignores(&of("y", Severity::Tip))
+        );
+        assert!(!config.ignores(&of("x", Severity::Serious)), "it got worse");
+        config.ignore(&of("x", Severity::Serious));
+        assert!(config.ignores(&of("x", Severity::Serious)) && config.ignored.len() == 1);
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Config::load(&path), Config::default());
         assert!(path.with_extension("json.bad").exists(), "kept, not lost");

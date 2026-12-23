@@ -130,7 +130,7 @@ impl Everything {
 
 /// The title of a finding, which leads to it.
 fn found(ui: &mut Ui, shell: &mut Shell, f: &Finding, p: &Palette) {
-    if shell.config.ignores(&f.id) {
+    if shell.config.ignores(f) {
         let text = format!("{} (ignored)", f.title);
         ui.add(Label::new(RichText::new(text).color(p.dim)).wrap());
         return;

@@ -10,6 +10,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -26,6 +27,9 @@ use windows_core::implement;
 
 /// Hands over a line of output, and whether the next one replaces it. Says whether to go on.
 type Tell<'a> = &'a dyn Fn(&str, bool) -> bool;
+
+/// How often it asks whether a browser was opened.
+const AGAIN: Duration = Duration::from_millis(500);
 
 /// Does what a plan says. `before` is what another part of it has freed already. `moved` gets the
 /// paths of the files that are in the recycle bin now.
@@ -58,7 +62,23 @@ pub fn run(plan: &Plan, before: u64, tell: Tell<'_>, moved: &mut Vec<String>) ->
                             stays(program);
                             break;
                         }
-                        sweep(&[part], &tally, watch);
+                        // It may also be opened in the middle of a large folder.
+                        let mut asked = Instant::now();
+                        let mut opened = None;
+                        sweep(&[part], &tally, || {
+                            watch();
+                            if asked.elapsed() >= AGAIN && !tally.stop.load(Relaxed) {
+                                asked = Instant::now();
+                                opened = open();
+                                tally.stop.store(opened.is_some(), Relaxed);
+                            }
+                        });
+                        if let Some((_, program)) = opened {
+                            // Nobody said stop, so the rest of the plan goes on.
+                            tally.stop.store(false, Relaxed);
+                            stays(program);
+                            break;
+                        }
                     }
                 }
             }

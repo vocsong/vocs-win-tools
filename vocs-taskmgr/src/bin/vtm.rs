@@ -148,21 +148,21 @@ struct Live {
 }
 
 impl Live {
-    fn start(machine: &Machine) -> Self {
+    fn start(machine: &Machine) -> Result<Self, String> {
         let mut sampler = Sampler::new(&machine.cpu);
         let slow = Slow {
             services: Arc::new(services::list(|name| Arc::new(services::config_of(name)))),
             volumes: Arc::new(disk::volumes()),
             ..Default::default()
         };
-        let last = sampler.tick(None, &slow, None).snapshot;
-        Self { sampler, slow, last }
+        let last = sampler.tick(None, &slow, None)?.snapshot;
+        Ok(Self { sampler, slow, last })
     }
 
-    fn next(&mut self, wait: Duration) -> &Snapshot {
+    fn next(&mut self, wait: Duration) -> Result<&Snapshot, String> {
         std::thread::sleep(wait);
-        self.last = self.sampler.tick(Some(&self.last), &self.slow, None).snapshot;
-        &self.last
+        self.last = self.sampler.tick(Some(&self.last), &self.slow, None)?.snapshot;
+        Ok(&self.last)
     }
 }
 
@@ -217,8 +217,8 @@ const COLUMNS: [Column; 9] = [
 
 fn list(o: &Options, tree: bool) -> Result<(), String> {
     let q = query(o)?;
-    let mut live = Live::start(&Machine::read());
-    let s = live.next(Duration::from_millis(500));
+    let mut live = Live::start(&Machine::read())?;
+    let s = live.next(Duration::from_millis(500))?;
     if o.json {
         let found: Vec<Value> = built(s, &q, o, tree)
             .rows
@@ -285,10 +285,10 @@ fn print_processes(s: &Snapshot, q: &Query, o: &Options, tree: bool, lines: usiz
 fn top(o: &Options) -> Result<(), String> {
     let q = query(o)?;
     let machine = Machine::read();
-    let mut live = Live::start(&machine);
+    let mut live = Live::start(&machine)?;
     let mut wait = Duration::from_millis(300);
     loop {
-        let s = live.next(wait);
+        let s = live.next(wait)?;
         print!("\x1b[H\x1b[J");
         summary(&machine, s);
         println!();
@@ -315,7 +315,7 @@ fn summary(m: &Machine, s: &Snapshot) {
 
 fn ports(o: &Options) -> Result<(), String> {
     let wanted = o.words.first().map(|w| port_number(w)).transpose()?;
-    let live = Live::start(&Machine::read());
+    let live = Live::start(&Machine::read())?;
     let s = &live.last;
     let mut found: Vec<_> = s
         .conns
@@ -370,8 +370,11 @@ fn port_number(text: &str) -> Result<u16, String> {
 }
 
 fn kill_port(o: &Options) -> Result<(), String> {
-    let port = port_number(o.words.first().ok_or("Which port? For example: vtm kill-port 3000")?)?;
-    let live = Live::start(&Machine::read());
+    let [word] = o.words.as_slice() else {
+        return Err("Specify exactly one port. For example: vtm kill-port 3000".into());
+    };
+    let port = port_number(word)?;
+    let live = Live::start(&Machine::read())?;
     let found: Vec<&Proc> = live.last.procs.iter().filter(|p| p.ports.contains(&port)).collect();
     if found.is_empty() {
         return Err(format!("Nothing is listening on port {port}."));
@@ -379,17 +382,23 @@ fn kill_port(o: &Options) -> Result<(), String> {
     end(&found, o)
 }
 
-fn kill(o: &Options) -> Result<(), String> {
-    if o.words.is_empty() {
+fn termination_query(words: &[String]) -> Result<Query, String> {
+    if words.is_empty() || words.iter().any(|w| w.trim().is_empty()) {
         return Err("Say what to end, for example: vtm kill node cwd:shop".into());
     }
     // A bare number means exactly that PID here, not anything that mentions it.
-    let q = match o.words[..] {
-        [ref one] if one.parse::<u32>().is_ok() => Query::parse(&format!("pid:{one}")),
-        _ => query(o)?,
-    };
-    let mut live = Live::start(&Machine::read());
-    let s = live.next(Duration::from_millis(300));
+    if let [one] = words
+        && let Ok(pid) = one.trim().parse::<u32>()
+    {
+        return Query::for_termination(&format!("pid:{pid}"));
+    }
+    Query::for_termination(&words.join(" "))
+}
+
+fn kill(o: &Options) -> Result<(), String> {
+    let q = termination_query(&o.words)?;
+    let mut live = Live::start(&Machine::read())?;
+    let s = live.next(Duration::from_millis(300))?;
     let me = std::process::id();
     let found: Vec<&Proc> =
         s.alive().filter(|p| p.key.pid > 4 && p.key.pid != me && q.matches(p, s.at)).collect();
@@ -450,7 +459,7 @@ fn find_locks(o: &Options) -> Result<(), String> {
 
 fn conns(o: &Options) -> Result<(), String> {
     let q = query(o)?;
-    let live = Live::start(&Machine::read());
+    let live = Live::start(&Machine::read())?;
     let s = &live.last;
     let mut found: Vec<_> = s
         .conns
@@ -569,6 +578,9 @@ fn insights(o: &Options) -> Result<(), String> {
     if !o.json && std::io::stderr().is_terminal() {
         eprint!("\r                    \r");
     }
+    if let Some(error) = engine.sample_error() {
+        return Err(error);
+    }
     let found = engine.insights();
     if o.json {
         let rows = found.iter().map(|i| {
@@ -596,9 +608,9 @@ fn insights(o: &Options) -> Result<(), String> {
 
 fn info(o: &Options) -> Result<(), String> {
     let m = Machine::read();
-    let mut live = Live::start(&m);
+    let mut live = Live::start(&m)?;
     live.slow.sensors = Arc::new(GpuSampler::open().sensors());
-    let s = live.next(Duration::from_secs(1));
+    let s = live.next(Duration::from_secs(1))?;
     if o.json {
         return print_json(&json!({
             "os": m.os,
@@ -701,7 +713,7 @@ fn bench() -> Result<(), String> {
     let begin = Instant::now();
     let mut sampler = Sampler::new(&machine.cpu);
     let opened = begin.elapsed();
-    let first = sampler.tick(None, &Slow::default(), None).snapshot;
+    let first = sampler.tick(None, &Slow::default(), None)?.snapshot;
     let c = first.cost;
     println!("What this PC is:   {facts:.1?}");
     println!("Opening counters:  {opened:.1?}");
@@ -712,11 +724,11 @@ fn bench() -> Result<(), String> {
     );
     drop(sampler);
     let begin = Instant::now();
-    let mut live = Live::start(&machine);
+    let mut live = Live::start(&machine)?;
     println!("With services:     {:.1?} (read on their own thread in the app)", begin.elapsed());
     let mut costs = Vec::new();
     for _ in 0..20 {
-        costs.push(live.next(Duration::from_millis(100)).cost);
+        costs.push(live.next(Duration::from_millis(100))?.cost);
     }
     let mut each: HashMap<&str, Vec<u32>> = HashMap::new();
     for c in &costs {
@@ -859,5 +871,18 @@ fn enable_colors() {
         {
             let _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kill_validation_is_strict_even_for_a_bare_number() {
+    assert!(termination_query(&[]).is_err());
+    for incomplete in ["name:", " ", "or", "cpu>", ""] {
+        assert!(termination_query(&[incomplete.into()]).is_err());
+        assert!(termination_query(&["node".into(), incomplete.into()]).is_err());
+    }
+    for pid in ["42", "+42", " 42 "] {
+        assert_eq!(termination_query(&[pid.into()]).unwrap(), Query::parse("pid:42"));
     }
 }

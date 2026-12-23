@@ -14,8 +14,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::TaskScheduler::{
-    IExecAction, ITaskFolder, ITaskService, TASK_ENUM_HIDDEN, TASK_TRIGGER_BOOT,
-    TASK_TRIGGER_LOGON, TaskScheduler,
+    IExecAction, ITaskDefinition, ITaskFolder, ITaskService, TASK_DONT_ADD_PRINCIPAL_ACE,
+    TASK_ENUM_HIDDEN, TASK_IGNORE_REGISTRATION_TRIGGERS, TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD,
+    TASK_LOGON_PASSWORD, TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_UPDATE, TaskScheduler,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{BSTR, Interface};
@@ -297,21 +298,74 @@ fn logon_tasks() -> windows::core::Result<Vec<StartupEntry>> {
     Ok(out)
 }
 
+/// Keep the original (one-based) positions. Other triggers are never edited.
+#[derive(Default)]
+struct StartupTriggers {
+    startup: Vec<(i32, bool)>,
+    other: bool,
+}
+
+impl StartupTriggers {
+    fn read(definition: &ITaskDefinition) -> windows::core::Result<Self> {
+        let mut found = Self::default();
+        unsafe {
+            let triggers = definition.Triggers()?;
+            let mut count = 0;
+            triggers.Count(&mut count)?;
+            for i in 1..=count {
+                let trigger = triggers.get_Item(i)?;
+                let mut kind = Default::default();
+                trigger.Type(&mut kind)?;
+                if kind == TASK_TRIGGER_LOGON || kind == TASK_TRIGGER_BOOT {
+                    let mut enabled = VARIANT_BOOL::default();
+                    trigger.Enabled(&mut enabled)?;
+                    found.startup.push((i, enabled.as_bool()));
+                } else {
+                    found.other = true;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn active(&self, task_on: bool) -> bool {
+        task_on && self.startup.iter().any(|&(_, on)| on)
+    }
+
+    fn change(&self, task_on: bool, enable: bool) -> Result<TaskChange, String> {
+        if self.startup.is_empty() {
+            return Err("This task no longer has a startup trigger.".into());
+        }
+        if self.active(task_on) == enable {
+            return Ok(TaskChange::None);
+        }
+        // A dedicated startup task with active startup triggers needs no re-registration.
+        if !self.other && self.active(true) {
+            return Ok(TaskChange::Task);
+        }
+        if !task_on {
+            return Err("The whole task is off. Review all its schedules in Task Scheduler before enabling it.".into());
+        }
+        Ok(TaskChange::Triggers(
+            self.startup.iter().filter_map(|&(i, on)| (on != enable).then_some(i)).collect(),
+        ))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum TaskChange {
+    None,
+    Task,
+    Triggers(Vec<i32>),
+}
+
 unsafe fn describe_task(
     task: &windows::Win32::System::TaskScheduler::IRegisteredTask,
 ) -> windows::core::Result<Option<StartupEntry>> {
     unsafe {
         let definition = task.Definition()?;
-        let triggers = definition.Triggers()?;
-        let mut count = 0;
-        triggers.Count(&mut count)?;
-        let mut at_logon = false;
-        for i in 1..=count {
-            let mut kind = Default::default();
-            triggers.get_Item(i)?.Type(&mut kind)?;
-            at_logon |= kind == TASK_TRIGGER_LOGON || kind == TASK_TRIGGER_BOOT;
-        }
-        if !at_logon {
+        let triggers = StartupTriggers::read(&definition)?;
+        if triggers.startup.is_empty() {
             return Ok(None);
         }
         let actions = definition.Actions()?;
@@ -337,7 +391,7 @@ unsafe fn describe_task(
             command,
             source: Source::Task,
             id: task.Path()?.to_string(),
-            enabled: task.Enabled()?.as_bool(),
+            enabled: triggers.active(task.Enabled()?.as_bool()),
         }))
     }
 }
@@ -360,7 +414,51 @@ pub fn set_enabled(source: Source, id: &str, enabled: bool) -> Result<(), String
             let service = task_service().map_err(|e| e.message())?;
             let folder = service.GetFolder(&BSTR::from("\\")).map_err(|e| e.message())?;
             let task = folder.GetTask(&BSTR::from(id)).map_err(|e| e.message())?;
-            task.SetEnabled(VARIANT_BOOL::from(enabled)).map_err(|e| e.message())
+            let definition = task.Definition().map_err(|e| e.message())?;
+            let triggers = StartupTriggers::read(&definition).map_err(|e| e.message())?;
+            let task_on = task.Enabled().map_err(|e| e.message())?.as_bool();
+            let indices = match triggers.change(task_on, enabled)? {
+                TaskChange::None => return Ok(()),
+                TaskChange::Task => {
+                    return task.SetEnabled(enabled.into()).map_err(|e| e.message());
+                }
+                TaskChange::Triggers(indices) => indices,
+            };
+
+            // Editing a trigger requires saving the definition. Keep the original
+            // principal and ACL and never run a registration trigger while updating it.
+            let mut logon = Default::default();
+            definition
+                .Principal()
+                .and_then(|p| p.LogonType(&mut logon))
+                .map_err(|e| e.message())?;
+            if matches!(logon, TASK_LOGON_PASSWORD | TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD) {
+                return Err(
+                    "This task needs credentials. Edit its startup triggers in Task Scheduler."
+                        .into(),
+                );
+            }
+            let list = definition.Triggers().map_err(|e| e.message())?;
+            for i in indices {
+                list.get_Item(i)
+                    .and_then(|trigger| trigger.SetEnabled(enabled.into()))
+                    .map_err(|e| e.message())?;
+            }
+            let flags =
+                TASK_UPDATE.0 | TASK_IGNORE_REGISTRATION_TRIGGERS.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0;
+            let none = Default::default();
+            folder
+                .RegisterTaskDefinition(
+                    &BSTR::from(id),
+                    &definition,
+                    flags,
+                    &none,
+                    &none,
+                    logon,
+                    &none,
+                )
+                .map(|_| ())
+                .map_err(|e| e.message())
         },
     }
 }
@@ -368,6 +466,22 @@ pub fn set_enabled(source: Source, id: &str, enabled: bool) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_startup_switch_leaves_other_schedules_alone() {
+        // Trigger 1 is daily. Only trigger 2 is a logon trigger.
+        let mut both = StartupTriggers { startup: vec![(2, true)], other: true };
+        assert_eq!(both.change(true, false), Ok(TaskChange::Triggers(vec![2])));
+        assert!(both.change(false, true).is_err());
+        both.startup[0].1 = false;
+        assert!(!both.active(true));
+        assert_eq!(both.change(true, true), Ok(TaskChange::Triggers(vec![2])));
+        both.other = false;
+        both.startup[0].1 = true;
+        assert_eq!(both.change(true, false), Ok(TaskChange::Task));
+        assert_eq!(both.change(false, true), Ok(TaskChange::Task));
+        assert!(StartupTriggers::default().change(true, true).is_err());
+    }
 
     #[test]
     fn finds_the_program_in_a_command() {

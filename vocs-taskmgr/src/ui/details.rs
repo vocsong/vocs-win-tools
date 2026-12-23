@@ -302,6 +302,7 @@ impl Details {
     fn process(&mut self, ui: &mut Ui, shell: &mut Shell, p: &Proc) {
         if self.about != Some(p.key) {
             self.about = Some(p.key);
+            self.conn_list.change_source();
             self.threads = Fetch::default();
             self.thread_rows.clear();
             self.thread_times = (None, HashMap::new());
@@ -377,10 +378,14 @@ impl Details {
                 if ui.button("Resume").clicked() {
                     shell.jobs.run(&*p.name, Action::Resume(p.key));
                 }
-            } else if icon_button(ui, glyph::PAUSE, "Suspend").clicked() {
+            } else if p.key.pid != std::process::id()
+                && icon_button(ui, glyph::PAUSE, "Suspend").clicked()
+            {
                 shell.jobs.run(&*p.name, Action::Suspend(p.key));
             }
-            if icon_button(ui, glyph::REFRESH, "Restart with the same command").clicked() {
+            if p.key.pid != std::process::id()
+                && icon_button(ui, glyph::REFRESH, "Restart with the same command").clicked()
+            {
                 shell.jobs.run(&*p.name, Action::Relaunch(p.key));
             }
             if let Some(folder) = p.info.cwd.as_deref()

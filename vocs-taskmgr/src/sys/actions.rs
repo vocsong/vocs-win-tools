@@ -4,13 +4,16 @@
 //! program, and processes Windows cannot live without are refused.
 
 use super::nt;
-use super::process::{ProcKey, RawProcess, threads_of};
+#[cfg(test)]
+use super::process::RawProcess;
+use super::process::{ProcKey, threads_of};
 use super::procinfo::{self, open_checked};
 use super::registry;
 use super::services;
 use super::startup::{self, Source};
 use super::{Handle, Wide, inspect};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -115,7 +118,6 @@ pub enum Action {
     /// Ask the app's windows to close, so it can save first.
     Close(ProcKey),
     End(Vec<ProcKey>),
-    EndTree(ProcKey),
     Suspend(ProcKey),
     Resume(ProcKey),
     SetPriority(ProcKey, Priority),
@@ -185,7 +187,9 @@ impl Action {
         match self {
             Self::Close(key) => close(*key),
             Self::End(keys) => end_all(keys),
-            Self::EndTree(key) => end_tree(*key),
+            Self::Suspend(key) | Self::Relaunch(key) if key.pid == std::process::id() => {
+                Err("Task Manager cannot suspend or restart itself.".into())
+            }
             Self::Suspend(key) => {
                 let h = open_checked(*key, PROCESS_SUSPEND_RESUME | PROCESS_QUERY_INFORMATION)?;
                 refuse_critical(&h, "Suspending")?;
@@ -212,7 +216,7 @@ impl Action {
                 unsafe { SetProcessAffinityMask(h.0, *mask as usize) }?;
                 Ok(format!("Now limited to {} processors", mask.count_ones()))
             }
-            Self::Dump { key, full, path } => dump(*key, *full, path),
+            Self::Dump { key, full, path } => serialized_dump(|| dump(*key, *full, path)),
             Self::Relaunch(key) => relaunch(*key),
             Self::Service(name, op) => {
                 let (result, word) = match op {
@@ -392,7 +396,8 @@ fn end_all(keys: &[ProcKey]) -> Done {
 
 /// Everything started by `root`, directly or not. A child cannot be older than its parent, which
 /// rules out strangers that merely reuse a parent's old PID.
-pub fn descendants(root: ProcKey, all: &[RawProcess]) -> Vec<ProcKey> {
+#[cfg(test)]
+fn descendants(root: ProcKey, all: &[RawProcess]) -> Vec<ProcKey> {
     let mut out = Vec::new();
     let mut seen = HashSet::from([root]);
     let mut queue = vec![root];
@@ -405,40 +410,6 @@ pub fn descendants(root: ProcKey, all: &[RawProcess]) -> Vec<ProcKey> {
         }
     }
     out
-}
-
-fn end_tree(root: ProcKey) -> Done {
-    let mut reader = super::process::ProcessReader::default();
-    let mut ended = 0;
-    let mut first_error = None;
-    let mut tried = HashSet::new();
-    // Go around again for children that were being started while their parent was ending.
-    for _ in 0..4 {
-        let all = reader.read().map_err(|s| format!("0x{s:08X}"))?;
-        let mut targets = descendants(root, &all);
-        if all.iter().any(|p| p.key == root) {
-            targets.insert(0, root);
-        }
-        targets.retain(|k| k.pid != std::process::id() && tried.insert(*k));
-        if targets.is_empty() {
-            break;
-        }
-        for key in targets {
-            match end(key) {
-                Ok(()) => ended += 1,
-                Err(e) if e.message.contains("already exited") => {}
-                Err(e) => first_error = first_error.or(Some(e)),
-            }
-        }
-    }
-    match first_error {
-        Some(e) if ended == 0 => Err(e),
-        Some(e) => Err(ActionError {
-            message: format!("Ended {ended}, but some refused. {}", e.message),
-            ..e
-        }),
-        None => Ok(format!("Ended the tree ({ended} processes)")),
-    }
 }
 
 fn set_efficiency(key: ProcKey, on: bool) -> Done {
@@ -496,6 +467,13 @@ pub fn tuning(key: ProcKey) -> Option<Tuning> {
     out.efficiency =
         known.is_ok() && state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0;
     Some(out)
+}
+
+// DbgHelp is process-wide and single threaded. Hold this across retries too.
+fn serialized_dump<T>(write: impl FnOnce() -> T) -> T {
+    static DBGHELP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
+    write()
 }
 
 fn dump(key: ProcKey, full: bool, path: &Path) -> Done {
@@ -609,24 +587,28 @@ fn primary_token(process: &Handle) -> Result<Handle, ActionError> {
 const TASKMGR_OPTIONS: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 
+fn our_replacement(command: &str, exe: &Path) -> bool {
+    command.trim().trim_matches('"').eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+
 /// True when Ctrl+Shift+Esc opens this app.
 pub fn replaces_task_manager() -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     registry::read_string(HKEY_LOCAL_MACHINE, TASKMGR_OPTIONS, "Debugger")
-        .is_some_and(|v| v.trim_matches('"').eq_ignore_ascii_case(&me.to_string_lossy()))
+        .is_some_and(|v| our_replacement(&v, &me))
 }
 
 fn replace_task_manager(on: bool) -> Done {
-    let current = registry::read_string(HKEY_LOCAL_MACHINE, TASKMGR_OPTIONS, "Debugger");
+    let current = registry::read_optional_string(HKEY_LOCAL_MACHINE, TASKMGR_OPTIONS, "Debugger")?;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Refuse to overwrite or clear another app's choice in either direction.
+    if current.as_deref().is_some_and(|v| !our_replacement(v, &me)) {
+        return Err("Another program has replaced Task Manager. Turn it off there.".into());
+    }
     if on {
-        let me = std::env::current_exe().map_err(|e| e.to_string())?;
         let value = format!("\"{}\"", me.display());
         registry::write_string(HKEY_LOCAL_MACHINE, TASKMGR_OPTIONS, "Debugger", &value)?;
         return Ok("Ctrl+Shift+Esc now opens this app".into());
-    }
-    // Only undo our own change, not another tool's.
-    if current.is_some() && !replaces_task_manager() {
-        return Err("Another program has replaced Task Manager. Turn it off there.".into());
     }
     if current.is_some() {
         registry::delete_value(HKEY_LOCAL_MACHINE, TASKMGR_OPTIONS, "Debugger")?;
@@ -878,7 +860,7 @@ mod tests {
                 .any(|k| find(k.pid).is_some_and(|p| p.name.eq_ignore_ascii_case("PING.EXE")))
         });
         let before = children();
-        Action::EndTree(key).run().unwrap();
+        Action::End(std::iter::once(key).chain(before.iter().copied()).collect()).run().unwrap();
         parent.0.wait().unwrap();
         for k in before {
             wait_until("child ended", || find(k.pid).is_none_or(|p| p.key != k));
@@ -914,6 +896,44 @@ mod tests {
         Action::End(vec![fresh.key]).run().unwrap();
         assert!(info.cmdline.unwrap().contains("-n 121"));
         assert_eq!(info.cwd.unwrap().to_lowercase(), folder.to_lowercase());
+    }
+
+    #[test]
+    fn a_different_task_manager_replacement_is_left_alone() {
+        let exe = Path::new(r"C:\My tools\vocs-taskmgr.exe");
+        assert!(our_replacement(r#""C:\MY TOOLS\vocs-taskmgr.exe""#, exe));
+        assert!(!our_replacement(r"C:\Elsewhere\vocs-taskmgr.exe", exe));
+        assert!(!our_replacement(r#""C:\My tools\vocs-taskmgr.exe" --extra"#, exe));
+    }
+
+    #[test]
+    fn cannot_suspend_or_relaunch_this_instance() {
+        let key = ProcKey { pid: std::process::id(), start: -1 };
+        for action in [Action::Suspend(key), Action::Relaunch(key)] {
+            assert!(action.run().unwrap_err().message.contains("itself"));
+        }
+    }
+
+    #[test]
+    fn dumps_are_serialized() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let start = Barrier::new(2);
+        let active = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    serialized_dump(|| {
+                        assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                        std::thread::sleep(Duration::from_millis(20));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                });
+            }
+        });
     }
 
     #[test]

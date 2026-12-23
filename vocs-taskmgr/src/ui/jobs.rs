@@ -141,6 +141,11 @@ impl Jobs {
     }
 
     fn spawn(&mut self, title: String, action: Action, elevated: bool) {
+        if matches!(action, Action::Dump { .. })
+            && self.running.iter().any(|r| matches!(r.action, Action::Dump { .. }))
+        {
+            self.good("Memory dump queued. Another dump is in progress.");
+        }
         let work = action.clone();
         let task =
             Task::spawn(&self.ctx, move || if elevated { work.run_elevated() } else { work.run() });

@@ -60,7 +60,7 @@ fn card(ui: &mut Ui, shell: &mut Shell, i: &Insight, p: &Palette) {
                 .on_hover_text("Never mention this again. Settings can bring it back")
                 .clicked()
             {
-                shell.config.ignored.push(i.id.clone());
+                shell.config.ignore(&i.id);
             }
             ui.label(RichText::new(i.severity.label()).font(theme::small()).color(p.dim));
         });

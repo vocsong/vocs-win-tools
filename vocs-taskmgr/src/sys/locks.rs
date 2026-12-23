@@ -3,7 +3,7 @@
 use super::handles::{self, FileKind, NameResolver};
 use super::inspect;
 use super::nt;
-use super::process::ProcessReader;
+use super::process::{ProcKey, ProcessReader};
 use super::{DevicePaths, Handle, Wide};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -16,6 +16,8 @@ use windows::Win32::Storage::FileSystem::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockHit {
     pub pid: u32,
+    /// Bound before querying handles. A late-arriving PID is display-only.
+    pub key: Option<ProcKey>,
     pub name: String,
     /// What it holds: files under the folder, or a note for the exact path.
     pub items: Vec<String>,
@@ -91,11 +93,11 @@ pub fn find(path: &str, progress: &Progress) -> Result<Vec<LockHit>, String> {
     let full = full.to_string_lossy().trim_end_matches('\\').to_owned();
     // A bare drive needs its slash back.
     let query = if full.ends_with(':') { format!("{full}\\") } else { full.clone() };
-    let names: HashMap<u32, String> = ProcessReader::default()
+    let names: HashMap<u32, (ProcKey, String)> = ProcessReader::default()
         .read()
         .map_err(|s| format!("0x{s:08X}"))?
         .into_iter()
-        .map(|p| (p.key.pid, p.name))
+        .map(|p| (p.key.pid, (p.key, p.name)))
         .collect();
 
     let mut found: BTreeMap<u32, Vec<String>> = BTreeMap::new();
@@ -112,7 +114,11 @@ pub fn find(path: &str, progress: &Progress) -> Result<Vec<LockHit>, String> {
             items.dedup();
             LockHit {
                 pid,
-                name: names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}")),
+                key: names.get(&pid).map(|(k, _)| *k).filter(|k| k.start > 0),
+                name: names
+                    .get(&pid)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| format!("PID {pid}")),
                 items,
             }
         })
@@ -124,7 +130,7 @@ pub fn find(path: &str, progress: &Progress) -> Result<Vec<LockHit>, String> {
 /// Open handles, loaded DLLs and running programs anywhere below `folder`.
 fn scan_folder(
     folder: &str,
-    names: &HashMap<u32, String>,
+    names: &HashMap<u32, (ProcKey, String)>,
     progress: &Progress,
     found: &mut BTreeMap<u32, Vec<String>>,
 ) {

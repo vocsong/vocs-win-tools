@@ -51,6 +51,7 @@ struct Shared {
     control: Mutex<Control>,
     changed: Condvar,
     snapshot: Mutex<Arc<Snapshot>>,
+    sample_error: Mutex<Option<String>>,
     history: Mutex<History>,
     events: Mutex<EventLog>,
     insights: Mutex<Arc<Vec<Insight>>>,
@@ -81,6 +82,7 @@ impl Engine {
             }),
             changed: Condvar::new(),
             snapshot: Mutex::default(),
+            sample_error: Mutex::default(),
             history: Mutex::default(),
             events: Mutex::default(),
             insights: Mutex::default(),
@@ -97,6 +99,10 @@ impl Engine {
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.shared.snapshot.lock().unwrap().clone()
+    }
+
+    pub fn sample_error(&self) -> Option<String> {
+        self.shared.sample_error.lock().unwrap().clone()
     }
 
     pub fn history(&self) -> MutexGuard<'_, History> {
@@ -120,7 +126,8 @@ impl Engine {
         let rules = c.settings.rules.clone();
         edit(&mut c.settings);
         c.rules_changed |= !Arc::ptr_eq(&rules, &c.settings.rules);
-        c.now = true;
+        // Explicit refresh may sample while paused. Ordinary settings edits must not.
+        c.now |= !c.settings.paused;
         drop(c);
         self.shared.changed.notify_all();
     }
@@ -150,6 +157,7 @@ impl Engine {
             }),
             changed: Condvar::new(),
             snapshot: Mutex::default(),
+            sample_error: Mutex::default(),
             history: Mutex::default(),
             events: Mutex::default(),
             insights: Mutex::default(),
@@ -201,7 +209,18 @@ fn sample_loop(shared: &Shared, files: &Files, machine: &Machine) {
         let begin = Instant::now();
         let slow = shared.slow.lock().unwrap().clone();
         let Tick { snapshot, started, ended } =
-            sampler.tick(previous.as_deref(), &slow, Some(&files.versions));
+            match sampler.tick(previous.as_deref(), &slow, Some(&files.versions)) {
+                Ok(tick) => tick,
+                Err(error) => {
+                    *shared.sample_error.lock().unwrap() = Some(error);
+                    (shared.wake)();
+                    let interval = shared.control.lock().unwrap().settings.interval;
+                    if !wait_for_next(shared, begin, interval) {
+                        return;
+                    }
+                    continue;
+                }
+            };
         let snapshot = Arc::new(snapshot);
 
         // The first picture has no rates yet, so it would draw a false dip to zero.
@@ -232,6 +251,7 @@ fn sample_loop(shared: &Shared, files: &Files, machine: &Machine) {
             note_frozen(&snapshot, &mut frozen, &mut log);
         }
         *shared.snapshot.lock().unwrap() = snapshot.clone();
+        *shared.sample_error.lock().unwrap() = None;
 
         let (settings, rules_changed) = {
             let mut c = shared.control.lock().unwrap();
@@ -482,6 +502,7 @@ mod tests {
         engine.change(|s| s.paused = true);
         std::thread::sleep(Duration::from_millis(400));
         let held = engine.snapshot().seq;
+        engine.change(|s| s.ignored = Arc::new(HashSet::from(["hung".into()])));
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(engine.snapshot().seq, held, "paused means still");
         engine.refresh();

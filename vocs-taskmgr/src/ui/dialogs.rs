@@ -33,8 +33,16 @@ struct Victim {
 pub struct End {
     title: String,
     victims: Vec<Victim>,
-    action: Action,
+    single: bool,
     dont_ask: bool,
+}
+
+impl End {
+    // Never rediscover children at execution time. The approved list is also
+    // the complete input to an elevated retry, with original creation times.
+    fn action(&self) -> Action {
+        Action::End(self.victims.iter().map(|v| v.key).collect())
+    }
 }
 
 #[derive(Default)]
@@ -114,22 +122,19 @@ impl Shell {
             self.jobs.good("It has already ended");
             return;
         };
-        let action = match keys {
-            [root] if tree => Action::EndTree(*root),
-            _ => Action::End(victims.iter().map(|v| v.key).collect()),
-        };
+        let single = !tree && keys.len() == 1;
         let title = match victims.len() {
             1 => format!("End {}?", first.name),
             n if tree => format!("End {} and {} below it?", first.name, n - 1),
             n => format!("End {}?", plural(n, "process", "processes")),
         };
         // Groups and trees always ask: it is easy to end more than intended.
-        if victims.len() == 1 && !self.config.confirm_end {
+        if single && !self.config.confirm_end {
             let name = first.name.clone();
-            self.jobs.run(name, action);
+            self.jobs.run(name, Action::End(vec![first.key]));
             return;
         }
-        self.dialog = Some(Dialog::End(End { title, victims, action, dont_ask: false }));
+        self.dialog = Some(Dialog::End(End { title, victims, single, dont_ask: false }));
     }
 
     pub fn choose_affinity(&mut self, p: &Proc, mask: u64, all: u64) {
@@ -212,19 +217,16 @@ fn end(ui: &mut Ui, d: &mut End, shell: &mut Shell) -> bool {
     ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
-        for v in d.victims.iter().take(200) {
+        for v in &d.victims {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&v.name).font(theme::strong()));
                 ui.label(RichText::new(v.key.pid.to_string()).color(p.dim));
                 ui.add(Label::new(RichText::new(&v.note).color(p.dim)).truncate());
             });
         }
-        if d.victims.len() > 200 {
-            ui.label(format!("and {} more", d.victims.len() - 200));
-        }
     });
     let single = d.victims.len() == 1;
-    if single {
+    if d.single {
         check(ui, true, &mut d.dont_ask, "Don't ask again for single processes");
     }
     let name = d.victims[0].name.clone();
@@ -237,7 +239,7 @@ fn end(ui: &mut Ui, d: &mut End, shell: &mut Shell) -> bool {
             if d.dont_ask {
                 shell.config.confirm_end = false;
             }
-            shell.jobs.run(if single { name } else { String::new() }, d.action.clone());
+            shell.jobs.run(if single { name } else { String::new() }, d.action());
             return true;
         }
         if windows > 0 && ui.button("Close windows instead").clicked() {
@@ -441,6 +443,23 @@ mod tests {
     fn the_desktop_has_no_family() {
         let s = snapshot(vec![proc(1, 0, "explorer.exe"), proc(2, 1, "code.exe")]);
         assert_eq!(family(&s, s.procs[0].key).len(), 1);
+    }
+
+    #[test]
+    fn confirmation_freezes_the_exact_visible_keys() {
+        let mut s = snapshot(vec![
+            proc(1, 0, "explorer.exe"),
+            proc(2, 1, "code.exe"),
+            proc(3, 2, "helper.exe"),
+        ]);
+        let root = s.procs[0].key;
+        let victims = family(&s, root)
+            .into_iter()
+            .map(|key| Victim { key, name: String::new(), note: String::new(), window: false })
+            .collect();
+        let dialog = End { title: String::new(), victims, single: false, dont_ask: false };
+        s.procs.push(proc(4, 1, "late.exe"));
+        assert_eq!(dialog.action(), Action::End(vec![root]));
     }
 
     #[test]

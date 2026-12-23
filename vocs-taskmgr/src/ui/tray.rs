@@ -14,10 +14,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    FindWindowExW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, HWND_MESSAGE,
-    ICONINFO, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    FindWindowExW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, HICON, ICONINFO,
+    MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -52,7 +52,12 @@ unsafe extern "system" fn receive(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
         FROM_ICON if l.0 as u32 == WM_LBUTTONUP => ask(Asked::Show),
         FROM_ICON if l.0 as u32 == WM_RBUTTONUP => unsafe { menu(hwnd) },
         SHOW_YOURSELF => ask(Asked::Show),
-        m if m != 0 && m == *EXPLORER_STARTED.lock().unwrap() => *LOST.lock().unwrap() = true,
+        m if m != 0 && m == *EXPLORER_STARTED.lock().unwrap() => {
+            *LOST.lock().unwrap() = true;
+            if let Some(wake) = &*WAKE.lock().unwrap() {
+                wake();
+            }
+        }
         _ => return unsafe { DefWindowProcW(hwnd, message, w, l) },
     }
     LRESULT(0)
@@ -87,6 +92,7 @@ pub struct Tray {
     icon: Option<HICON>,
     /// What the icon shows now: height of the bar, and the text.
     shown: (i32, String),
+    retry: Option<std::time::Instant>,
 }
 
 impl Tray {
@@ -104,6 +110,7 @@ impl Tray {
             };
             RegisterClassW(&class);
             let title = Wide::new(name);
+            // TaskbarCreated is broadcast to top-level windows only. Never show this one.
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 CLASS,
@@ -113,7 +120,7 @@ impl Tray {
                 0,
                 0,
                 0,
-                Some(HWND_MESSAGE),
+                None,
                 None,
                 Some(module),
                 None,
@@ -121,7 +128,11 @@ impl Tray {
             .ok()?;
             // A copy without administrator rights may still wake one that has them.
             let _ = ChangeWindowMessageFilterEx(hwnd, SHOW_YOURSELF, MSGFLT_ALLOW, None);
-            Some(Self { hwnd, icon: None, shown: (-1, String::new()) })
+            let message = *EXPLORER_STARTED.lock().unwrap();
+            if message != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, None);
+            }
+            Some(Self { hwnd, icon: None, shown: (-1, String::new()), retry: None })
         }
     }
 
@@ -130,14 +141,21 @@ impl Tray {
     }
 
     /// Shows the icon with a bar for the processor load, or updates it.
-    pub fn show(&mut self, cpu: f32, text: &str, p: &Palette) {
+    pub fn show(&mut self, cpu: f32, text: &str, p: &Palette) -> bool {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
         let bar = ((cpu / 100.0).clamp(0.0, 1.0) * (size - 2) as f32).round() as i32;
         let lost = std::mem::take(&mut *LOST.lock().unwrap());
-        if self.icon.is_some() && !lost && self.shown.0 == bar && self.shown.1 == text {
-            return;
+        if lost {
+            self.retry = None;
+            self.release(None);
         }
-        let Some(icon) = draw(size, bar, p) else { return };
+        if self.retry.is_some_and(|when| when > std::time::Instant::now()) {
+            return false;
+        }
+        if self.icon.is_some() && self.shown.0 == bar && self.shown.1 == text {
+            return true;
+        }
+        let Some(icon) = draw(size, bar, p) else { return false };
         let mut data = self.data();
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = FROM_ICON;
@@ -145,12 +163,24 @@ impl Tray {
         for (to, from) in data.szTip.iter_mut().zip(text.encode_utf16().take(127)) {
             *to = from;
         }
-        let what = if self.icon.is_none() || lost { NIM_ADD } else { NIM_MODIFY };
-        unsafe {
-            let _ = Shell_NotifyIconW(what, &data);
+        let (first, fallback) =
+            if self.icon.is_none() { (NIM_ADD, NIM_MODIFY) } else { (NIM_MODIFY, NIM_ADD) };
+        let ok = unsafe {
+            Shell_NotifyIconW(first, &data).as_bool()
+                || Shell_NotifyIconW(fallback, &data).as_bool()
+        };
+        if !ok {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+            self.retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            self.shown.0 = -1;
+            return false;
         }
+        self.retry = None;
         self.release(Some(icon));
         self.shown = (bar, text.to_owned());
+        true
     }
 
     pub fn hide(&mut self) {
@@ -227,7 +257,7 @@ fn draw(size: i32, bar: i32, p: &Palette) -> Option<HICON> {
 pub fn wake_other(name: &str) -> bool {
     let title = Wide::new(name);
     unsafe {
-        let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, title.as_pcwstr()) else {
+        let Ok(hwnd) = FindWindowExW(None, None, CLASS, title.as_pcwstr()) else {
             return false;
         };
         let mut pid = 0;

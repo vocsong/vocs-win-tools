@@ -187,7 +187,15 @@ impl Config {
             );
         }
         self.rules.retain(|r| !r.program.is_empty() && !r.is_empty());
+        let mut ignored = std::collections::HashSet::new();
+        self.ignored.retain(|id| ignored.insert(id.clone()));
         self
+    }
+
+    pub fn ignore(&mut self, id: &str) {
+        if !self.ignored.iter().any(|old| old == id) {
+            self.ignored.push(id.to_owned());
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -287,4 +295,15 @@ mod tests {
         assert!(matches!(actions[..], [Action::SetEfficiency(..), Action::SetPriority(..)]));
         assert_eq!(rule.describe(), "efficiency mode, normal priority");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_ignored_insights_stay_unique() {
+    let mut config =
+        Config { ignored: vec!["hung".into(), "busy".into(), "hung".into()], ..Default::default() }
+            .repaired();
+    config.ignore("busy");
+    config.ignore("hung");
+    assert_eq!(config.ignored, ["hung", "busy"]);
 }

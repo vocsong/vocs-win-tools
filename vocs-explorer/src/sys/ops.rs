@@ -131,6 +131,8 @@ pub enum How {
 pub struct Done {
     /// What is there now, to be selected.
     pub made: Vec<PathBuf>,
+    /// What is not where it was any more.
+    pub gone: Vec<PathBuf>,
     pub undo: Option<Undo>,
     status: Status,
     /// Confirmed top-level outcomes. Shell callbacks also include children.
@@ -366,14 +368,15 @@ fn needs_rename(path: &Path, name: &str) -> bool {
 impl Op {
     pub fn run(self, owner: Owner) -> Result<Done, String> {
         let sources: Vec<PathBuf> = match &self {
-            Self::Move { items, .. } | Self::Recycle(items) => items.clone(),
+            Self::Move { items, .. } | Self::Recycle(items) | Self::Erase(items) => items.clone(),
             Self::Rename(list) => list.iter().map(|(path, _)| path.clone()).collect(),
             Self::Undo(undo) => undo.marks.iter().map(|(path, _)| path.clone()).collect(),
             _ => Vec::new(),
         };
         let before: HashMap<PathBuf, Mark> =
-            sources.into_iter().filter_map(|p| Some((p.clone(), mark(&p)?))).collect();
+            sources.iter().filter_map(|p| Some((p.clone(), mark(p)?))).collect();
         let mut done = self.carry_out(owner)?;
+        done.gone = sources.into_iter().filter(|p| p.symlink_metadata().is_err()).collect();
         done.became = std::mem::take(&mut done.went)
             .into_iter()
             .filter_map(|(from, to)| Some((*before.get(&from)?, mark(&to)?)))

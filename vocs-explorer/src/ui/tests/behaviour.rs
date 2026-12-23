@@ -686,8 +686,7 @@ fn a_change_in_the_folder_leaves_what_was_found_and_selected_alone() {
 
 #[test]
 fn looking_again_keeps_what_is_selected() {
-    for (name, modifiers, key) in
-        [("refresh", Modifiers::NONE, Key::F5), ("hidden", CTRL, Key::H)]
+    for (name, modifiers, key) in [("refresh", Modifiers::NONE, Key::F5), ("hidden", CTRL, Key::H)]
     {
         let s = small(name);
         let mut stage = found_and_selected(&s);
@@ -703,9 +702,17 @@ fn looking_again_keeps_what_is_selected() {
 fn nothing_takes_the_place_of_a_found_file_that_was_deleted() {
     let s = small("successor");
     let mut stage = found_and_selected(&s);
+    // From the search box to the files.
+    stage.key(Key::Tab);
     stage.press(SHIFT, Key::Delete);
-    stage.click("Delete for good");
+    stage.0.get_by_label("Delete for good").click();
+    for idle in [false, true] {
+        stage.wait_for("it was deleted", |app| app.s.jobs.is_idle() == idle);
+    }
     assert!(!s.path().join(r"dir\inner\deep.txt").exists());
-    assert_eq!(stage.names(), ["b2.txt", "b10.txt", "b3.txt"]);
+    let left = ["b2.txt", "b10.txt", "b3.txt"];
+    assert_eq!(stage.names(), left, "at once, however long looking again takes");
+    stage.settle();
+    assert_eq!(stage.names(), left);
     assert_eq!(stage.chosen(), Vec::<String>::new(), "or the next press would delete that as well");
 }

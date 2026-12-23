@@ -49,6 +49,8 @@ There's one box, and you don't need to click it. Words match names in any order.
 | `text:"high water"` | What's written inside files |
 | `-draft` | Leave these out |
 
+Matches in the open folder keep up with every change. Those from the folders below are as they were when you searched, and `F5` looks again.
+
 ## Keys
 
 | Key | Does |

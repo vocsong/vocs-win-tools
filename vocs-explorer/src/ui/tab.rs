@@ -28,6 +28,8 @@ struct Listed {
 struct Seeking {
     cancel: Cancel,
     results: Receiver<Found>,
+    /// What is found when looking again. What is shown stays until that has finished.
+    again: Option<Vec<Entry>>,
 }
 
 impl Drop for Seeking {
@@ -60,6 +62,8 @@ pub struct Tab {
     pub query: Query,
     seek_at: Option<Instant>,
     seeking: Option<Seeking>,
+    /// Look below once more, after what is under way has finished.
+    again: bool,
     arranged: Instant,
     /// How many were looked at, and whether there were too many matches.
     pub sought: Option<(usize, bool, bool)>,
@@ -114,6 +118,7 @@ impl Tab {
             query: Query::default(),
             seek_at: None,
             seeking: None,
+            again: false,
             arranged: Instant::now(),
             sought: None,
             revision: 0,
@@ -220,9 +225,7 @@ impl Tab {
     // ---- What is in it ----
 
     pub fn refresh(&mut self, ctx: &Context) {
-        if !self.query.is_empty() {
-            self.restart_search();
-        }
+        self.look_again();
         self.list(ctx, false);
     }
 
@@ -324,7 +327,9 @@ impl Tab {
             self.take(ctx, done);
         }
         if self.listing.is_none() && self.changed.swap(false, Relaxed) {
-            self.refresh(ctx);
+            // Only this folder is watched, so there is no reason to look below again. Where a
+            // program keeps writing, that would never end.
+            self.list(ctx, false);
         }
         if let Some(answer) = self.asking_git.as_ref().and_then(|a| a.try_recv().ok()) {
             self.git = answer;
@@ -340,6 +345,10 @@ impl Tab {
             }
         }
         self.collect(ctx);
+        if self.again && self.seeking.is_none() {
+            self.again = false;
+            self.seek(ctx);
+        }
     }
 
     // ---- Searching ----
@@ -353,9 +362,33 @@ impl Tab {
     // Each search owns a fresh channel. Dropping the receiver discards even queued results.
     pub fn restart_search(&mut self) {
         self.seeking = None;
+        self.again = false;
         self.sought = None;
         self.seek_at = (!self.query.is_empty()).then(|| Instant::now() + PATIENCE);
         self.found.clear();
+        self.arrange();
+        self.keep_visible();
+    }
+
+    /// What was found stays in view, and selected, until that has finished.
+    fn look_again(&mut self) {
+        // What is not in view yet begins anew, or it would bring back what was deleted meanwhile.
+        self.seeking = self.seeking.take().filter(|s| s.again.is_none());
+        self.again = self.seeking.is_some() || self.sought.is_some();
+    }
+
+    pub fn show_hidden(&mut self, on: bool) {
+        self.hidden = on;
+        self.arrange();
+        self.keep_visible();
+        self.look_again();
+    }
+
+    /// Takes these out of what was found below, and everything that was in them.
+    pub fn forget(&mut self, gone: &[PathBuf]) {
+        let Some(folder) = self.folder.as_ref().filter(|_| !gone.is_empty()) else { return };
+        let gone: HashSet<&Path> = gone.iter().map(PathBuf::as_path).collect();
+        self.found.retain(|e| !e.path(folder).ancestors().any(|p| gone.contains(p)));
         self.arrange();
         self.keep_visible();
     }
@@ -398,37 +431,46 @@ impl Tab {
         std::thread::spawn(move || {
             walk::search(&folder, query, hidden, stop, out, move || ctx.request_repaint());
         });
-        self.seeking = Some(Seeking { cancel, results });
+        let again = self.sought.is_some().then(Vec::new);
+        self.seeking = Some(Seeking { cancel, results, again });
     }
 
     pub fn is_searching(&self) -> bool {
-        self.seeking.is_some() || self.seek_at.is_some()
+        self.seeking.is_some() || self.seek_at.is_some() || self.again
     }
 
     fn collect(&mut self, ctx: &Context) {
         const PAUSE: Duration = Duration::from_millis(90);
-        let Some(seeking) = &self.seeking else { return };
+        let Some(seeking) = &mut self.seeking else { return };
         // Sorting again for every single match would be a waste.
         if self.arranged.elapsed() < PAUSE {
             return ctx.request_repaint_after(PAUSE);
         }
+        let nothing = self.order.is_empty();
         let mut done = None;
         let before = self.found.len();
+        let found = seeking.again.as_mut().unwrap_or(&mut self.found);
         for result in seeking.results.try_iter() {
             match result {
-                Found::Some(entries) => self.found.extend(entries),
+                Found::Some(entries) => found.extend(entries),
                 Found::Done { seen, more, partial } => done = Some((seen, more, partial)),
             }
         }
-        if self.found.len() != before {
+        let mut again = None;
+        if done.is_some() {
+            self.sought = done;
+            again = self.seeking.take().and_then(|mut s| s.again.take());
+        }
+        if let Some(found) = again {
+            self.found = found;
             self.arrange();
-            if self.focus.is_none() {
+            self.keep_visible();
+        } else if self.found.len() != before {
+            self.arrange();
+            // The best match is ready to be opened. Later on, nothing gets selected by itself.
+            if nothing {
                 self.select_only(0);
             }
-        }
-        if done.is_some() {
-            self.seeking = None;
-            self.sought = done;
         }
     }
 
@@ -446,7 +488,18 @@ impl Tab {
             .collect();
         self.order = sort::order(&self.entries, which, self.sort);
         self.here = self.order.len();
-        let below = sort::order(&self.found, (0..self.found.len() as u32).collect(), self.sort);
+        // Nothing below is watched, but what was in a folder that is gone is gone as well.
+        let there: HashSet<&str> = match self.found.is_empty() {
+            true => HashSet::new(),
+            false => {
+                let holds = |e: &&Entry| show(e) && (text || e.is_folder());
+                self.entries.iter().filter(holds).map(|e| &*e.name).collect()
+            }
+        };
+        let below = (0..self.found.len() as u32)
+            .filter(|&i| there.contains(top(&self.found[i as usize])))
+            .collect();
+        let below = sort::order(&self.found, below, self.sort);
         let start = self.entries.len() as u32;
         self.order.extend(below.into_iter().map(|i| start + i));
         self.arranged = Instant::now();
@@ -599,6 +652,11 @@ pub fn folder_name(path: &Path) -> String {
     }
 }
 
+/// What it is in, or itself, as the folder that was searched has it.
+fn top(e: &Entry) -> &str {
+    e.below.as_deref().map_or(&e.name, |below| below.split('\\').next().unwrap_or(below))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +724,31 @@ mod tests {
         tab.take(&ctx, Listed { request, folder, entries: Ok(vec![stays]), watch: None });
         assert_eq!(tab.chosen_paths(), [Path::new(r"top\stays\hit")]);
         assert_eq!(tab.len(), 1);
+    }
+
+    #[test]
+    fn what_is_deleted_leaves_at_once_and_does_not_come_back() {
+        let mut tab = Tab::new(&Context::default(), None, Sort::default(), false);
+        tab.folder = Some("top".into());
+        tab.pretend(vec![Entry::new("dir", FOLDER)]);
+        tab.set_search("hit".into());
+        let hit = |below: &str| Entry { below: Some(below.into()), ..Entry::new("hit", 0) };
+        let all = ["dir", r"dir\old", r"dir\old\deeper"].map(hit);
+        tab.found = all.to_vec();
+        tab.arrange();
+        tab.select_all();
+        tab.sought = Some((3, false, false));
+        let seeking =
+            |again| Some(Seeking { cancel: Cancel::default(), results: channel().1, again });
+        // Looking again has seen it already.
+        tab.seeking = seeking(Some(all.to_vec()));
+        tab.forget(&[r"top\dir\old".into()]);
+        assert_eq!(tab.chosen_paths(), [Path::new(r"top\dir\hit")]);
+        tab.look_again();
+        assert!(tab.seeking.is_none() && tab.is_searching());
+        // What is in view already is kept, however often something changes.
+        tab.seeking = seeking(None);
+        tab.look_again();
+        assert!(tab.seeking.is_some() && tab.again);
     }
 }

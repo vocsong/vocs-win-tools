@@ -110,7 +110,8 @@ impl Shell {
         let victims: Vec<Victim> = all
             .iter()
             .filter_map(|k| s.get(*k))
-            .filter(|p| p.status != Status::Exited)
+            // Elevation retries run in a different process. Exclude the originating UI here.
+            .filter(|p| p.status != Status::Exited && p.key.pid != std::process::id())
             .map(|p| Victim {
                 key: p.key,
                 name: p.name.to_string(),

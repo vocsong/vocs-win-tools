@@ -4,7 +4,7 @@
 
 use super::appx::Installed;
 use super::registry::{self, Key, MACHINE, USER};
-use super::{Got, Wide, com, from_wide};
+use super::{Got, Missing, Wide, com, from_wide, local};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::VARIANT_BOOL;
@@ -16,7 +16,7 @@ use windows::Win32::System::TaskScheduler::{
     IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TASK_ENUM_HIDDEN, TASK_TRIGGER_BOOT,
     TASK_TRIGGER_LOGON, TaskScheduler,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
 use windows::core::{BSTR, Interface};
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -102,6 +102,9 @@ pub fn list() -> Got<Vec<Entry>> {
     for (var, source) in [("APPDATA", Source::FolderUser), ("ProgramData", Source::FolderAll)] {
         let Some(base) = std::env::var_os(var) else { continue };
         let folder = Path::new(&base).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+        if !local::path(&folder) {
+            return Err(Missing::Failed("A Startup folder isn't on a known local disk.".into()));
+        }
         for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let path = file.path();
             let id = file.file_name().to_string_lossy().into_owned();
@@ -141,9 +144,14 @@ fn readable(name: &str) -> String {
     name.strip_prefix("electron.app.").unwrap_or(name).to_owned()
 }
 
+/// An inaccessible or skipped program isn't evidence of a broken entry.
+fn known_missing(path: &Path) -> bool {
+    local::path(path) && matches!(path.try_exists(), Ok(false))
+}
+
 fn entry(name: String, command: String, source: Source, id: String) -> Entry {
     let exe = program_of(&command);
-    let missing = exe.as_ref().is_some_and(|p| p.is_absolute() && !p.exists());
+    let missing = exe.as_deref().is_some_and(known_missing);
     let enabled = source
         .approval()
         .and_then(|(root, path)| registry::read_binary(root, &path, &id))
@@ -187,7 +195,7 @@ pub fn program_of(command: &str) -> Option<PathBuf> {
     let mut first = None;
     for end in ends {
         let candidate = &command[..end];
-        if candidate.to_ascii_lowercase().ends_with(".exe") || Path::new(candidate).is_file() {
+        if candidate.to_ascii_lowercase().ends_with(".exe") || local::file(Path::new(candidate)) {
             return Some(PathBuf::from(candidate));
         }
         first.get_or_insert_with(|| PathBuf::from(candidate));
@@ -198,7 +206,7 @@ pub fn program_of(command: &str) -> Option<PathBuf> {
 /// Many apps are started as `Update.exe --processStart App.exe`. This finds the app itself, in its
 /// newest version.
 fn behind_updater(exe: &Path, command: &str) -> Option<PathBuf> {
-    if !exe.file_name()?.eq_ignore_ascii_case("update.exe") {
+    if !exe.file_name()?.eq_ignore_ascii_case("update.exe") || !local::path(exe) {
         return None;
     }
     let (_, rest) = command.split_once("--processStart")?;
@@ -207,7 +215,7 @@ fn behind_updater(exe: &Path, command: &str) -> Option<PathBuf> {
         let version = folder.file_name().to_string_lossy().strip_prefix("app-")?.to_owned();
         let numbers: Vec<u64> = version.split('.').filter_map(|n| n.parse().ok()).collect();
         let app = folder.path().join(name);
-        app.is_file().then_some((numbers, app))
+        local::file(&app).then_some((numbers, app))
     });
     versions.max().map(|(_, app)| app)
 }
@@ -222,10 +230,11 @@ fn resolve_link(path: &Path) -> Option<String> {
         let file: IPersistFile = link.cast().ok()?;
         file.Load(Wide::new(path).as_pcwstr(), STGM_READ).ok()?;
         let mut target = [0u16; 1024];
-        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        // Read the stored path without resolving or checking the target.
+        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
         let mut args = [0u16; 2048];
         let _ = link.GetArguments(&mut args);
-        let (target, args) = (from_wide(&target), from_wide(&args));
+        let (target, args) = (registry::expand_env(&from_wide(&target)), from_wide(&args));
         if target.is_empty() {
             return None;
         }
@@ -329,7 +338,7 @@ unsafe fn describe_task(task: &IRegisteredTask) -> windows::core::Result<Option<
         Ok(Some(Entry {
             name: readable(&task.Name()?.to_string()),
             publisher: None,
-            missing: exe.as_ref().is_some_and(|p| p.is_absolute() && !p.exists()),
+            missing: exe.as_deref().is_some_and(known_missing),
             exe,
             command,
             source: Source::Task,
@@ -366,6 +375,21 @@ pub fn set_enabled(source: Source, id: &str, enabled: bool) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_share_is_not_a_missing_program() {
+        let exe = r"\\server\shared apps\Update.exe";
+        let command = format!("{exe} --processStart Chat.exe");
+        let item = entry("Chat".into(), command, Source::Task, "Chat".into());
+        assert_eq!(item.exe.as_deref(), Some(Path::new(exe)));
+        assert!(!item.missing);
+    }
+
+    #[test]
+    fn offline_parser_does_not_probe_the_working_directory() {
+        let command = "Cargo.toml helper.exe";
+        assert_eq!(program_of(command), Some(PathBuf::from(command)));
+    }
 
     #[test]
     fn finds_the_program_in_a_command() {

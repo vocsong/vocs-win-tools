@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_and_lying_drives() {
+    fn slow_drives() {
         assert!(matches!(good().judge(true), Verdict::Good(t) if t.ends_with("as it should be.")));
         let slow = DriveTest { read: 90e6, ..good() };
         let Verdict::Bad(found) = slow.judge(true) else { panic!() };
@@ -470,8 +470,28 @@ mod tests {
         // The same is fine for a hard disk.
         let disk = DriveTest { bus: "SATA".into(), solid_state: Some(false), answer: 9.0, ..slow };
         assert!(matches!(disk.judge(true), Verdict::Good(_)));
-        let lying = DriveTest { wrong: 2, ..good() };
-        let Verdict::Bad(found) = lying.judge(true) else { panic!() };
+    }
+
+    #[test]
+    fn detects_a_planted_bit_flip_in_a_real_file() {
+        let path = std::env::temp_dir().join(format!("vdr-drive-flip-{}.tmp", std::process::id()));
+        let file = TestFile::new(&path).unwrap();
+        let mut state = DriveTest::default();
+        let size = 3 * PIECE as u64;
+        stream(&file, size, true, &mut state, &mut |_| true).unwrap().unwrap();
+        // Change just the last bit of the middle piece, leaving both neighbours intact.
+        let mut memory = Aligned::new(SMALL);
+        let buffer = memory.bytes(SMALL);
+        let at = (2 * PIECE - SMALL) as u64;
+        let event = event().unwrap();
+        file.transfer(at, buffer, false, &event).unwrap();
+        buffer[SMALL - 1] ^= 0x80;
+        file.transfer(at, buffer, true, &event).unwrap();
+        stream(&file, size, false, &mut state, &mut |_| true).unwrap().unwrap();
+        drop(file);
+        assert!(!path.exists());
+        assert_eq!(state.wrong, 1);
+        let Verdict::Bad(found) = state.judge(true) else { panic!() };
         found.iter().for_each(Finding::assert_complete);
         assert_eq!(found[0].severity, Severity::Critical);
     }

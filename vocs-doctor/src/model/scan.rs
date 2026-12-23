@@ -220,7 +220,10 @@ pub fn check(tell: impl FnMut(&Progress)) -> (Facts, Vec<Checked>) {
 /// Small dumps of the last days, by file name.
 fn dumps() -> Got<HashMap<String, dump::Dump>> {
     let folder = Path::new(&windows_folder()).join("Minidump");
-    if !folder.exists() {
+    if !sys::local::path(&folder) {
+        return Err(Missing::Failed("The crash dump folder isn't on a known local disk.".into()));
+    }
+    if !folder.try_exists()? {
         return Ok(HashMap::new());
     }
     let oldest = sys::now() - DAYS as i64 * DAY;
@@ -282,7 +285,7 @@ fn suspicious_processes(load: &Got<load::Load>) -> Files {
 /// Signature and maker of each file. Reading them all is most of the work of a check-up, so several
 /// threads share it.
 fn look_at(paths: HashSet<String>) -> Files {
-    let paths: Vec<String> = paths.into_iter().filter(|p| Path::new(p).is_file()).collect();
+    let paths: Vec<String> = paths.into_iter().filter(|p| sys::local::file(Path::new(p))).collect();
     let next = AtomicUsize::new(0);
     let out = Mutex::new(HashMap::with_capacity(paths.len()));
     let signatures = signature::Signatures::default();
@@ -324,6 +327,13 @@ mod tests {
         assert!(facts.files.0.len() > 100, "{}", facts.files.0.len());
         let own = facts.files.0.values().filter(|f| f.of_microsoft()).count();
         assert!(own * 2 > facts.files.0.len(), "most of it is Windows itself: {own}");
+    }
+
+    #[test]
+    fn offline_scan_does_not_follow_the_working_directory() {
+        // A relative path could resolve on a share. Even an existing file must stay unknown.
+        let files = look_at(["Cargo.toml".to_owned()].into());
+        assert!(files.0.is_empty());
     }
 
     #[test]

@@ -47,8 +47,21 @@ impl Drop for Log {
     }
 }
 
-/// Events of the last days, the newest first.
+/// A sample of the newest events. For a history use `visit` without a sample limit.
 pub fn read(log: &str, wanted: &[Wanted<'_>], days: u32, most: usize) -> Got<Vec<Event>> {
+    let mut out = Vec::new();
+    visit(log, wanted, days, most, |event| out.push(event))?;
+    Ok(out)
+}
+
+/// Process events as Windows supplies them, without keeping all their raw fields in memory.
+pub(crate) fn visit(
+    log: &str,
+    wanted: &[Wanted<'_>],
+    days: u32,
+    most: usize,
+    mut receive: impl FnMut(Event),
+) -> Got<()> {
     let query = Wide::new(query(log, wanted, days));
     let flags = EvtQueryChannelPath.0 | EvtQueryReverseDirection.0;
     let found = unsafe { EvtQuery(None, PCWSTR::null(), query.as_pcwstr(), flags) };
@@ -60,7 +73,7 @@ pub fn read(log: &str, wanted: &[Wanted<'_>], days: u32, most: usize) -> Got<Vec
         }
         Err(e) => return Err(e.into()),
     };
-    let mut out = Vec::new();
+    let mut seen = 0;
     let mut handles = [0isize; 64];
     let mut buffer = vec![0u16; 8192];
     loop {
@@ -72,19 +85,22 @@ pub fn read(log: &str, wanted: &[Wanted<'_>], days: u32, most: usize) -> Got<Vec
         }
         for handle in &handles[..count as usize] {
             let event = Log(EVT_HANDLE(*handle));
-            if out.len() < most {
-                out.extend(render(&event, &mut buffer).and_then(|xml| parse(&xml)));
+            if seen < most
+                && let Some(event) = render(&event, &mut buffer).and_then(|xml| parse(&xml))
+            {
+                receive(event);
+                seen += 1;
             }
         }
-        if out.len() >= most || count == 0 {
+        if seen >= most || count == 0 {
             break;
         }
     }
     // Asked for something that only administrators may read, Windows answers "nothing there".
-    if out.is_empty() && !is_elevated() && !readable(log) {
+    if seen == 0 && !is_elevated() && !readable(log) {
         return Err(Missing::NeedsAdmin);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Whether there is anything in this log for us, of any kind and age.

@@ -99,6 +99,20 @@ fn antivirus(f: &Facts) -> Judged {
     let old = all.iter().filter(|a| a.on).all(|a| !a.up_to_date) && !on.is_empty();
     let days = own.map_or(0, |d| d.signatures_age);
     if old || days > 7 {
+        if own.is_none() {
+            return found(
+                Finding::new(
+                    "signatures",
+                    AREA,
+                    Severity::Serious,
+                    "The antivirus is out of date",
+                    "It does not know the malware of the last days.",
+                )
+                .evidence("Antivirus", join(&on))
+                .step(format!("Open {} and check for protection updates.", join(&on)))
+                .fix(security("threat")),
+            );
+        }
         return found(
             Finding::new(
                 "signatures",
@@ -621,8 +635,7 @@ fn firewall(f: &Facts) -> Judged {
             "Other devices in the same network can reach every program on this PC that listens.",
         )
         .evidence("Off for", format!("{} networks", join(&off)))
-        .step("Switch it on. If a program stops working afterwards, allow just that one.")
-        .fix(Fix::Do(Action::FirewallOn))
+        .step("Open Windows Security and switch it on for the networks listed above. If a program stops working afterwards, allow just that one.")
         .fix(security("network")),
     )
 }
@@ -1113,6 +1126,17 @@ mod tests {
     }
 
     #[test]
+    fn third_party_signatures_are_not_updated_by_defender() {
+        let mut f = healthy();
+        f.antivirus = Ok(vec![Antivirus { name: "Other AV".into(), on: true, up_to_date: false }]);
+        f.defender.as_mut().unwrap().mode = "Passive Mode".into();
+        let found = one(&f, "antivirus");
+        assert_eq!(found.id, "signatures");
+        assert!(!found.fixes.contains(&Fix::Do(Action::UpdateSignatures)));
+        assert!(found.steps[0].contains("Other AV"));
+    }
+
+    #[test]
     fn an_antivirus_that_sleeps_or_is_old() {
         let mut f = healthy();
         f.defender.as_mut().unwrap().real_time = false;
@@ -1122,6 +1146,7 @@ mod tests {
         let found = one(&f, "antivirus");
         assert_eq!((found.id.as_str(), found.severity), ("signatures", Severity::Serious));
         assert_eq!(found.evidence[1].value, "From 9 days ago");
+        assert!(found.fixes.contains(&Fix::Do(Action::UpdateSignatures)));
         let mut f = healthy();
         f.defender.as_mut().unwrap().quick_scan_age = None;
         assert_eq!(one(&f, "antivirus").severity, Severity::Tip);
@@ -1310,6 +1335,7 @@ mod tests {
         let mut f = healthy();
         f.firewall = Ok(Firewall { domain: false, private: true, public: true, off_here: false });
         let found = one(&f, "firewall");
+        assert_eq!(found.fixes, [security("network")], "let Windows manage individual profiles");
         assert_eq!(
             (found.severity, found.title.as_str()),
             (Severity::Warning, "The firewall is off for company networks")

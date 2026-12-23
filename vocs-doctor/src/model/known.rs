@@ -145,11 +145,15 @@ pub const INTEL_LATEST: u32 = 0x12F;
 /// even if the memory is sold for it. Intel's pages of the Core i7-14700K and the Core Ultra 9 285K
 /// say 5600 and 6400 for DDR5, and 3200 for DDR4.
 pub fn standard_speed(cpu: &str, kind: &str) -> Option<u32> {
+    // Intel ARK SKU 230495 (i5-13400); AMD Ryzen 7 7800X3D specifications,
+    // Max Memory Speed (highest supported configuration, not a promise for four DIMMs).
+    let model = |name| cpu.split_whitespace().any(|word| word == name);
     match kind {
-        "DDR4" => Some(3200),
-        // Intel's Core Ultra 200 is the first that is specified for more.
-        "DDR5" if cpu.contains("Ultra") => Some(6400),
-        "DDR5" => Some(5600),
+        "DDR4" if model("i5-13400") || model("i7-14700K") => Some(3200),
+        "DDR5" if model("i5-13400") => Some(4800),
+        "DDR5" if model("7800X3D") => Some(5200),
+        "DDR5" if model("i7-14700K") => Some(5600),
+        "DDR5" if model("285K") => Some(6400),
         _ => None,
     }
 }
@@ -277,7 +281,9 @@ pub fn device_problem(code: u32) -> Option<&'static str> {
         52 => "has a driver without a valid signature",
         // Switched off by somebody or in the BIOS, being removed, not plugged in, or waiting for
         // another device: nothing is wrong.
-        _ => return None,
+        0 | 22 | 29 | 45 | 47 | 51 => return None,
+        32 => "has a disabled driver service",
+        _ => "has a problem reported by Windows",
     })
 }
 
@@ -470,6 +476,11 @@ mod tests {
         assert_eq!(standard_speed("Intel(R) Core(TM) i7-14700K", "DDR5"), Some(5600));
         assert_eq!(standard_speed("Intel(R) Core(TM) Ultra 9 285K", "DDR5"), Some(6400));
         assert_eq!(standard_speed("x", "LPDDR5"), None);
+        assert_eq!(standard_speed("Intel(R) Core(TM) i5-13400", "DDR5"), Some(4800));
+        assert_eq!(standard_speed("AMD Ryzen 7 7800X3D 8-Core Processor", "DDR5"), Some(5200));
+        assert_eq!(standard_speed("Intel Core i5-13400T", "DDR5"), None);
+        assert_eq!(standard_speed("Unknown Ultra", "DDR5"), None);
+        assert_eq!(standard_speed("Unknown", "DDR4"), None);
     }
 
     #[test]

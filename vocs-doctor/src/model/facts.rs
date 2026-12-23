@@ -225,7 +225,7 @@ pub mod testing {
             slot: slot.into(),
             bytes: 16 * GB,
             kind: "DDR5",
-            speed: 5600,
+            speed: 4800,
             rated: 5600,
             maker: "Contoso".into(),
             part: "CT16G56C46U5".into(),
@@ -234,6 +234,12 @@ pub mod testing {
             id: format!(r"PCI\VEN_10DE&DEV_{}", name.len()),
             name: name.into(),
             class: class.into(),
+            link: (class == "Display").then_some(crate::sys::devices::Link {
+                lanes: 16,
+                most_lanes: 16,
+                generation: 4,
+                best_generation: 4,
+            }),
             driver: Some(Driver {
                 provider: provider.into(),
                 version: "32.0.15.1".into(),

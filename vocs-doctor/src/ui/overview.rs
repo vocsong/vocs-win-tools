@@ -104,8 +104,10 @@ impl Overview {
         ui.horizontal(|ui| {
             let (place, r) = ui.allocate_exact_size(vec2(60.0, 60.0), Sense::hover());
             ring(ui, place, last.is_some(), progress, all, p);
-            let said =
-                progress.map_or_else(|| verdict(all), |g| format!("{} of {}", g.done, g.all));
+            let said = progress.map_or_else(
+                || last.map_or_else(|| "Not checked".into(), |c| verdict(c, all)),
+                |g| format!("{} of {}", g.done, g.all),
+            );
             r.widget_info(|| WidgetInfo::labeled(Role::Meter, true, &said));
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -123,7 +125,7 @@ impl Overview {
                     let title = match (last, progress) {
                         (None, Some(_)) => "Having a look".to_owned(),
                         (None, None) => "Hello".into(),
-                        _ => verdict(all),
+                        (Some(c), _) => verdict(c, all),
                     };
                     ui.add(
                         Label::new(RichText::new(title).font(FontId::new(22.0, theme::bold())))
@@ -272,13 +274,14 @@ impl Overview {
         }
         if let Some(area) = self.area {
             rest(ui, last, area);
+        } else if all.is_empty() && last.incomplete() {
+            ui.label("No problems found in the completed checks. See All checks for what could not be read.");
         } else if all.is_empty() {
             empty(
                 ui,
                 glyph::OK,
                 "Everything looks fine",
-                "Nothing crashes, nothing is about to fail, and nothing stands open. The page All \
-                 checks says what was looked at.",
+                "No problems found. The page All checks says what was looked at.",
             );
         }
     }
@@ -410,6 +413,7 @@ fn tile(ui: &Ui, rect: Rect, area: Area, tally: Option<Tally>, on: bool, checkin
         None => ("Not checked".into(), p.dim),
         Some(t) if t.problems > 0 => (plural(t.problems, "problem", "problems"), color(t.worst, p)),
         Some(t) if t.tips > 0 => (plural(t.tips, "tip", "tips"), p.accent),
+        Some(t) if t.unknown > 0 => (format!("{} unknown", t.unknown), p.dim),
         Some(_) => ("Fine".into(), p.good),
     };
     let said = format!("{}, {text}", area.name());

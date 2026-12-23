@@ -43,6 +43,8 @@ pub struct Suspect {
     pub clues: Vec<String>,
     pub steps: Vec<String>,
     pub fixes: Vec<Fix>,
+    /// Program crashes already explained by this suspect, if it leads.
+    pub correlated: Vec<String>,
 }
 
 /// From here on the clues are worth naming somebody.
@@ -151,6 +153,7 @@ fn drivers(f: &Facts, screens: &[Screen]) -> Vec<Suspect> {
         .map(|(file, (count, path, maker))| {
             let by = if maker.is_empty() { String::new() } else { format!(" from {maker}") };
             let mut s = Suspect {
+                correlated: Vec::new(),
                 who: format!("the driver {file}{by}"),
                 // One time can be chance. The same one again is not.
                 points: count as u32 * 3 + if count > 1 { 2 } else { 0 },
@@ -221,6 +224,7 @@ fn newcomer(f: &Facts, screens: &[Screen]) -> Option<Suspect> {
         return None;
     }
     Some(Suspect {
+        correlated: Vec::new(),
         who: "a driver that was new then".into(),
         points: 4,
         clues: vec![format!(
@@ -256,6 +260,7 @@ fn memory_or_processor(f: &Facts, screens: &[Screen], drivers: &[Suspect]) -> Su
     }
     let strangers = strangers(f, 30);
     if strangers.len() >= 3 {
+        s.correlated.clone_from(&strangers);
         s.points += 3;
         s.clues.push(format!(
             "Programs that have nothing to do with each other broke off with the same kind of \
@@ -418,6 +423,7 @@ fn power(screens: &[Screen]) -> Suspect {
         screens.iter().filter(|s| known::stop_code(s.code).is_some_and(|c| c.kind == Kind::Power));
     let codes = codes.count();
     Suspect {
+        correlated: Vec::new(),
         who: "a device that does not wake up properly".into(),
         points: codes as u32 * 3,
         clues: vec![format!("{codes} of them happened while going to sleep or waking up.")],

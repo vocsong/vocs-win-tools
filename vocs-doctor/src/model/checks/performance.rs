@@ -115,7 +115,9 @@ fn memory_speed(f: &Facts) -> Judged {
     let sold = modules.iter().map(|m| sold_speed(&m.part)).collect::<Option<Vec<u32>>>();
     let could = sold.and_then(|s| s.into_iter().min()).filter(|could| *could > now + 200);
     // Faster memory is the last thing that a shaky PC needs.
-    let shaky = !diagnose::screens(f).is_empty();
+    let shaky = f.happenings.is_err()
+        || !diagnose::screens(f).is_empty()
+        || f.lately(30).any(|h| matches!(h.what, What::HardwareError { .. }));
     let Some(could) = could.filter(|_| !shaky) else {
         return fine(match diagnose::overclocked_memory(f) {
             Some((speed, standard)) => {
@@ -316,7 +318,13 @@ fn lanes(f: &Facts) -> Judged {
     let devices = known(&f.devices)?;
     let mut findings = Vec::new();
     let mut notes = Vec::new();
+    let mut missing = false;
     for d in devices {
+        if matches!(d.class.as_str(), "Display" | "SCSIAdapter")
+            && d.link.is_none_or(|l| l.lanes == 0 || l.most_lanes == 0)
+        {
+            missing = true;
+        }
         let Some(link) = d.link.filter(|l| l.lanes > 0 && l.most_lanes > l.lanes) else { continue };
         let card = d.class == "Display" && link.most_lanes >= 8;
         let drive = d.class == "SCSIAdapter" && link.most_lanes >= 4;
@@ -350,6 +358,9 @@ fn lanes(f: &Facts) -> Judged {
         );
     }
     if findings.is_empty() {
+        if missing {
+            return Err(Outcome::Unknown("Windows could not read all PCIe link widths".into()));
+        }
         return fine(match notes.is_empty() {
             true => "All of them use all of their lanes".to_owned(),
             false => format!("{}, which hardly costs any speed", join(&notes)),
@@ -577,10 +588,27 @@ mod tests {
             .clone()
             .happened(9, What::BlueScreen { code: 0xD1, params: [0; 4], dump: String::new() });
         assert_eq!(nothing(&crashed, "memory-speed"), "4800 MT/s");
+        let error = What::HardwareError {
+            fatal: false,
+            part: crate::model::happenings::Part::Memory,
+            core: String::new(),
+        };
+        assert_eq!(nothing(&f.clone().happened(2, error), "memory-speed"), "4800 MT/s");
         for m in &mut f.machine.hardware.modules {
             m.speed = 6000;
         }
-        assert_eq!(nothing(&f, "memory-speed"), "6000 MT/s, faster than the standard 5600");
+        assert_eq!(nothing(&f, "memory-speed"), "6000 MT/s, faster than the standard 4800");
+    }
+
+    #[test]
+    fn unreadable_pcie_links_are_not_full_width() {
+        let mut f = healthy();
+        for link in
+            [None, Some(Link { lanes: 0, most_lanes: 16, generation: 4, best_generation: 4 })]
+        {
+            f.devices.as_mut().unwrap()[0].link = link;
+            assert!(matches!(outcome(&f, "lanes"), Outcome::Unknown(_)));
+        }
     }
 
     #[test]

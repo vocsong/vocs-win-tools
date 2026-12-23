@@ -27,6 +27,13 @@ pub const CHECKS: &[Check] = &[
 /// One reason to worry about a drive.
 type Worry = (Severity, String);
 
+fn windows_state(f: &Facts, d: &Drive) -> Option<u64> {
+    let mut states = f.verdicts.iter().flatten().filter(|(m, _)| *m == d.model);
+    let state = states.next()?.1;
+    (states.next().is_none() && f.drives.iter().filter(|other| other.model == d.model).count() == 1)
+        .then_some(state)
+}
+
 fn worries(f: &Facts, d: &Drive) -> Vec<Worry> {
     let h = &d.health;
     let mut out: Vec<Worry> = Vec::new();
@@ -82,8 +89,7 @@ fn worries(f: &Facts, d: &Drive) -> Vec<Worry> {
             format!("{} went wrong on its cable", plural(slips as usize, "transfer", "transfers")),
         ));
     }
-    let verdict = f.verdicts.iter().flatten().find(|(model, _)| *model == d.model).map(|v| v.1);
-    match verdict {
+    match windows_state(f, d) {
         Some(1) => out.push((Severity::Serious, "Windows calls its state a warning".into())),
         Some(2) => out.push((Severity::Critical, "Windows calls it unhealthy".into())),
         _ => {}
@@ -97,9 +103,38 @@ fn health(f: &Facts) -> Judged {
     }
     let mut findings = Vec::new();
     let mut healthy = Vec::new();
-    for d in &f.drives {
+    let mut missing = Vec::new();
+    for (index, d) in f.drives.iter().enumerate() {
+        if windows_state(f, d).is_none()
+            && !f.drives[..index].iter().any(|other| other.model == d.model)
+            && let Some(state) = f
+                .verdicts
+                .iter()
+                .flatten()
+                .filter(|(m, s)| *m == d.model && matches!(s, 1 | 2))
+                .map(|v| v.1)
+                .max()
+        {
+            findings.push(Finding::new(format!("drive-group:{}",d.model), AREA,
+                if state == 2 { Severity::Critical } else { Severity::Serious },
+                format!("Windows reports trouble with a {} drive", d.model),
+                "Several drives have this model name. Windows did not identify which one is affected.")
+                .evidence("Windows drive health", if state == 2 { "Unhealthy" } else { "Warning" })
+                .step("Copy important files from all matching drives now. Use the maker's diagnostics to identify the drive."));
+        }
         let worries = worries(f, d);
         let Some(mut severity) = worries.iter().map(|(severity, _)| *severity).max() else {
+            let h = &d.health;
+            if windows_state(f, d) != Some(0)
+                && h.errors.is_none()
+                && h.spare.is_none()
+                && h.worn.is_none()
+                && h.waiting.is_none()
+                && h.replaced.is_none()
+            {
+                missing.push(d.title());
+                continue;
+            }
             healthy.push(match d.health.worn {
                 Some(worn) => format!("{}, {worn}% worn", d.model),
                 None => d.model.clone(),
@@ -142,8 +177,7 @@ fn health(f: &Facts) -> Judged {
                 out = out.evidence(label, value);
             }
         }
-        let verdict = f.verdicts.iter().flatten().find(|(model, _)| *model == d.model);
-        if verdict.is_some_and(|(_, state)| *state == 0) {
+        if windows_state(f, d) == Some(0) {
             out = out.clue(
                 "Windows still calls this drive healthy, as it does not look at these numbers.",
             );
@@ -173,6 +207,9 @@ fn health(f: &Facts) -> Judged {
                 .fix(Fix::Try(Trial::Drive))
                 .fix(Fix::search(format!("{} firmware {}", d.model, d.firmware))),
         );
+    }
+    if findings.is_empty() && !missing.is_empty() {
+        return Err(Outcome::Unknown(format!("No health reading for {}", join(&missing))));
     }
     if findings.is_empty() { fine(join(&healthy)) } else { Ok(Outcome::Found(findings)) }
 }
@@ -472,6 +509,31 @@ mod tests {
         let mut f = healthy();
         edit(&mut f.drives[0].health);
         f
+    }
+
+    #[test]
+    fn missing_drive_health_is_not_good_health() {
+        let mut f = with(|h| *h = Default::default());
+        nothing(&f, "drive-health"); // Windows still has a verdict.
+        f.verdicts = Facts::nothing(1).verdicts;
+        assert!(matches!(outcome(&f, "drive-health"), Outcome::Unknown(_)));
+        f.drives[0].health.temperature = Some(30);
+        f.verdicts = Ok(vec![(f.drives[0].model.clone(), 5)]);
+        assert!(matches!(outcome(&f, "drive-health"), Outcome::Unknown(_)));
+    }
+
+    #[test]
+    fn identical_drives_do_not_share_a_verdict() {
+        let mut f = healthy();
+        let d = f.drives[0].clone();
+        f.drives.push(Drive { index: 1, letters: "D:".into(), ..d.clone() });
+        for states in [[0, 2], [2, 0]] {
+            f.verdicts = Ok(states.map(|state| (d.model.clone(), state)).to_vec());
+            let alert = one(&f, "drive-health");
+            assert_eq!(alert.severity, Severity::Critical);
+            assert!(!alert.title.contains(":)"));
+            assert!(alert.detail.contains("which"));
+        }
     }
 
     #[test]

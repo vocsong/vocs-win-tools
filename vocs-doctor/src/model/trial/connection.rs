@@ -358,25 +358,29 @@ impl State for Connection {
             Finding::new(id, Area::Network, severity, title, detail)
         };
         let mut out = Vec::new();
-        let Some(router) = &self.router else {
+        // Echoes only probe IPv4. A website can still answer over IPv6.
+        let outside = self.outside();
+        let page_answered = matches!(self.web, Some(Web::Fine(_) | Web::Changed));
+        if self.router.is_none() && !page_answered && !outside.is_some_and(Hop::answers) {
             return Verdict::Bad(vec![
                 finding(
                     "test-router",
                     Severity::Serious,
-                    "This PC knows no way to the internet".into(),
-                    "There is no router it could send anything to.",
+                    "This PC could not reach the internet".into(),
+                    "The website did not answer and Windows reported no IPv4 router.",
                 )
-                .evidence("Router", "None known")
+                .evidence("IPv4 router", "None known")
                 .step("Check the cable, or that Wi-Fi is on and connected.")
                 .fix(Fix::settings("network-status")),
             ]);
-        };
-        let outside = self.outside();
+        }
         // Many routers do not answer to this at all. If something behind them does, all is well.
-        let near = router.answers()
-            && (router.lost() >= 0.05
-                || router.typical() > if self.wireless { 40.0 } else { 10.0 });
-        if near {
+        let near = self.router.as_ref().filter(|router| {
+            router.answers()
+                && (router.lost() >= 0.05
+                    || router.typical() > if self.wireless { 40.0 } else { 10.0 })
+        });
+        if let Some(router) = near {
             let mut f = finding(
                 "test-router",
                 Severity::Warning,
@@ -396,7 +400,7 @@ impl State for Connection {
             out.push(f);
         }
         match outside {
-            Some(h) if h.answers() && h.lost() >= 0.05 && !near => out.push(
+            Some(h) if h.answers() && h.lost() >= 0.05 && near.is_none() => out.push(
                 finding(
                     "test-internet",
                     Severity::Warning,
@@ -409,7 +413,7 @@ impl State for Connection {
                 .step("Restart the router.")
                 .step("If it stays, call your provider and tell them these numbers."),
             ),
-            Some(h) if !h.answers() && !web => {
+            Some(h) if !h.answers() && !page_answered => {
                 let mut f = finding(
                     "test-internet",
                     Severity::Serious,
@@ -526,6 +530,7 @@ impl State for Connection {
                 h.typical(),
                 if h.unrest() > 15.0 { ", though not evenly" } else { "" }
             ),
+            None if self.router.is_none() => "Websites open. IPv4 timing is unavailable.".into(),
             None => "Websites open. This network does not let echoes through, so it cannot be \
                      measured any closer."
                 .into(),
@@ -615,7 +620,18 @@ mod tests {
         // Everything answers, but nothing opens. That must not be called good.
         let blocked = Connection { web: Some(Web::Failed("timed out".into())), ..good() };
         assert_eq!(found(&blocked), [("test-web".into(), Severity::Warning)]);
-        assert_eq!(found(&Connection { router: None, ..good() })[0].1, Severity::Serious);
+        let offline = Connection { router: None, ..dead };
+        assert_eq!(found(&offline), [("test-router".into(), Severity::Serious)]);
+    }
+
+    #[test]
+    fn a_missing_ipv4_gateway_does_not_disprove_internet_access() {
+        let direct = Connection { router: None, ..good() };
+        assert!(matches!(direct.judge(true), Verdict::Good(_)));
+        let ipv6 = Connection { internet: vec![hop(0, 0.0), hop(0, 0.0)], ..direct };
+        assert!(matches!(ipv6.judge(true), Verdict::Good(_)));
+        let late = Connection { clock: Some(100.0), ..ipv6 };
+        assert_eq!(found(&late), [("test-clock".into(), Severity::Warning)]);
     }
 
     #[test]

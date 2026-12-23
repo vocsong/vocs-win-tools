@@ -35,10 +35,10 @@ fn support(f: &Facts) -> Judged {
     }
     let name = format!("{} {}", w.name, w.version);
     if w.insider || w.edition.contains("Server") || w.edition.contains("EnterpriseS") {
-        return fine(name);
+        return Err(Outcome::Unknown(format!("No support dates for {name}")));
     }
     let Some(known) = known::support(w.build, &w.edition) else {
-        return fine(format!("{name}, which is newer than what this app knows about"));
+        return Err(Outcome::Unknown(format!("No support dates for {name}, build {}", w.build)));
     };
     let left = (known.until - f.now) / DAY;
     if left > 60 {
@@ -263,7 +263,7 @@ fn activation(f: &Facts) -> Judged {
 }
 
 fn profile(f: &Facts) -> Judged {
-    known(&f.happenings)?;
+    super::application_log(f)?;
     let last = f.lately(14).rev().find(|h| h.what == What::TemporaryProfile);
     let Some(last) = last else { return fine("Windows could always load it") };
     found(
@@ -350,8 +350,10 @@ mod tests {
         nothing(&f, "support");
         version(&mut f, 19_045, "Core");
         assert!(one(&f, "support").steps[1].contains("Extended Security Updates"));
-        version(&mut f, 99_000, "Core");
-        assert!(nothing(&f, "support").contains("newer than"));
+        for build in [19_044, 99_000] {
+            version(&mut f, build, "Core");
+            assert!(matches!(outcome(&f, "support"), Outcome::Unknown(_)));
+        }
         f.now = crate::sys::filetime_of(2027, 9, 12, 0);
         version(&mut f, 26_200, "Core");
         assert_eq!(one(&f, "support").severity, Severity::Warning);

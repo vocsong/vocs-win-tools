@@ -134,6 +134,9 @@ impl Doctor {
             shared.progress = None;
             match result {
                 Ok((facts, checked)) => {
+                    if let Some(home) = &home {
+                        shared.tests = super::config::load(&home.join(TESTS));
+                    }
                     let now = shared.sum_up(&facts, checked, begin.elapsed());
                     shared.keep(home.as_deref(), LAST, &now);
                     shared.last = Some(Arc::new(now));
@@ -173,16 +176,19 @@ impl Doctor {
             // What is known from the time before is still worth more.
             Verdict::Unknown(_) => return,
         };
-        shared.tests.0.retain(|t| t.trial != trial);
-        shared.tests.0.push(Tested { trial, at: sys::now(), good, findings });
-        if let Some(last) = &shared.last {
-            let mut last = CheckUp::clone(last);
-            last.checked.retain(|c| !c.id.starts_with("test:"));
-            last.checked.extend(as_checks(&shared.tests.0, sys::now()));
-            shared.last = Some(Arc::new(last));
+        let result = Tested { trial, at: sys::now(), good, findings };
+        if let Some(home) = &self.home {
+            match Tests::record(home, &result) {
+                Ok(tests) => shared.tests = tests,
+                Err(e) => {
+                    shared.problem = Some(format!("The result could not be saved: {e}"));
+                    shared.tests.replace(result);
+                }
+            }
+        } else {
+            shared.tests.replace(result);
         }
-        let tests = shared.tests.clone();
-        shared.keep(self.home.as_deref(), TESTS, &tests);
+        shared.show_tests();
     }
 }
 
@@ -193,15 +199,56 @@ pub fn check_once(home: Option<&Path>, tell: impl FnMut(&Progress)) -> CheckUp {
     Shared::load(home).sum_up(&facts, checked, begin.elapsed())
 }
 
+impl Tests {
+    fn replace(&mut self, result: Tested) {
+        if self.0.iter().any(|t| t.trial == result.trial && t.at > result.at) {
+            return;
+        }
+        self.0.retain(|t| t.trial != result.trial);
+        self.0.push(result);
+    }
+
+    fn record(home: &Path, result: &Tested) -> std::io::Result<Self> {
+        std::fs::create_dir_all(home)?;
+        // Lock a stable sibling: save replaces tests.json itself. Closing releases the lock.
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(home.join("tests.lock"))?;
+        lock.lock()?;
+        let path = home.join(TESTS);
+        let mut tests: Self = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e),
+        };
+        tests.replace(result.clone());
+        super::config::save(&tests, &path)?;
+        Ok(tests)
+    }
+}
+
 impl Shared {
+    fn show_tests(&mut self) {
+        if let Some(last) = &mut self.last {
+            let last = Arc::make_mut(last);
+            last.checked.retain(|c| !c.id.starts_with("test:"));
+            last.checked.extend(as_checks(&self.tests.0, sys::now()));
+        }
+    }
+
     fn load(home: Option<&Path>) -> Self {
         let Some(home) = home else { return Self::default() };
-        Self {
+        let mut shared = Self {
             last: CheckUp::load(&home.join(LAST)).map(Arc::new),
             changes: Changes::load(&home.join(CHANGES)),
             tests: super::config::load(&home.join(TESTS)),
             ..Self::default()
-        }
+        };
+        shared.show_tests();
+        shared
     }
 
     /// Adds what is remembered to what was seen just now.
@@ -272,6 +319,36 @@ mod tests {
     fn healthy_check_up() -> CheckUp {
         let f = healthy();
         CheckUp::new(&f, checks::run(&f), Duration::from_secs(1), &[])
+    }
+
+    #[test]
+    fn open_window_merges_tests_saved_by_the_cli() {
+        let home = home("merge");
+        let mut window = Doctor::still(healthy_check_up(), Arc::new(|| {}));
+        window.home = Some(home.clone());
+        let cli = Doctor::new(Some(home.clone()), Arc::new(|| {}));
+        let bad = Finding::new("memory-test", Area::Stability, Severity::Critical, "Bad", "");
+        cli.finished(Trial::Memory, Verdict::Bad(vec![bad.clone()]));
+        window.finished(Trial::Processor, Verdict::Good("Clean".into()));
+        let again = Doctor::new(Some(home.clone()), Arc::new(|| {}));
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(again.tested(Trial::Memory).unwrap().findings, std::slice::from_ref(&bad));
+        assert!(again.tested(Trial::Processor).is_some());
+        assert_eq!(window.last().unwrap().findings(), [bad]);
+    }
+
+    #[test]
+    fn optional_tests_do_not_hide_new_or_resolved_crashes() {
+        use super::super::happenings::What;
+        let mut shared = Shared::default();
+        let scan = |s: &Shared, f: Facts| s.sum_up(&f, checks::run(&f), Duration::ZERO);
+        shared.last = Some(Arc::new(scan(&shared, healthy())));
+        let crash = What::BlueScreen { code: 0xD1, params: [0; 4], dump: String::new() };
+        let sick = scan(&shared, healthy().happened(1, crash));
+        assert_eq!(sick.new, ["blue-screens"]);
+        let title = sick.findings()[0].title.clone();
+        shared.last = Some(Arc::new(sick));
+        assert_eq!(scan(&shared, healthy()).gone, [title]);
     }
 
     #[test]

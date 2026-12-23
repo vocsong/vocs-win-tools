@@ -169,7 +169,6 @@ pub enum Action {
         before: (String, String),
     },
     Proxy(bool),
-    FirewallOn,
     StartService {
         name: String,
         display: String,
@@ -199,7 +198,6 @@ impl Action {
             Self::Plan { .. } => "Use the balanced plan…",
             Self::Proxy(false) => "Switch the proxy off…",
             Self::Proxy(true) => "Switch the proxy on…",
-            Self::FirewallOn => "Switch the firewall on…",
             Self::StartService { .. } => "Start it…",
             Self::Device { enabled: true, .. } => "Switch it on…",
             Self::Device { .. } => "Switch it off…",
@@ -225,7 +223,6 @@ impl Action {
             Self::Plan { name, .. } => format!("Use the power plan \"{name}\"?"),
             Self::Proxy(false) => "Switch the proxy off?".into(),
             Self::Proxy(true) => "Switch the proxy on again?".into(),
-            Self::FirewallOn => "Switch the Windows firewall on?".into(),
             Self::StartService { display, .. } => format!("Start {display}?"),
             Self::Device { name, enabled: true, .. } => format!("Switch {name} on?"),
             Self::Device { name, .. } => format!("Switch {name} off again?"),
@@ -261,10 +258,6 @@ impl Action {
                  school told you to use it."
             }
             Self::Proxy(true) => "Browsers and other programs go through the proxy again.",
-            Self::FirewallOn => {
-                "It is switched on for all networks. A program that needs to be reached from outside \
-                 may have to be allowed again."
-            }
             Self::StartService { .. } => "It runs until it ends or Windows is restarted.",
             Self::Device { enabled: true, .. } => "Windows starts using it right away.",
             Self::Device { .. } => "Windows stops using it.",
@@ -346,9 +339,6 @@ impl Action {
                 vec![system("fsutil.exe", &["behavior", "set", "DisableDeleteNotify", value])]
             }
             Self::Plan { id, .. } => vec![system("powercfg.exe", &["/setactive", id])],
-            Self::FirewallOn => {
-                vec![system("netsh.exe", &["advfirewall", "set", "allprofiles", "state", "on"])]
-            }
             Self::Device { id, enabled, .. } => {
                 let what = if *enabled { "/enable-device" } else { "/disable-device" };
                 vec![system("pnputil.exe", &[what, id])]
@@ -432,7 +422,6 @@ impl Action {
             Self::Plan { name, .. } => format!("The power plan is \"{name}\""),
             Self::Proxy(true) => "The proxy is on".into(),
             Self::Proxy(false) => "The proxy is off".into(),
-            Self::FirewallOn => "The Windows firewall is on".into(),
             Self::StartService { display, .. } => format!("{display} runs"),
             Self::Device { name, enabled: true, .. } => format!("{name} is on"),
             Self::Device { name, .. } => format!("{name} is off"),
@@ -494,7 +483,6 @@ pub mod testing {
                 before: (crate::sys::power::SAVER.into(), "Power saver".into()),
             },
             Action::Proxy(false),
-            Action::FirewallOn,
             Action::StartService { name: "Spooler".into(), display: "Print Spooler".into() },
             Action::Device { id: r"PCI\VEN_1\2".into(), name: "Card".into(), enabled: true },
             Action::FindDevices,

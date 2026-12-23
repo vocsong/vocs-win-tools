@@ -39,6 +39,10 @@ pub enum Trouble {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
+    MissingLog {
+        log: &'static str,
+        reason: sys::Missing,
+    },
     BlueScreen {
         code: u32,
         params: [u64; 4],
@@ -181,21 +185,25 @@ const SOURCES: [Source; 4] = [
     ),
 ];
 
-/// More than this in a month is one program writing the same thing over and over.
-const MOST: usize = 20_000;
-
 /// Everything of the last days in one of the logs, the oldest first.
 fn read_log(source: &Source, days: u32) -> Got<Vec<Happening>> {
     let wanted: Vec<Wanted> =
         source.1.iter().map(|(provider, ids)| Wanted { provider, ids }).collect();
-    let events = eventlog::read(source.0, &wanted, days, MOST)?;
+    collect(days, |receive| eventlog::visit(source.0, &wanted, days, usize::MAX, receive))
+}
+
+fn collect(days: u32, fetch: impl FnOnce(&mut dyn FnMut(Event)) -> Got<()>) -> Got<Vec<Happening>> {
     let oldest = sys::now() - days as i64 * DAY;
-    let mut out: Vec<Happening> = events
-        .iter()
-        .rev()
-        .filter_map(|e| Some(Happening { at: moment_of(e), what: understand(e)? }))
-        .filter(|h| h.at > oldest)
-        .collect();
+    let mut out = Vec::new();
+    fetch(&mut |event| {
+        let at = moment_of(&event);
+        if at > oldest
+            && let Some(what) = understand(&event)
+        {
+            out.push(Happening { at, what });
+        }
+    })?;
+    out.reverse();
     out.sort_by_key(|h| h.at);
     out.dedup();
     Ok(out)
@@ -225,14 +233,29 @@ fn moment_of(e: &Event) -> i64 {
 
 /// The logs that everybody may read.
 pub fn read(days: u32) -> Got<Vec<Happening>> {
+    read_with(|s| read_log(s, days))
+}
+
+fn read_with(fetch: impl Fn(&Source) -> Got<Vec<Happening>> + Sync) -> Got<Vec<Happening>> {
     let mut all = std::thread::scope(|scope| {
-        let logs = SOURCES[..3].iter().map(|s| scope.spawn(move || read_log(s, days)));
+        let logs = SOURCES[..3].iter().map(|s| scope.spawn(|| fetch(s)));
         let logs: Vec<_> = logs.collect();
-        let mut results = logs.into_iter().map(|t| t.join().unwrap_or_else(|_| Ok(Vec::new())));
-        let mut all = results.next().unwrap_or_else(|| Ok(Vec::new()))?;
-        // The others are a bonus.
-        results.flatten().for_each(|more| all.extend(more));
-        Got::Ok(all)
+        let mut all = Vec::new();
+        let mut system_error = None;
+        for (source, worker) in SOURCES.iter().zip(logs) {
+            match worker
+                .join()
+                .unwrap_or_else(|_| Err(sys::Missing::Failed("Event log reader stopped".into())))
+            {
+                Ok(more) => all.extend(more),
+                Err(reason) if source.0 == "System" => system_error = Some(reason),
+                Err(reason) => all.push(Happening {
+                    at: sys::now(),
+                    what: What::MissingLog { log: source.0, reason },
+                }),
+            }
+        }
+        system_error.map_or(Ok(all), Err)
     })?;
     all.sort_by_key(|h| h.at);
     Ok(tidy(all))
@@ -248,12 +271,21 @@ fn tidy(all: Vec<Happening>) -> Vec<Happening> {
     const CLOSE: i64 = 10 * 60 * TICKS_PER_SEC;
     let mut out: Vec<Happening> = Vec::with_capacity(all.len());
     for h in all {
+        if !matches!(
+            h.what,
+            What::BlueScreen { .. } | What::DriverInstalled { .. } | What::ProgramInstalled { .. }
+        ) {
+            out.push(h);
+            continue;
+        }
         let near = |o: &&mut Happening| h.at - o.at < CLOSE;
         let known = out.iter_mut().rev().take_while(near).any(|o| match (&mut o.what, &h.what) {
             (
                 What::BlueScreen { code, dump, .. },
                 What::BlueScreen { code: other, dump: file, .. },
-            ) if code == other => {
+            ) if code == other
+                && (dump.is_empty() || file.is_empty() || dump.eq_ignore_ascii_case(file)) =>
+            {
                 if dump.is_empty() {
                     dump.clone_from(file);
                 }
@@ -636,6 +668,55 @@ mod tests {
         };
         assert!(is(driver(r"system32\drivers\wd\KslD.sys")));
         assert!(!is(driver(r"\??\C:\Program Files\FACEIT AC\faceit.sys")));
+    }
+
+    #[test]
+    fn history_retains_a_crash_behind_twenty_thousand_newer_events() {
+        let mut noise = event("Microsoft-Windows-DNS-Client", 1014, 1, &[]);
+        noise.at = sys::now();
+        let mut crash = event("Microsoft-Windows-Kernel-Power", 41, 1, &[("BugcheckCode", "126")]);
+        crash.at = noise.at - DAY;
+        let all = collect(30, |receive| {
+            std::iter::repeat_n(noise, 20_000).chain([crash]).for_each(receive);
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(all[0].what, What::BlueScreen { .. }));
+    }
+
+    #[test]
+    fn history_keeps_separate_dumps_for_the_same_stop_code() {
+        let screens: Vec<_> = [0, 4, 8]
+            .map(|minute| Happening {
+                at: minute * 60 * TICKS_PER_SEC,
+                what: What::BlueScreen { code: 126, params: [0; 4], dump: format!("{minute}.dmp") },
+            })
+            .into();
+        assert_eq!(tidy(screens.clone()), screens);
+    }
+
+    #[test]
+    fn history_retains_system_failures_when_other_logs_are_missing() {
+        use crate::model::{checks, facts::testing::healthy, finding::Outcome, timeline};
+        let mut f = healthy();
+        f.happenings = read_with(|source| match source.0 {
+            "System" => Ok(vec![Happening {
+                at: f.now,
+                what: What::BlueScreen { code: 126, params: [0; 4], dump: "a.dmp".into() },
+            }]),
+            "Application" => Err(sys::Missing::NeedsAdmin),
+            _ => panic!("reader failed"),
+        });
+        let checked = checks::run(&f);
+        let result = |id| &checked.iter().find(|c| c.id == id).unwrap().outcome;
+        assert!(matches!(result("blue-screens"), Outcome::Found(_)));
+        for id in ["crashes", "hangs", "graphics-resets"] {
+            assert_eq!(result(id), &Outcome::NeedsAdmin);
+        }
+        let marks = timeline::marks(&f, &[]);
+        for log in ["Application", "Kernel-PnP"] {
+            assert!(marks.iter().any(|m| m.title.contains(log)), "{marks:?}");
+        }
     }
 
     #[test]

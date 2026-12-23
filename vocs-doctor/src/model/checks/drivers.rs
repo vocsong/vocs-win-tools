@@ -136,7 +136,10 @@ fn failing(f: &Facts) -> Judged {
             if d.location.is_empty() { String::new() } else { format!(" ({})", d.location) };
         let mut problem = (*problem).to_owned();
         problem[..1].make_ascii_uppercase();
-        out = out.evidence(describe(d), format!("{problem}{place}"));
+        out = out.evidence(
+            describe(d),
+            format!("{problem}{place} (code {})", d.problem.unwrap_or_default()),
+        );
     }
     if usb {
         out = out.step(
@@ -212,19 +215,27 @@ fn graphics(f: &Facts) -> Judged {
 fn signatures(f: &Facts) -> Judged {
     let services = known(&f.services)?;
     let mut bad: Vec<(&str, String, String)> = Vec::new();
+    use crate::sys::signature::Signature;
     let mut running = 0;
+    let mut examined = 0;
     for s in services.iter().filter(|s| s.kernel && s.running) {
         running += 1;
         let Some(path) = s.file() else { continue };
-        // Windows itself makes sure of that at the start, unless it was told not to.
-        if let Some(file) = f.files.get(&path).filter(|file| {
-            use crate::sys::signature::Signature;
-            matches!(file.signature, Signature::Unsigned | Signature::Untrusted(_))
-        }) {
+        let Some(file) = f.files.get(&path) else { continue };
+        if matches!(file.signature, Signature::Unreadable) {
+            continue;
+        }
+        examined += 1;
+        if matches!(file.signature, Signature::Unsigned | Signature::Untrusted(_)) {
             bad.push((&s.display, path, file.signature.label()));
         }
     }
     if bad.is_empty() {
+        if examined != running {
+            return Err(crate::model::finding::Outcome::Unknown(format!(
+                "Could read {examined} of {running} driver signatures"
+            )));
+        }
         return fine(format!("All {running} that are running have one"));
     }
     let mut out = Finding::new(
@@ -408,6 +419,29 @@ mod tests {
         assert_eq!(one(&f, "graphics-driver").severity, Severity::Serious);
         f.machine.virtual_machine = true;
         nothing(&f, "graphics-driver");
+    }
+
+    #[test]
+    fn unreadable_driver_signatures_are_not_valid_signatures() {
+        use crate::model::finding::Outcome;
+        use crate::sys::signature::Signature;
+        let mut f = healthy();
+        let path = f.services.as_ref().unwrap()[1].file().unwrap().to_lowercase();
+        f.files.0.get_mut(&path).unwrap().signature = Signature::Unreadable;
+        assert!(matches!(outcome(&f, "unsigned-drivers"), Outcome::Unknown(_)));
+        f.files.0.clear();
+        assert!(matches!(outcome(&f, "unsigned-drivers"), Outcome::Unknown(_)));
+        f.services.as_mut().unwrap()[1].command.clear();
+        assert!(matches!(outcome(&f, "unsigned-drivers"), Outcome::Unknown(_)));
+    }
+
+    #[test]
+    fn device_problem_codes_are_not_silently_dropped() {
+        let mut f = healthy();
+        for code in [32, 999] {
+            f.devices.as_mut().unwrap()[0].problem = Some(code);
+            assert!(one(&f, "failing-devices").evidence[0].value.contains(&code.to_string()));
+        }
     }
 
     #[test]

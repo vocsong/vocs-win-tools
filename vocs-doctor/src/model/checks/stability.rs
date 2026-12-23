@@ -195,6 +195,7 @@ fn graphics_resets(f: &Facts) -> Judged {
     let resets: Vec<i64> =
         f.lately(30).filter(|h| h.what == What::GraphicsReset).map(|h| h.at).collect();
     if resets.is_empty() {
+        super::application_log(f)?;
         return fine("It has not stopped answering in the last 30 days");
     }
     let severity = if resets.len() >= OFTEN { Severity::Serious } else { Severity::Warning };
@@ -251,13 +252,28 @@ fn of_graphics(module: &str) -> bool {
 }
 
 fn crashes(f: &Facts) -> Judged {
-    known(&f.happenings)?;
+    super::application_log(f)?;
     let all = by_program(f, |w| match w {
         What::AppCrash { program, path, .. } if !made_here(path) => Some(program),
         _ => None,
     });
-    let often: Vec<_> = all.iter().filter(|(_, count, _)| *count >= OFTEN).take(5).collect();
+    let screens = diagnose::screens(f);
+    let correlated = if screens.is_empty() {
+        Vec::new()
+    } else {
+        diagnose::suspects(f, &screens).into_iter().next().map(|s| s.correlated).unwrap_or_default()
+    };
+    let often: Vec<_> = all
+        .iter()
+        .filter(|(name, count, _)| {
+            *count >= OFTEN && !correlated.iter().any(|p| p.eq_ignore_ascii_case(name))
+        })
+        .take(5)
+        .collect();
     if often.is_empty() {
+        if !correlated.is_empty() {
+            return fine("Related crashes are listed with the blue screens");
+        }
         return fine(match all.len() {
             0 => "None in the last two weeks".to_owned(),
             _ => {
@@ -316,7 +332,7 @@ fn crashes(f: &Facts) -> Judged {
 }
 
 fn hangs(f: &Facts) -> Judged {
-    known(&f.happenings)?;
+    super::application_log(f)?;
     let all = by_program(f, |w| match w {
         What::AppHang { program } => Some(program),
         _ => None,
@@ -486,6 +502,31 @@ mod tests {
             code: 0xC000_0005,
             path: format!(r"C:\Program Files\{program}"),
         }
+    }
+
+    #[test]
+    fn history_groups_only_crashes_used_in_the_leading_diagnosis() {
+        use crate::model::checks;
+        let mut f = healthy();
+        for program in ["one.exe", "two.exe", "three.exe"] {
+            f = times_each(f, 3, &crash(program, program));
+        }
+        assert!(matches!(outcome(&f, "crashes"), Outcome::Found(v) if v.len() == 3));
+        for code in [0x139, 0xD1, 0x133] {
+            f = f.happened(1, What::BlueScreen { code, params: [0; 4], dump: String::new() });
+        }
+        let unrelated = What::AppCrash {
+            program: "other.exe".into(),
+            module: "other.exe".into(),
+            code: 1,
+            path: String::new(),
+        };
+        let all = checks::findings(&checks::run(&times_each(f, 3, &unrelated)));
+        let screens = all.iter().find(|x| x.id == "blue-screens").unwrap();
+        assert!(screens.clues.join(" ").contains("one.exe"));
+        let programs: Vec<_> = all.iter().filter(|x| x.id.starts_with("crash:")).collect();
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].id, "crash:other.exe");
     }
 
     #[test]

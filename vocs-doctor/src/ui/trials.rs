@@ -362,6 +362,7 @@ impl Way {
 
     fn of(hop: Option<&Hop>, slow: f32, reached: bool, finished: bool) -> Self {
         match hop {
+            None if reached => Self::Quiet,
             None if finished => Self::Broken,
             Some(h) if h.answers() => {
                 if h.lost() >= 0.05 || h.typical() > slow {
@@ -386,6 +387,7 @@ fn in_ms(ms: f32) -> String {
 fn numbers(hop: Option<&Hop>, way: Way) -> String {
     match (way, hop) {
         (Way::Waiting, _) => "…".into(),
+        (Way::Quiet, None) => "Not measured".into(),
         (Way::Quiet, _) => "Keeps quiet".into(),
         (Way::Good | Way::Poor, Some(h)) if h.lost() > 0.0 => {
             format!("{}, {:.0}% lost", in_ms(h.typical()), h.lost() * 100.0)
@@ -406,8 +408,9 @@ fn connection(ui: &mut Ui, c: &Connection, _runs: bool) {
         Some(Web::Changed) => Way::Poor,
         Some(Web::Failed(_)) => Way::Broken,
     };
-    let internet = Way::of(outside, 150.0, web == Way::Good, c.finished);
-    let beyond = web == Way::Good || outside.is_some_and(Hop::answers);
+    let answered = matches!(web, Way::Good | Way::Poor);
+    let internet = Way::of(outside, 150.0, answered, c.finished);
+    let beyond = answered || outside.is_some_and(Hop::answers);
     let near = if c.wireless { 40.0 } else { 10.0 };
     let router = Way::of(c.router.as_ref(), near, beyond, c.finished);
     let opens = match &c.web {
@@ -422,7 +425,13 @@ fn connection(ui: &mut Ui, c: &Connection, _runs: bool) {
         (glyph::NETWORK, "Internet", internet, numbers(outside, internet), outside),
         (glyph::GLOBE, "Website", web, opens, None),
     ];
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 118.0), Sense::hover());
+    let (area, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 118.0), Sense::hover());
+    let mut description = String::from(places[0].1);
+    for (_, name, _, text, _) in &places[1..] {
+        description.push_str(&format!(". {name}: {text}"));
+    }
+    named(response, Role::Image, &description);
     let each = area.width() / places.len() as f32;
     let middle = |i: usize| pos2(area.left() + (i as f32 + 0.5) * each, area.top() + 24.0);
     let painter = ui.painter();

@@ -158,7 +158,7 @@ mod tests {
         };
         assert_eq!(find("Windows", "Version"), Some("Windows 11 Pro 25H2"));
         assert_eq!(find("Windows", "Running for"), Some("2 d"));
-        assert_eq!(find("Memory", "A2"), Some("16.0 GB DDR5 at 5600 MT/s, Contoso CT16G56C46U5"));
+        assert_eq!(find("Memory", "A2"), Some("16.0 GB DDR5 at 4800 MT/s, Contoso CT16G56C46U5"));
         assert_eq!(find("Memory", "Free slots"), Some("2"));
         assert_eq!(
             find("Drives", "Contoso SSD 1TB (C:)"),

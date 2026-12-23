@@ -35,6 +35,16 @@ fn the_worst_is_open_and_a_click_closes_it() {
 }
 
 #[test]
+fn unreadable_checks_never_get_a_clean_bill_of_health() {
+    let mut facts = crate::model::facts::testing::healthy();
+    facts.exclusions = Err(crate::sys::Missing::NeedsAdmin);
+    let s = Stage::of((1180.0, 2400.0), facts, |_| {});
+    assert!(s.says("Some checks are incomplete"));
+    assert!(s.says("Security, 1 unknown"));
+    assert!(!s.says("Everything looks fine"));
+}
+
+#[test]
 fn an_area_shows_only_its_own() {
     let mut s = demo_pc();
     let (_, blue) = finding(&mut s, "blue-screens");
@@ -336,6 +346,16 @@ fn nothing_runs_out_of_the_window() {
                 assert!(out.is_empty(), "{page:?} {which} at {width}: {out:?}");
             }
         }
+    }
+}
+
+#[test]
+fn a_screen_reader_can_read_the_connection_measurements() {
+    let mut s = demo_pc();
+    s.app().trials = demo::trials("connection");
+    s.go(Page::Tests);
+    for measurement in ["Router: 0.7 ms", "Internet: 24 ms, 15% lost", "Website: Opens in 96 ms"] {
+        assert!(s.mentions(measurement), "missing {measurement}");
     }
 }
 

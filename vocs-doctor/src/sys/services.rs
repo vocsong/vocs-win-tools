@@ -65,6 +65,9 @@ pub fn driver_file(command: &str, name: &str) -> String {
     if lower.starts_with(r"system32\") || lower.starts_with(r"syswow64\") {
         return format!(r"{windows}\{command}");
     }
+    if lower.starts_with(r"\??\unc\") {
+        return format!(r"\\{}", &command[8..]);
+    }
     command.strip_prefix(r"\??\").unwrap_or(command).to_owned()
 }
 
@@ -201,6 +204,11 @@ pub fn known(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_driver_paths_do_not_turn_shares_into_relative_paths() {
+        assert_eq!(driver_file(r"\??\UNC\server\share\a.sys", "a"), r"\\server\share\a.sys");
+    }
 
     #[test]
     fn drivers_name_their_file_in_many_ways() {

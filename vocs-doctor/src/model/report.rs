@@ -42,19 +42,18 @@ impl Mask {
 
     pub fn hide(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        // Whoever has a folder below Users is a person, whatever the name.
-        let mut rest = text;
-        while let Some(at) = find_ignoring_case(rest, r"\users\") {
-            let end = at + r"\users\".len();
-            out.push_str(&rest[..end]);
-            rest = &rest[end..];
-            let name = rest.split(['\\', '"', '\n', '/']).next().unwrap_or("");
-            if !["public", "default", ""].contains(&name.to_lowercase().as_str()) {
-                out.push('…');
-                rest = &rest[name.len()..];
+        // A folder anywhere on a drive can identify someone. Spaces are valid in
+        // paths, so discard through the end of the field, not just the first word.
+        for line in text.split_inclusive('\n') {
+            let mut rest = line;
+            while let Some(at) = [r":\", ":/", r"\\"].iter().filter_map(|p| rest.find(p)).min() {
+                out.push_str(&rest[..at]);
+                out.push_str("<path>");
+                rest = &rest[at + 2..];
+                rest = &rest[rest.find(['\n', '\r', '|', '"']).unwrap_or(rest.len())..];
             }
+            out.push_str(rest);
         }
-        out.push_str(rest);
         // The longest first, so that a name within another one does not leave the rest behind.
         let mut words: Vec<&(String, &str)> = self.words.iter().collect();
         words.sort_by_key(|(word, _)| std::cmp::Reverse(word.len()));
@@ -179,14 +178,14 @@ const MADE: &str = concat!(
 fn write_text(out: &mut String, c: &CheckUp, findings: &[Finding]) -> std::fmt::Result {
     writeln!(out, "# Check-up of a Windows PC\n")?;
     writeln!(out, "{}. {}.\n", when(c.at), about(c))?;
-    writeln!(out, "**{}**", verdict(findings))?;
+    writeln!(out, "**{}**", verdict(c, findings))?;
     for f in findings {
         writeln!(out, "\n## {}: {}\n\n{}", f.severity.label(), f.title, f.detail)?;
         if !f.clues.is_empty() {
             writeln!(out)?;
             f.clues.iter().try_for_each(|clue| writeln!(out, "- {clue}"))?;
         }
-        if !f.evidence.is_empty() {
+        if !f.evidence.is_empty() && !private_network(&f.id) {
             writeln!(out, "\n| Seen | |\n| --- | --- |")?;
             for e in &f.evidence {
                 writeln!(
@@ -212,6 +211,9 @@ fn write_text(out: &mut String, c: &CheckUp, findings: &[Finding]) -> std::fmt::
     writeln!(out, "\n## Everything else that was checked\n")?;
     for check in &c.checked {
         match &check.outcome {
+            Outcome::Fine(_) if private_network(&check.id) => {
+                writeln!(out, "- {}: checked (details hidden)", check.name)?
+            }
             Outcome::Fine(text) => writeln!(out, "- {}: {text}", check.name)?,
             Outcome::NeedsAdmin => {
                 writeln!(out, "- {}: not known, needs administrator rights", check.name)?
@@ -221,6 +223,12 @@ fn write_text(out: &mut String, c: &CheckUp, findings: &[Finding]) -> std::fmt::
         }
     }
     writeln!(out, "\n---\n\n{MADE}")
+}
+
+// Host aliases and proxy endpoints may be arbitrary single words. Mask by
+// source rather than guessing which strings are names after formatting.
+fn private_network(id: &str) -> bool {
+    matches!(id, "hosts" | "proxy")
 }
 
 fn about(c: &CheckUp) -> String {
@@ -270,7 +278,7 @@ fn write_html(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" \
          content=\"width=device-width\"><title>Check-up of a Windows PC</title><style>{STYLE}</style>\
          <main><h1>{}</h1><p class=\"dim\">{}. {}.</p>",
-        t(&verdict(findings)),
+        t(&verdict(c, findings)),
         t(&when(c.at)),
         t(&about(c))
     )?;
@@ -284,7 +292,9 @@ fn write_html(
             t(&f.detail)
         )?;
         list(out, "ul", &f.clues, &t)?;
-        table(out, f.evidence.iter().map(|e| (e.label.trim(), e.value.as_str())), &t)?;
+        if !private_network(&f.id) {
+            table(out, f.evidence.iter().map(|e| (e.label.trim(), e.value.as_str())), &t)?;
+        }
         if !f.steps.is_empty() {
             write!(out, "<p><b>What to do</b></p>")?;
             list(out, "ol", &f.steps, &t)?;
@@ -303,6 +313,7 @@ fn write_html(
         .iter()
         .filter_map(|check| {
             let text = match &check.outcome {
+                Outcome::Fine(_) if private_network(&check.id) => "Checked (details hidden)".into(),
                 Outcome::Fine(text) => text.clone(),
                 Outcome::NeedsAdmin => "Not known, needs administrator rights".into(),
                 Outcome::Unknown(why) => format!("Not known. {why}"),
@@ -357,11 +368,43 @@ mod tests {
     }
 
     #[test]
+    fn neither_export_includes_private_paths_or_network_names() {
+        let mut f = healthy();
+        let net = f.net.as_mut().unwrap();
+        net.hosts.push(("192.168.0.9".into(), "family-nas.home".into()));
+        net.proxy.on = true;
+        net.proxy.server = "private-gateway:3128".into();
+        let mut c = CheckUp::new(&f, checks::run(&f), Duration::ZERO, &[]);
+        for path in [
+            r"C:\Users\Alice\Documents\ClientName",
+            r"D:\Clients\Jane Doe\Medical",
+            r"\\family-server\Secret",
+            "E:/Private/Archive",
+        ] {
+            c.pc[0].rows.push(("Folder".into(), path.into()));
+        }
+        for report in [text(&c, &c.findings(), &mask()), html(&c, &c.findings(), &mask())] {
+            for private in [
+                "ClientName",
+                "Alice",
+                "Jane Doe",
+                "Medical",
+                "family-server",
+                "Archive",
+                "family-nas",
+                "private-gateway",
+            ] {
+                assert!(!report.contains(private), "left {private} in the report");
+            }
+        }
+    }
+
+    #[test]
     fn people_and_pcs_are_taken_out() {
         let hide = |text: &str| mask().hide(text);
-        assert_eq!(hide(r"C:\Users\Jo Doe\AppData\x.exe"), r"C:\Users\…\AppData\x.exe");
-        assert_eq!(hide(r"c:\users\Public\x.exe"), r"c:\users\Public\x.exe");
-        assert_eq!(hide(r"D:\Paula\tools on paula-pc"), r"D:\<user>\tools on <this PC>");
+        assert_eq!(hide(r"C:\Users\Jo Doe\AppData\x.exe"), "C<path>");
+        assert_eq!(hide(r"c:\users\Public\x.exe"), "c<path>");
+        assert_eq!(hide(r"D:\Paula\tools on paula-pc"), "D<path>");
         assert_eq!(hide("Paulaner stays"), "Paulaner stays", "a word that only begins like it");
         assert_eq!(hide("PaulaClockApp, myPaula, paula24"), "<user>ClockApp, my<user>, <user>24");
         assert_eq!(hide("OneDrive-S-1-5-21-18-20-22-1001 a"), "OneDrive-S-1-5-21-… a");

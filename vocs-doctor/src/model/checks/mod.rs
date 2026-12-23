@@ -86,11 +86,24 @@ pub fn findings(checked: &[Checked]) -> Vec<Finding> {
 
 /// What was read, or the reason why this check cannot say anything.
 fn known<T>(got: &Got<T>) -> Result<&T, Outcome> {
-    got.as_ref().map_err(|missing| match missing {
+    got.as_ref().map_err(unavailable)
+}
+
+fn unavailable(missing: &Missing) -> Outcome {
+    match missing {
         Missing::NeedsAdmin => Outcome::NeedsAdmin,
         Missing::NotRead => Outcome::Unknown("Could not be read".into()),
         Missing::Failed(why) => Outcome::Unknown(format!("Could not be read: {why}")),
-    })
+    }
+}
+
+fn application_log(f: &Facts) -> Result<(), Outcome> {
+    for h in known(&f.happenings)? {
+        if let crate::model::happenings::What::MissingLog { log: "Application", reason } = &h.what {
+            return Err(unavailable(reason));
+        }
+    }
+    Ok(())
 }
 
 fn fine(text: impl Into<String>) -> Judged {

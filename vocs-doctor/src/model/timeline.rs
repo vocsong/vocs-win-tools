@@ -82,6 +82,9 @@ pub fn marks(f: &Facts, changes: &[Change]) -> Vec<Mark> {
 fn describe(f: &Facts, what: &What) -> Option<(Lane, String, String)> {
     let text = |t: &str| t.to_owned();
     Some(match what {
+        What::MissingLog { log, .. } => {
+            (Lane::Trouble, format!("Could not read {log}"), text("The timeline is incomplete."))
+        }
         What::BlueScreen { code, .. } => {
             let meaning = known::stop_code(*code).map_or("", |s| known::stop_meaning(s.kind));
             (Lane::Crash, known::stop_name(*code), text(meaning))

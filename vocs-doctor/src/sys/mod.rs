@@ -12,6 +12,7 @@ pub mod dump;
 pub mod eventlog;
 pub mod hooks;
 pub mod load;
+pub(crate) mod local;
 pub mod machine;
 pub mod net;
 pub mod nt;

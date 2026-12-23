@@ -89,26 +89,32 @@ impl CheckUp {
             .iter()
             .filter(|f| lasting(f) && !then.iter().any(|t| t.id == f.id))
             // As administrator more is seen. That is not new, only newly visible.
-            .filter(|f| before.had_a_look(f))
+            .filter(|f| before.had_a_look(self, f))
             .map(|f| f.id.clone())
             .collect();
         self.gone = then
             .iter()
             .filter(|t| lasting(t) && !now.iter().any(|f| f.id == t.id))
             // What cannot be seen this time is not known to be gone.
-            .filter(|t| self.had_a_look(t))
+            .filter(|t| self.had_a_look(before, t))
             .map(|t| t.title.clone())
             .collect();
     }
 
     /// Whether the check behind this finding could say something.
-    fn had_a_look(&self, finding: &Finding) -> bool {
-        let source = |c: &&Checked| matches!(&c.outcome, Outcome::Found(found) if found.iter().any(|f| f.id == finding.id));
-        // The check has its own number, which its findings may differ from.
-        let known = |c: &&Checked| {
-            c.area == finding.area && !matches!(c.outcome, Outcome::Found(_) | Outcome::Fine(_))
-        };
-        self.checked.iter().any(|c| source(&c)) || !self.checked.iter().any(|c| known(&c))
+    fn had_a_look(&self, other: &Self, finding: &Finding) -> bool {
+        other.checked.iter().any(|source| {
+            matches!(&source.outcome, Outcome::Found(found) if found.iter().any(|f| f.id == finding.id))
+                && self.checked.iter().any(|c| c.id == source.id && matches!(c.outcome, Outcome::Found(_) | Outcome::Fine(_)))
+        })
+    }
+
+    pub fn incomplete(&self) -> bool {
+        self.checked.is_empty()
+            || self.checked.iter().any(|c| {
+                !c.id.starts_with("test:")
+                    && matches!(c.outcome, Outcome::NeedsAdmin | Outcome::Unknown(_))
+            })
     }
 
     pub fn load(path: &Path) -> Option<Self> {
@@ -122,7 +128,14 @@ impl CheckUp {
 }
 
 /// Says in one line how the PC is.
-pub fn verdict(findings: &[Finding]) -> String {
+pub fn verdict(check: &CheckUp, findings: &[Finding]) -> String {
+    if check.incomplete() && !findings.iter().any(Finding::is_problem) {
+        return "Some checks are incomplete".into();
+    }
+    summary(findings)
+}
+
+fn summary(findings: &[Finding]) -> String {
     let count =
         |wanted: fn(Severity) -> bool| findings.iter().filter(|f| wanted(f.severity)).count();
     let problems = count(|s| s > Severity::Tip);
@@ -155,8 +168,17 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_checks_do_not_certify_good_health() {
+        for outcome in [Outcome::NeedsAdmin, Outcome::Unknown("Unreadable".into())] {
+            let mut c = check_up(&healthy());
+            c.checked[0].outcome = outcome;
+            assert_eq!(verdict(&c, &c.findings()), "Some checks are incomplete");
+        }
+    }
+
+    #[test]
     fn verdicts_in_words() {
-        let of = |list: &[Severity]| verdict(&list.iter().map(|s| found(*s)).collect::<Vec<_>>());
+        let of = |list: &[Severity]| summary(&list.iter().map(|s| found(*s)).collect::<Vec<_>>());
         assert_eq!(of(&[]), "This PC is in good shape");
         assert_eq!(of(&[Severity::Tip, Severity::Tip]), "All is well, and there are 2 tips");
         assert_eq!(of(&[Severity::Tip, Severity::Warning]), "One thing needs attention");

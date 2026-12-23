@@ -277,7 +277,7 @@ fn check(o: &Options, out: &Out, area: Option<Area>) -> Result<u8, String> {
             "checked": when(last.at),
             "seconds": last.took_ms as f64 / 1000.0,
             "elevated": last.elevated,
-            "verdict": verdict(&findings),
+            "verdict": verdict(&last, &findings),
             "findings": findings.iter().map(finding_json).collect::<Vec<_>>(),
             "checks": checks.map(check_json).collect::<Vec<_>>(),
             "new": last.new,
@@ -285,7 +285,7 @@ fn check(o: &Options, out: &Out, area: Option<Area>) -> Result<u8, String> {
         }));
         return Ok(code);
     }
-    out.say(&out.bold(&verdict(&findings)));
+    out.say(&out.bold(&verdict(&last, &findings)));
     let hidden = checks.clone().filter(|c| c.outcome == Outcome::NeedsAdmin).count();
     let mut about = plural(checks.count(), "check", "checks");
     about += &format!(" in {:.1} s", last.took_ms as f32 / 1000.0);

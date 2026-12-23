@@ -1,0 +1,28 @@
+# Everything is from 2026-12-23.txt, except for one line that says so.
+# PC: Intel Core i7-14700K (20 cores, 28 threads), 64 GB, NVMe SSDs, Windows 11 Pro build 26300
+# Defender's real-time protection was on. Other programs kept the processor about 70% busy.
+# vocs-win-tools at 5721d4b, built with --release
+# Each line: what | unit | here: middle/least/most | amount | Windows' own | middle/least/most | amount
+#
+# cargo test --release --lib bench -- --ignored --nocapture --test-threads 1
+BENCH|List a folder with 5,000 entries|ms|3.0/2.9/3.5|4966|Windows shell|10.0/9.6/11.5|4966
+BENCH|Find files by name in a source tree|ms|77.0/74.5/80.6|125|dir /s|852.0/830.7/874.6|125
+BENCH|Find a word inside source files|ms|297.7/264.9/373.1|244|findstr /s|4469.5/4332.7/4853.1|244
+# Measured again on 2026-12-24, since adding up now uses 4 threads instead of 24. The folder has grown to
+# 52,770 files. Built with opt-level 3, but without the link-time optimisation of --release.
+BENCH|Add up a source tree|ms|216.5/202.0/233.2|52770|robocopy /l|862.8/768.6/1034.9|52770
+#
+BENCH|Empty a recycle bin with 6,000 small files|ms|267.0/259.7/411.7|6000|Windows shell|4814.2/4635.5/6273.0|6000
+#
+# bench\apps.ps1, start and search
+ALONE|Open the task manager|ms|311/291/319
+BENCH|Open a folder in a new window|ms|343/324/358|1|Explorer, already running|635/614/642|1
+BENCH|Find files by part of their name, from an index|ms|3.9/2.3/6.4|1|Windows Search|103.5/89.2/164.6|1
+BENCH|Memory of the search box, waiting|MB|257|1|Windows Search|145|1
+ALONE|Files known to Windows Search|files|227932
+ALONE|Files known to vocs-spotlight|files|2049351
+#
+# bench\apps.ps1, needs, with the Task Manager of Windows open beside it
+BENCH|Memory of the task manager|MB|100/100/106|1|Task Manager|208/207/208|1
+BENCH|Processor time of the task manager, of one core|% of one core|3.1/2.9/3.9|1|Task Manager|22.8/20.7/24.9|1
+ALONE|Memory of the file explorer|MB|87

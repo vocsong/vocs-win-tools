@@ -4,7 +4,7 @@ mod behaviour;
 mod samples;
 
 use super::*;
-use crate::sys::testing::Scratch;
+use crate::sys::testing::{Scratch, processor_times};
 use eframe::egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -340,4 +340,44 @@ fn frames(stage: &mut Stage, n: usize) -> (Duration, Duration) {
     let [typical, slow] = [50, 99].map(|share| times[n * share / 100]);
     println!("{n} frames: {typical:.2?} typical, 1 in 100 takes {slow:.2?} or more");
     (typical, slow)
+}
+
+/// Clicks through the largest folders of this PC, then a small one. Its size should be there at
+/// once, and the processor should have nothing left to do.
+#[test]
+#[ignore = "goes through all of C:"]
+fn browsing_big_folders() {
+    let s = Scratch::new("browse");
+    (0..40).for_each(|i| {
+        s.file(&format!(r"small\{i}\file.txt"), b"some text");
+    });
+    let mut stage = Stage::new((1320.0, 820.0), Path::new(r"C:\"), |_| {});
+    let run = |stage: &mut Stage, what: &str, time: Duration| {
+        let (begin, before) = (Instant::now(), processor_times());
+        while begin.elapsed() < time {
+            std::thread::sleep(Duration::from_millis(15));
+            stage.step();
+        }
+        let after = processor_times();
+        let used = (after.0 - before.0) + (after.1 - before.1);
+        let cores = used.as_secs_f64() / begin.elapsed().as_secs_f64();
+        println!("{what}: {cores:.1} cores");
+    };
+    for name in ["Program Files", "Program Files (x86)", "Users", "Windows"] {
+        stage.select(name);
+        run(&mut stage, name, Duration::from_millis(700));
+    }
+    let ctx = stage.0.ctx.clone();
+    stage.app().go(&ctx, Some(s.path().to_owned()));
+    stage.settle();
+    let begin = Instant::now();
+    stage.select("small");
+    while !stage.app().look.is_measured() && begin.elapsed() < Duration::from_secs(40) {
+        std::thread::sleep(Duration::from_millis(4));
+        stage.step();
+    }
+    println!("the small folder: {:.0?}", begin.elapsed());
+    for i in 1..=5 {
+        run(&mut stage, &format!("second {i} after that"), Duration::from_secs(1));
+    }
 }

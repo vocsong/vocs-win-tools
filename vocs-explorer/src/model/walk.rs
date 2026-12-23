@@ -36,6 +36,18 @@ pub static POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
         .expect("threads can be started")
 });
 
+/// Adds up folders. Apart from those that search, or the size of a folder would have to wait until a
+/// search is over. It comes with every folder that is selected, asked for or not, so nearly all of
+/// the processor is left to others: four threads still get through 200,000 files in well under a second.
+pub static MEASURERS: LazyLock<ThreadPool> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 4);
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("measure {i}"))
+        .build()
+        .expect("threads can be started")
+});
+
 /// More would not be read by anyone.
 pub const MOST_FOUND: usize = 20_000;
 /// Longer files are not searched for text.
@@ -244,6 +256,10 @@ struct Sums {
 
 /// Tells `out` about the state of things a few times a second, and once at the end.
 pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
+    measure_on(&MEASURERS, root, cancel, out);
+}
+
+fn measure_on(pool: &ThreadPool, root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
     let Ok(entries) = weighed(root, cancel) else {
         out(Measured { done: true, partial: true, ..Measured::default() });
         return;
@@ -309,7 +325,7 @@ pub fn measure(root: &Path, cancel: &Cancel, out: impl Fn(Measured) + Sync) {
     let here: Vec<Entry> = children.iter().map(|(e, _)| e.clone()).collect();
     add(&here, None);
     let work = Below { cancel, add: &add, tick: &tick, partial: &sums.partial };
-    POOL.scope(|scope| {
+    pool.scope(|scope| {
         for (e, own) in &children {
             if e.is_folder() && !e.link && !e.is_offline() {
                 let path = root.join(&*e.name);
@@ -347,6 +363,43 @@ impl Below<'_> {
             let path = path.join(&*e.name);
             scope.spawn(move |scope| self.folder(scope, path, own));
         }
+    }
+}
+
+/// Keeps all threads of a pool busy until it is dropped, so that whatever is given to the pool
+/// meanwhile stays unfinished for as long as a test needs.
+#[cfg(test)]
+pub struct Held {
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Held {
+    pub fn new(pool: &'static ThreadPool) -> Self {
+        // Two that each hold half of the threads would wait for each other forever.
+        static ALONE: Mutex<()> = Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (started, all) = std::sync::mpsc::channel();
+        for _ in 0..pool.current_num_threads() {
+            let (release, started) = (release.clone(), started.clone());
+            pool.spawn(move || {
+                let _ = started.send(());
+                let free = release.0.lock().unwrap();
+                drop(release.1.wait_while(free, |free| !*free).unwrap());
+            });
+        }
+        (0..pool.current_num_threads()).for_each(|_| all.recv().unwrap());
+        Self { release, _alone: alone }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        *self.release.0.lock().unwrap() = true;
+        self.release.1.notify_all();
     }
 }
 
@@ -418,6 +471,42 @@ mod tests {
         let last = Mutex::new(Measured::default());
         measure(root, &Cancel::default(), |m| *last.lock().unwrap() = m);
         last.into_inner().unwrap()
+    }
+
+    #[test]
+    #[ignore = "measures how fast this PC is"]
+    fn how_many_threads_are_worth_it() {
+        use crate::sys::testing::processor_times;
+        let _ = measured(Path::new(r"C:\Program Files")); // Warms up the disk cache.
+        for round in 0..2 {
+            for n in [2, 4, 6, 8, 12, 24] {
+                let pool = ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+                let last = Mutex::new(0);
+                let (begin, before) = (Instant::now(), processor_times());
+                measure_on(&pool, Path::new(r"C:\Program Files"), &Cancel::default(), |m| {
+                    *last.lock().unwrap() = m.files;
+                });
+                let (took, after) = (begin.elapsed(), processor_times());
+                println!(
+                    "round {round}, {n} threads: {took:.0?}, kernel {:.0?}, own {:.0?}, {} files",
+                    after.0 - before.0,
+                    after.1 - before.1,
+                    last.lock().unwrap(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adding_up_does_not_wait_for_a_search() {
+        let s = tree();
+        let root = s.path().to_owned();
+        let searching = Held::new(&POOL);
+        let (out, result) = channel();
+        std::thread::spawn(move || out.send(measured(&root)));
+        let m = result.recv_timeout(Duration::from_secs(10));
+        drop(searching);
+        assert_eq!(m.expect("added up while the search goes on").files, 5);
     }
 
     #[test]

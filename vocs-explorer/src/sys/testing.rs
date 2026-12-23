@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 pub struct Scratch(PathBuf);
 
@@ -49,4 +50,16 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// How long this process has used processors so far: inside of Windows, and in its own code.
+pub fn processor_times() -> (Duration, Duration) {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [FILETIME::default(); 4];
+    let [made, ended, kernel, own] = &mut t;
+    unsafe { GetProcessTimes(GetCurrentProcess(), made, ended, kernel, own) }.unwrap();
+    let steps = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let time = |t| Duration::from_nanos(steps(t) * 100);
+    (time(t[2]), time(t[3]))
 }

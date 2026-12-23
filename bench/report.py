@@ -1,6 +1,6 @@
 """Draws docs/performance-*.svg and fills in the tables of docs/performance.md from raw results.
 
-    python bench/report.py bench/results/2026-12-23.txt
+    python bench/report.py bench/results/2026-12-24.txt
 """
 
 import math

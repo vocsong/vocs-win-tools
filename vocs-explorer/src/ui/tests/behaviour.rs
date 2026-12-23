@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::walk::{Held, MEASURERS};
 use crate::sys::testing::Scratch;
 
 const SIZE: (f32, f32) = (1200.0, 760.0);
@@ -496,6 +497,66 @@ fn opening_what_is_gone_says_so() {
     stage.settle();
     assert!(stage.says(&format!("{} is not there.", gone.display())));
     assert!(stage.app().opened.is_empty());
+}
+
+#[test]
+fn folders_one_has_left_are_not_added_up_any_more() {
+    let s = Scratch::new("left");
+    for name in ["one", "two", "three", "four"] {
+        s.file(&format!(r"{name}\inside\file.txt"), &[7; 4096]);
+    }
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let slow = Held::new(&MEASURERS);
+    for name in ["one", "two", "three", "four"] {
+        stage.select(name);
+        assert_eq!(stage.app().look.adding_up(), 1, "only {name}, which is the one in view");
+    }
+    drop(slow);
+    // Those that were left half done begin again.
+    for name in ["four", "one"] {
+        stage.select(name);
+        stage.wait_for("it is added up", |app| app.look.is_measured());
+        stage.settle();
+        assert!(stage.says("4.00 KB on disk"), "{name}");
+    }
+}
+
+#[test]
+fn a_folder_that_keeps_changing_is_still_added_up() {
+    let s = Scratch::new("changing");
+    s.file(r"busy\inside\file.txt", &[7; 4096]);
+    // Windows takes its time until a listing says that something in a folder has changed. If someone
+    // sets the date, it does so at once.
+    let begin = std::time::SystemTime::now();
+    let change = |i: u64| {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        s.file(&format!(r"busy\{i}.txt"), &[7; 4096]);
+        let folder = std::fs::File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(s.path().join("busy"));
+        folder.unwrap().set_modified(begin + Duration::from_secs(i)).unwrap();
+    };
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let slow = Held::new(&MEASURERS);
+    stage.select("busy");
+    for i in 1..=4 {
+        let before = stage.tab().focused().unwrap().modified;
+        change(i);
+        stage.wait_for("the change is noticed", |app| {
+            app.tabs[app.active].focused().is_some_and(|e| e.modified != before)
+        });
+        stage.settle();
+        assert_eq!(stage.app().look.adding_up(), 1, "after {i} changes");
+    }
+    drop(slow);
+    stage.wait_for("it is added up", |app| app.look.is_measured());
+    // What came later is counted too, a little later.
+    change(5);
+    stage.wait_until_it_says("24.0 KB on disk");
 }
 
 #[test]

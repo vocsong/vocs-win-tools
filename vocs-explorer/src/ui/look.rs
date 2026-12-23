@@ -70,7 +70,11 @@ impl Shown {
     fn may_stay(&self) -> bool {
         let view = &self.loaded.view;
         let files = matches!(view, View::Media(..) | View::Pdf(_) | View::Font(..) | View::Hex(_));
-        !files && !self.entry.is_database() && !matches!(view, View::Moving(_))
+        !files
+            && !self.entry.is_database()
+            && !matches!(view, View::Moving(_))
+            // Nobody waits for the rest of it, so what is only half added up begins again.
+            && !self.state.is_adding_up()
     }
 }
 
@@ -96,7 +100,9 @@ struct State {
     heights_for: f32,
     widths: Option<(usize, Vec<f32>)>,
     began: Instant,
-    measured: Option<Arc<Mutex<Measured>>>,
+    measured: Option<Arc<Mutex<Sums>>>,
+    /// Something in the folder has changed since it was last added up.
+    outdated: bool,
     cancel: Cancel,
     sample: Option<u64>,
 }
@@ -119,10 +125,25 @@ impl State {
             widths: None,
             began: Instant::now(),
             measured: None,
+            outdated: false,
             cancel: Cancel::default(),
             sample: None,
         }
     }
+}
+
+impl State {
+    fn is_adding_up(&self) -> bool {
+        self.measured.as_ref().is_some_and(|m| m.lock().unwrap().finished.is_none())
+    }
+}
+
+/// What a folder holds, as far as it is known.
+#[derive(Default)]
+struct Sums {
+    now: Measured,
+    /// When it was last added up to the end, and how long that took. `None` while it goes on.
+    finished: Option<(Instant, Duration)>,
 }
 
 impl Drop for State {
@@ -169,6 +190,20 @@ impl Look {
             self.release();
         }
         self.revision = revision;
+        // Some folders change all the time. Starting over with each change would never come to an
+        // end, so what is there stays, and is brought up to date once in a while.
+        if let (Some((path, entry)), Some(shown)) = (&wanted, &mut self.shown)
+            && matches!(shown.loaded.view, View::Folder)
+            && shown.path == *path
+            && shown.entry.created == entry.created
+            && entry.is_folder()
+            && !entry.is_offline()
+            && !same_file(&shown.entry, entry)
+        {
+            shown.entry = (*entry).clone();
+            shown.state.outdated = true;
+            self.wanted = Some((path.clone(), shown.entry.clone()));
+        }
         let same = match (&self.wanted, &wanted) {
             (Some((a, x)), Some((b, y))) => a == b && same_file(x, y),
             (None, None) => true,
@@ -269,8 +304,14 @@ impl Look {
 
     #[cfg(test)]
     pub fn is_measured(&self) -> bool {
-        let measured = self.shown.as_ref().and_then(|s| s.state.measured.as_ref());
-        measured.is_some_and(|m| m.lock().unwrap().done)
+        let state = self.shown.as_ref().map(|s| &s.state);
+        state.is_some_and(|s| s.measured.is_some() && !s.is_adding_up())
+    }
+
+    /// How many folders are being added up right now, whether anyone sees it or not.
+    #[cfg(test)]
+    pub fn adding_up(&self) -> usize {
+        self.shown.iter().chain(&self.kept).filter(|s| s.state.is_adding_up()).count()
     }
 
     /// Bytes held for going back to what was seen before, and for what is shown.
@@ -1448,20 +1489,56 @@ fn weight(w: Weight, here: &str) -> String {
     }
 }
 
-fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, s: &mut Shared) {
-    let measured = state.measured.get_or_insert_with(|| {
-        let shared = Arc::new(Mutex::new(Measured::default()));
-        let (out, cancel, path, ctx) =
-            (shared.clone(), state.cancel.clone(), path.to_owned(), ui.ctx().clone());
-        std::thread::spawn(move || {
-            walk::measure(&path, &cancel, |m| {
-                *out.lock().unwrap() = m;
-                ctx.request_repaint();
-            });
+/// Adds up a folder in the background. If that was done before, the old sums stay in view until
+/// all of the new ones are there.
+fn add_up(ctx: &Context, path: &Path, sums: &Arc<Mutex<Sums>>, cancel: &Cancel) {
+    let first = sums.lock().unwrap().finished.take().is_none();
+    let (ctx, path, sums, cancel) = (ctx.clone(), path.to_owned(), sums.clone(), cancel.clone());
+    std::thread::spawn(move || {
+        let begin = Instant::now();
+        walk::measure(&path, &cancel, |m| {
+            if !first && !m.done {
+                return;
+            }
+            let mut sums = sums.lock().unwrap();
+            sums.finished = m.done.then(|| (Instant::now(), begin.elapsed()));
+            sums.now = m;
+            ctx.request_repaint();
         });
-        shared
     });
-    let m = measured.lock().unwrap().clone();
+}
+
+/// How long a folder that changes is left alone after it was added up. What took long is done less
+/// often, so that this never needs more than a small part of the time.
+fn pause(took: Duration) -> Duration {
+    (took * 20).max(Duration::from_secs(2))
+}
+
+/// Adds up what has not been, or what has changed since, and says what is known by now.
+fn sums(ctx: &Context, path: &Path, state: &mut State) -> Measured {
+    let Some(sums) = &state.measured else {
+        let sums = Arc::default();
+        add_up(ctx, path, &sums, &state.cancel);
+        state.measured = Some(sums);
+        return Measured::default();
+    };
+    let finished = sums.lock().unwrap().finished;
+    if state.outdated
+        && let Some((at, took)) = finished
+    {
+        let left = pause(took).saturating_sub(at.elapsed());
+        if left.is_zero() {
+            state.outdated = false;
+            add_up(ctx, path, sums, &state.cancel);
+        } else {
+            ctx.request_repaint_after(left);
+        }
+    }
+    sums.lock().unwrap().now.clone()
+}
+
+fn folder(ui: &mut Ui, p: &Palette, rect: Rect, path: &Path, state: &mut State, s: &mut Shared) {
+    let m = sums(ui.ctx(), path, state);
     let inner = rect.shrink2(vec2(14.0, 4.0));
     let sum = format!("{}{}", bytes(m.weight.disk), if m.done { "" } else { "…" });
     let top = inner.with_max_y(inner.top() + 30.0);

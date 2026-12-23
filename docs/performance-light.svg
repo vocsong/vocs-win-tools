@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 316" width="760" height="316" role="img" font-family="Segoe UI, system-ui, sans-serif">
-<title>Windows time divided by vocs-explorer time. Delete one tree of 6,000 small files: 18.0 times; Find a word inside source files: 15.0 times; Find files by name in a source tree: 11.1 times; Add up a source tree: 10.3 times; List a folder with 5,000 entries: 3.3 times; Open a folder in a new window: 1.9 times</title>
+<title>Windows time divided by vocs-explorer time. Delete one tree of 6,000 small files: 18.0 times; Find a word inside source files: 15.0 times; Find files by name in a source tree: 11.1 times; Add up a source tree: 4.0 times; List a folder with 5,000 entries: 3.3 times; Open a folder in a new window: 1.9 times</title>
 <rect width="100%" height="100%" rx="8" fill="#ffffff"/>
 <text x="20" y="32" font-size="17" font-weight="600" fill="#191919">Windows time divided by vocs-explorer time</text>
 <text x="20" y="53" font-size="13" fill="#666666">Median elapsed time ratios on one PC</text>
@@ -13,8 +13,8 @@
 <rect x="330" y="155.0" width="225.8" height="16" rx="3" fill="#257de0"/>
 <text x="563.8" y="167.5" font-size="13" font-weight="600" fill="#191919">11.1×</text>
 <text x="318" y="201.5" font-size="13" text-anchor="end" fill="#191919">Add up a source tree</text>
-<rect x="330" y="189.0" width="211.1" height="16" rx="3" fill="#257de0"/>
-<text x="549.1" y="201.5" font-size="13" font-weight="600" fill="#191919">10.3×</text>
+<rect x="330" y="189.0" width="81.3" height="16" rx="3" fill="#257de0"/>
+<text x="419.3" y="201.5" font-size="13" font-weight="600" fill="#191919">4.0×</text>
 <text x="318" y="235.5" font-size="13" text-anchor="end" fill="#191919">List a folder with 5,000 entries</text>
 <rect x="330" y="223.0" width="68.0" height="16" rx="3" fill="#257de0"/>
 <text x="406.0" y="235.5" font-size="13" font-weight="600" fill="#191919">3.3×</text>

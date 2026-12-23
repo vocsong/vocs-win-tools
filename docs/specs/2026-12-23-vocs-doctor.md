@@ -67,14 +67,14 @@ vocs-win-tools: an entry in the catalog is enough.
 
 Commits of one pull request, in this order. Each one builds and passes its tests.
 
-- [ ] S1 The program, its readers for events, WMI, registry and hardware, and the engine that runs checks
-- [ ] S2 Stability: what happened, crash dumps, the diagnosis
-- [ ] S3 Drivers and storage
-- [ ] S4 Security
-- [ ] S5 Performance, network and Windows
-- [ ] S6 The window: check-up, timeline, all checks, this PC, settings
-- [ ] S7 Tests in the app, fixes and undo
-- [ ] S8 Report, history, `vdr`, README, icon, catalog
+- [x] S1 The program, its readers for events, WMI, registry and hardware, and the engine that runs checks
+- [x] S2 Stability: what happened, crash dumps, the diagnosis
+- [x] S3 Drivers and storage
+- [x] S4 Security
+- [x] S5 Performance, network and Windows
+- [x] S6 The window: check-up, timeline, all checks, this PC, settings
+- [x] S7 Tests in the app, fixes and undo
+- [x] S8 Report, history, `vdr`, README, icon, catalog
 
 ## Out of scope
 

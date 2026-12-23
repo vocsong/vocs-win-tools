@@ -353,7 +353,6 @@ pub mod testing {
                     dns: vec!["192.168.0.1".parse().unwrap()],
                 }],
                 internet: true,
-                networks: vec![("Home".into(), false)],
                 ..Net::default()
             }),
             services: Ok(vec![service("EventLog", false), service("ntfs", true)]),

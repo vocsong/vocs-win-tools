@@ -62,8 +62,11 @@ fn the_parts_of_this_pc() {
     assert_eq!(h.modules.len(), modules.len());
     for (ours, theirs) in h.modules.iter().zip(&modules) {
         assert_eq!(Some(ours.bytes), theirs["bytes"].as_u64());
-        assert_eq!(Some(u64::from(ours.speed)), theirs["speed"].as_u64());
-        assert_eq!(ours.part, text(&theirs["part"]));
+        // Virtual machines have memory without a speed or a maker.
+        if let Some(speed) = theirs["speed"].as_u64() {
+            assert_eq!(u64::from(ours.speed), speed);
+            assert_eq!(ours.part, text(&theirs["part"]));
+        }
     }
     let now = doctor::sys::now();
     let up = (now - m.booted) as f64 / doctor::sys::TICKS_PER_SEC as f64;
@@ -85,9 +88,10 @@ fn drives_volumes_and_devices() {
     for theirs in list(&w["drives"]) {
         let index = theirs["index"].as_u64().unwrap() as u32;
         let ours = own.iter().find(|d| d.index == index).unwrap_or_else(|| panic!("no {theirs}"));
-        // Windows shortens long names here.
+        // Windows shortens long names here, and has its own ones for virtual drives.
         let model = text(&theirs["model"]);
-        assert!(model.starts_with(ours.model.get(..16).unwrap_or(&ours.model)), "{ours:?} {model}");
+        let same = model.starts_with(ours.model.get(..16).unwrap_or(&ours.model));
+        assert!(same || model.contains("Virtual"), "{ours:?} {model}");
         // It counts whole cylinders, so it always says a little less.
         let bytes = theirs["bytes"].as_u64().unwrap();
         assert!(ours.bytes >= bytes && ours.bytes - bytes < 20_000_000, "{ours:?} {bytes}");

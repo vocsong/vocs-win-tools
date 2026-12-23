@@ -28,5 +28,12 @@
     "files": ["vocs-taskmgr.exe", "vtm.exe"],
     "quiet": "--tray",
     "stop": "end"
+  },
+  {
+    "name": "vocs-doctor",
+    "title": "Doctor",
+    "about": "Checks everything in this PC, and tells you what to do",
+    "files": ["vocs-doctor.exe", "vdr.exe"],
+    "stop": "ask"
   }
 ]

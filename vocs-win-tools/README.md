@@ -31,7 +31,7 @@ Tools also get an entry in the Start menu, so Windows and vocs-spotlight find th
 
 ## For developers
 
-**Merging is publishing.** When a change to a tool is merged into `main`, GitHub tests all four tools and publishes the changed builds only after the checks pass. A few minutes later it shows up here as an update.
+**Merging is publishing.** When a change to a tool is merged into `main`, GitHub tests all five tools and publishes the changed builds only after the checks pass. A few minutes later it shows up here as an update.
 
 - The version is the first two numbers in the tool's `Cargo.toml`, then how many commits changed it, including the icons it embeds. You never have to raise it.
 - What it says under "What's new" is the first line of those commits, so write it for people.

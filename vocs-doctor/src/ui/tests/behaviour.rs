@@ -38,11 +38,11 @@ fn an_area_shows_only_its_own() {
     let mut s = demo_pc();
     let (_, blue) = finding(&mut s, "blue-screens");
     assert!(s.says(&blue) && !s.says("Fine"));
-    s.click("Storage, 2 problems");
+    s.click("Storage, 1 problem");
     assert!(!s.says(&blue));
     assert!(s.mentions("Contoso HDD 4TB (D:) is getting unreliable"));
     assert!(s.says("Fine"), "also says what is fine there");
-    s.click("Storage, 2 problems");
+    s.click("Storage, 1 problem");
     assert!(s.says(&blue), "a second click shows all of them again");
 }
 
@@ -50,16 +50,16 @@ fn an_area_shows_only_its_own() {
 fn what_is_ignored_is_gone_until_somebody_wants_it_back() {
     let mut s = demo_pc();
     let (title, head) = finding(&mut s, "blue-screens");
-    assert!(s.says("5 things need attention"));
+    assert!(s.says("4 things need attention"));
     s.click(&format!("Ignore: {title}"));
-    assert!(!s.says(&head) && s.says("4 things need attention"));
+    assert!(!s.says(&head) && s.says("3 things need attention"));
     s.go(Page::Everything);
     assert!(s.says(&format!("{title} (ignored)")));
     s.go(Page::Settings);
     assert!(s.says(&title));
     s.click("Show again");
     s.go(Page::Overview);
-    assert!(s.says(&head) && s.says("5 things need attention"));
+    assert!(s.says(&head) && s.says("4 things need attention"));
 }
 
 #[test]

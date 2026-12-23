@@ -30,7 +30,7 @@ jobs:
       # One that fails says nothing about the others.
       fail-fast: false
       matrix:
-        tool: [vocs-explorer, vocs-spotlight, vocs-taskmgr, vocs-win-tools]
+        tool: [vocs-doctor, vocs-explorer, vocs-spotlight, vocs-taskmgr, vocs-win-tools]
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     defaults:

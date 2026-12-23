@@ -1,6 +1,6 @@
 //! Drives, the file systems on them, and how full they are.
 
-use super::{Check, Judged, check, fine, found, known, moment};
+use super::{Check, Judged, check, day, fine, found, known, moment, times};
 use crate::model::facts::Facts;
 use crate::model::finding::{Area, Finding, Outcome, Severity, join, join_some};
 use crate::model::fix::{Action, Fix, Page, Tool, Trial};
@@ -99,7 +99,7 @@ fn health(f: &Facts) -> Judged {
     let mut healthy = Vec::new();
     for d in &f.drives {
         let worries = worries(f, d);
-        let Some(severity) = worries.iter().map(|(severity, _)| *severity).max() else {
+        let Some(mut severity) = worries.iter().map(|(severity, _)| *severity).max() else {
             healthy.push(match d.health.worn {
                 Some(worn) => format!("{}, {worn}% worn", d.model),
                 None => d.model.clone(),
@@ -107,6 +107,13 @@ fn health(f: &Facts) -> Judged {
             continue;
         };
         let reasons: Vec<&str> = worries.iter().map(|(_, why)| why.as_str()).collect();
+        // What Windows noted about the same drive is a part of the same trouble.
+        let noted: Vec<Noted> =
+            noted(f).into_iter().filter(|n| n.drive == Some(d.index) && n.is_hard()).collect();
+        if !noted.is_empty() {
+            let forecast = noted.iter().any(|n| *n.trouble == Trouble::Forecast);
+            severity = severity.max(if forecast { Severity::Critical } else { Severity::Serious });
+        }
         let h = &d.health;
         let mut out = Finding::new(
             format!("drive:{}", d.model.to_lowercase()),
@@ -140,6 +147,13 @@ fn health(f: &Facts) -> Judged {
             out = out.clue(
                 "Windows still calls this drive healthy, as it does not look at these numbers.",
             );
+        }
+        if let Some(last) = noted.last() {
+            out = out.clue(format!(
+                "Windows noted {} with it in the last 30 days, the last one on {}.",
+                plural(noted.len(), "error", "errors"),
+                day(last.at)
+            ));
         }
         if severity >= Severity::Serious {
             out = out
@@ -230,22 +244,45 @@ fn drive_firmware(f: &Facts) -> Judged {
     Ok(Outcome::Found(findings))
 }
 
-fn errors(f: &Facts) -> Judged {
-    known(&f.happenings)?;
-    let all: Vec<(i64, Option<u32>, &Trouble)> = f
-        .lately(30)
+/// Something that Windows noted about a drive.
+struct Noted<'a> {
+    at: i64,
+    /// The number of the drive, if it says so.
+    drive: Option<u32>,
+    trouble: &'a Trouble,
+}
+
+impl Noted<'_> {
+    /// More than having to be asked again.
+    fn is_hard(&self) -> bool {
+        *self.trouble != Trouble::Retried
+    }
+}
+
+/// What was noted in the last 30 days. Pulling out a stick without asking first is no error.
+fn noted(f: &Facts) -> Vec<Noted<'_>> {
+    f.lately(30)
         .filter_map(|h| match &h.what {
-            // Pulling out a stick without asking first is no error.
             What::Drive { drive, trouble } if *trouble != Trouble::Vanished => {
-                Some((h.at, *drive, trouble))
+                Some(Noted { at: h.at, drive: *drive, trouble })
             }
             _ => None,
         })
-        .collect();
-    let hard = all.iter().filter(|(_, _, t)| **t != Trouble::Retried).count();
+        .collect()
+}
+
+fn errors(f: &Facts) -> Judged {
+    known(&f.happenings)?;
+    let drive = |n: &Noted| f.drives.iter().find(|d| Some(d.index) == n.drive);
+    let mut all = noted(f);
+    let before = all.len();
+    // Drives that are in bad health have a finding of their own, which mentions these.
+    all.retain(|n| drive(n).is_none_or(|d| worries(f, d).is_empty()));
+    let hard = all.iter().filter(|n| n.is_hard()).count();
     let retried = all.len() - hard;
     if hard == 0 && retried < 10 {
         return fine(match retried {
+            0 if before > 0 => "Only of a drive whose health is listed above".to_owned(),
             0 => "None in the last 30 days".to_owned(),
             n => format!(
                 "{} in 30 days, which is nothing to worry about",
@@ -253,34 +290,39 @@ fn errors(f: &Facts) -> Judged {
             ),
         });
     }
-    let forecast = all.iter().any(|(_, _, t)| **t == Trouble::Forecast);
+    let forecast = all.iter().any(|n| *n.trouble == Trouble::Forecast);
     let severity = match () {
         () if forecast => Severity::Critical,
         () if hard > 0 => Severity::Serious,
         () => Severity::Warning,
     };
+    // All from the same one, or nobody in particular.
+    let first = drive(&all[0]).filter(|_| all.iter().all(|n| n.drive == all[0].drive));
+    let who = first.map_or("drive".to_owned(), |d| format!("drive {}", d.title()));
+    let one = if first.is_some() { "the" } else { "a" };
+    let start = if first.is_some() { "The" } else { "A" };
     let mut out = Finding::new(
         "drive-errors",
         AREA,
         severity,
         match (forecast, hard) {
-            (true, _) => "A drive expects to fail soon".to_owned(),
-            (_, 0) => format!("Windows had to ask a drive again {retried} times"),
-            (_, n) => format!("A drive could not do what Windows asked {n} times"),
+            (true, _) => format!("{start} {who} expects to fail soon"),
+            (_, 0) => format!("Windows had to ask {one} {who} again {retried} times"),
+            (_, n) => format!("{start} {who} reported errors {} in 30 days", times(n)),
         },
         "The drive itself, its cable or its slot is at fault. The PC stops for seconds each time, \
          and data can get lost.",
     );
-    for (at, drive, trouble) in all.iter().rev().take(8) {
-        let name = drive.and_then(|n| f.drives.iter().find(|d| d.index == n)).map(Drive::title);
-        let what = match trouble {
+    for n in all.iter().rev().take(8) {
+        let name = drive(n).map(Drive::title);
+        let what = match n.trouble {
             Trouble::BadBlock => "A place could not be read",
             Trouble::Forecast => "The drive expects to fail",
             Trouble::Failed => "The drive reported a fault",
             Trouble::Retried | Trouble::Vanished => "It had to be asked again",
         };
         let name = name.map(|n| format!(": {n}")).unwrap_or_default();
-        out = out.evidence(moment(*at), format!("{what}{name}"));
+        out = out.evidence(moment(n.at), format!("{what}{name}"));
     }
     found(
         out.step("Copy what matters to you to another drive now, before anything else.")
@@ -502,6 +544,28 @@ mod tests {
         assert!(found.evidence[0].value.contains("Contoso SSD"), "{:?}", found.evidence);
         f = f.happened(1, trouble(Trouble::Forecast));
         assert_eq!(one(&f, "drive-errors").severity, Severity::Critical);
+    }
+
+    #[test]
+    fn errors_of_a_worn_drive_belong_to_its_health() {
+        let mut f = healthy()
+            .happened(3, trouble(Trouble::BadBlock))
+            .happened(1, trouble(Trouble::BadBlock));
+        assert_eq!(
+            one(&f, "drive-errors").title,
+            "The drive Contoso SSD 1TB (C:) reported errors twice in 30 days"
+        );
+        // It shows its age, which alone would be a warning.
+        f.drives[0].health.worn = Some(95);
+        let found = one(&f, "drive-health");
+        assert_eq!(found.severity, Severity::Serious);
+        assert!(found.clues.iter().any(|c| c.starts_with("Windows noted 2 errors with it")));
+        assert_eq!(nothing(&f, "drive-errors"), "Only of a drive whose health is listed above");
+        // Those of another one are still told.
+        let other = What::Drive { drive: Some(7), trouble: Trouble::Failed };
+        let found = one(&f.happened(2, other), "drive-errors");
+        assert_eq!(found.title, "A drive reported errors once in 30 days");
+        assert_eq!(found.evidence.len(), 1);
     }
 
     #[test]

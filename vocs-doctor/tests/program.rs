@@ -108,7 +108,9 @@ fn a_report_names_nobody() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let report = std::fs::read_to_string(&file).unwrap().to_lowercase();
     assert!(report.starts_with("# check-up of a windows pc"));
-    let (body, _) = report.rsplit_once("made with").unwrap();
+    // Programs of this repository are nobody's name.
+    let ours = ["doctor", "explorer", "spotlight", "taskmgr", "win-tools"];
+    let body = ours.iter().fold(report, |text, tool| text.replace(&format!("vocs-{tool}"), ""));
     for var in ["USERNAME", "COMPUTERNAME"] {
         let name = std::env::var(var).unwrap_or_default().to_lowercase();
         let plain = ["user", "admin", "windows", "runneradmin"].contains(&name.as_str());

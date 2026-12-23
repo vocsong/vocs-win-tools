@@ -10,8 +10,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::NetworkListManager::{
-    INetwork, INetworkListManager, NLM_CONNECTIVITY_IPV4_INTERNET, NLM_CONNECTIVITY_IPV6_INTERNET,
-    NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PUBLIC, NetworkListManager,
+    INetworkListManager, NLM_CONNECTIVITY_IPV4_INTERNET, NLM_CONNECTIVITY_IPV6_INTERNET,
+    NetworkListManager,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
@@ -47,8 +47,6 @@ pub struct Net {
     pub adapters: Vec<Adapter>,
     /// What Windows itself found out. It asks a server of Microsoft now and then.
     pub internet: bool,
-    /// Names of connected networks, and whether Windows treats them as public.
-    pub networks: Vec<(String, bool)>,
     pub proxy: Proxy,
     /// Lines of the hosts file that do something: address and name.
     pub hosts: Vec<(String, String)>,
@@ -64,8 +62,8 @@ pub struct Proxy {
 
 impl Net {
     pub fn read() -> Got<Self> {
-        let (internet, networks) = connections().unwrap_or_default();
-        Ok(Self { adapters: adapters()?, internet, networks, proxy: proxy(), hosts: hosts() })
+        let internet = has_internet().unwrap_or_default();
+        Ok(Self { adapters: adapters()?, internet, proxy: proxy(), hosts: hosts() })
     }
 
     /// The adapter that leads to the internet.
@@ -75,22 +73,12 @@ impl Net {
     }
 }
 
-fn connections() -> windows::core::Result<(bool, Vec<(String, bool)>)> {
+fn has_internet() -> windows::core::Result<bool> {
     com();
+    let either = NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0;
     unsafe {
         let manager: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)?;
-        let reach = manager.GetConnectivity()?.0;
-        let internet = NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0;
-        let list = manager.GetNetworks(NLM_ENUM_NETWORK_CONNECTED)?;
-        let mut out = Vec::new();
-        loop {
-            let (mut one, mut count) = ([None::<INetwork>], 0);
-            let _ = list.Next(&mut one, Some(&mut count));
-            let Some(network) = one[0].take().filter(|_| count > 0) else { break };
-            let public = network.GetCategory()? == NLM_NETWORK_CATEGORY_PUBLIC;
-            out.push((network.GetName()?.to_string(), public));
-        }
-        Ok((reach & internet != 0, out))
+        Ok(manager.GetConnectivity()?.0 & either != 0)
     }
 }
 

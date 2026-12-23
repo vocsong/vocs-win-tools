@@ -70,16 +70,31 @@ fn find_ignoring_case(text: &str, what: &str) -> Option<usize> {
     text.windows(what.len()).position(|w| w.eq_ignore_ascii_case(what))
 }
 
+/// These are nobody's name, also if somebody is called like they begin.
+const OURS: [&str; 5] =
+    ["vocs-doctor", "vocs-explorer", "vocs-spotlight", "vocs-taskmgr", "vocs-win-tools"];
+
+/// Whether one word ends and another begins here. `PaulaClock` is two words, `Paulaner` is one.
+fn is_seam(before: Option<char>, after: Option<char>) -> bool {
+    let (Some(a), Some(b)) = (before, after) else { return true };
+    !a.is_alphanumeric()
+        || !b.is_alphanumeric()
+        || a.is_lowercase() && b.is_uppercase()
+        || a.is_numeric() != b.is_numeric()
+}
+
 fn replace_word(text: &str, word: &str, instead: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = find_ignoring_case(rest, word) {
         let end = at + word.len();
         // Only ASCII is folded, so these are always whole letters.
-        let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        let whole = !letter(rest[..at].chars().next_back()) && !letter(rest[end..].chars().next());
-        out.push_str(&rest[..at]);
-        out.push_str(if whole { instead } else { &rest[at..end] });
+        let (before, found, after) = (&rest[..at], &rest[at..end], &rest[end..]);
+        let whole = is_seam(before.chars().next_back(), found.chars().next())
+            && is_seam(found.chars().next_back(), after.chars().next());
+        let ours = OURS.iter().any(|name| rest[at..].starts_with(name));
+        out.push_str(before);
+        out.push_str(if whole && !ours { instead } else { found });
         rest = &rest[end..];
     }
     out + rest
@@ -152,8 +167,7 @@ fn when(at: i64) -> String {
 pub fn text(c: &CheckUp, findings: &[Finding], mask: &Mask) -> String {
     let mut out = String::new();
     let _ = write_text(&mut out, c, findings);
-    // The name of this app may well be that of somebody, so it comes in last.
-    format!("{}\n---\n\n{MADE}\n", mask.hide(&out))
+    mask.hide(&out)
 }
 
 const MADE: &str = concat!(
@@ -206,7 +220,7 @@ fn write_text(out: &mut String, c: &CheckUp, findings: &[Finding]) -> std::fmt::
             Outcome::Found(_) => {}
         }
     }
-    Ok(())
+    writeln!(out, "\n---\n\n{MADE}")
 }
 
 fn about(c: &CheckUp) -> String {
@@ -349,6 +363,7 @@ mod tests {
         assert_eq!(hide(r"c:\users\Public\x.exe"), r"c:\users\Public\x.exe");
         assert_eq!(hide(r"D:\Paula\tools on paula-pc"), r"D:\<user>\tools on <this PC>");
         assert_eq!(hide("Paulaner stays"), "Paulaner stays", "a word that only begins like it");
+        assert_eq!(hide("PaulaClockApp, myPaula, paula24"), "<user>ClockApp, my<user>, <user>24");
         assert_eq!(hide("OneDrive-S-1-5-21-18-20-22-1001 a"), "OneDrive-S-1-5-21-… a");
         assert_eq!(hide("task S-1-5-21-18-20-22-1001."), "task S-1-5-21-….");
         assert_eq!(hide("mail a.b@example.com now"), "mail <mail> now");
@@ -406,6 +421,7 @@ mod tests {
         let mask = Mask::with(&[("vocs", "<user>")]);
         assert!(text(&c, &findings, &mask).contains("Made with vocs-doctor "));
         assert!(html(&c, &findings, &mask).contains("Made with vocs-doctor "));
+        assert_eq!(mask.hide("Vocs and vocs-tools"), "<user> and <user>-tools");
     }
 
     #[test]

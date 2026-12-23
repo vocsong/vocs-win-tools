@@ -31,10 +31,11 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 const CHECK_EVERY: Duration = Duration::from_secs(3600);
 
 /// The icons of the tools that were there when this was built. New ones get a general one.
-const ICONS: [(&str, &[u8]); 3] = [
+const ICONS: [(&str, &[u8]); 4] = [
     ("vocs-taskmgr", include_bytes!("../../../vocs-taskmgr/assets/icon.png")),
     ("vocs-explorer", include_bytes!("../../../vocs-explorer/assets/icon.png")),
     ("vocs-spotlight", include_bytes!("../../../vocs-spotlight/assets/icon.png")),
+    ("vocs-doctor", include_bytes!("../../../vocs-doctor/assets/icon.png")),
 ];
 
 pub struct App {

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -148,7 +148,7 @@ impl Manager {
         let listing = known.and_then(|data| Listing::read(&data).ok());
         let state = Mutex::new(State { listing, ..State::default() });
         let shared = Arc::new(Shared { places, state, wake });
-        // Two, so that a tool can be opened while another one is downloaded.
+        // Keep UI refreshes responsive while mutations and handoff share one ordered queue.
         let [slow, quick] = ["download", "manage"].map(|name| {
             let (to, jobs): (Sender<Job>, Receiver<Job>) = channel();
             let shared = shared.clone();
@@ -184,10 +184,18 @@ impl Manager {
     }
 
     pub fn ask(&self, job: Job) {
+        let mut state = self.state();
+        // Once a handoff is queued, the UI is disabled. Also guard requests in the same frame.
+        if state.handoff() {
+            return;
+        }
         #[cfg(test)]
         self.asked.lock().unwrap().push(job.clone());
-        let mut state = self.state();
         match &job {
+            Job::Settle => {
+                state.problems.remove(OWN);
+                state.work.insert(OWN.into(), Work { what: "Installing", done: 0, all: 0 });
+            }
             Job::Check if std::mem::replace(&mut state.checking, true) => return,
             Job::Install(name) | Job::Uninstall(name) => {
                 state.problems.remove(name);
@@ -202,20 +210,14 @@ impl Manager {
             }
             _ => {}
         }
-        drop(state);
-        let slow = matches!(job, Job::Check | Job::Install(_) | Job::Uninstall(_) | Job::Settle);
-        let _ = if slow { &self.slow } else { &self.quick }.send(job);
+        // Enqueue under the same lock as handoff admission. Keep changes to disk and startup
+        // settings in one FIFO, with the handoff necessarily last.
+        let quick = matches!(job, Job::Look);
+        let _ = if quick { &self.quick } else { &self.slow }.send(job);
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.shared.state.lock().unwrap()
-    }
-
-    /// The new version did not start, so this one goes on.
-    pub fn stay(&self, why: String) {
-        let mut state = self.state();
-        state.closing = false;
-        state.problems.insert(OWN.into(), why);
     }
 
     pub fn places(&self) -> &Places {
@@ -228,6 +230,10 @@ impl Manager {
 }
 
 impl State {
+    pub fn handoff(&self) -> bool {
+        self.closing || self.work.contains_key(OWN)
+    }
+
     pub fn status(&self, tool: &Tool, places: &Places) -> Status {
         self.here.get(&tool.name).cloned().unwrap_or_default().status(tool, &places.folder)
     }
@@ -251,6 +257,12 @@ pub fn look_for_updates(places: &Places) -> Option<Vec<(String, Version)>> {
     Some(listing.tools.iter().filter(new).map(|t| (t.title.clone(), t.version())).collect())
 }
 
+fn points_to(command: &str, program: &Path) -> bool {
+    let text = command.trim();
+    let path = text.strip_prefix('"').and_then(|s| s.split_once('"')).map_or(text, |s| s.0);
+    program.as_os_str().eq_ignore_ascii_case(path)
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
@@ -262,6 +274,10 @@ impl Shared {
             e.into_inner()
         });
         state.checking = false;
+        if *job == Job::Settle {
+            state.work.remove(OWN);
+            state.problems.insert(OWN.into(), "Installation failed. Please retry.".into());
+        }
         if let Job::Install(name)
         | Job::Uninstall(name)
         | Job::Open(name)
@@ -301,13 +317,18 @@ impl Shared {
             _ => Err("This tool is not in the list any more".into()),
         };
         self.look();
-        let name = match (&job, about) {
-            (Job::Settle, _) => Some(OWN.to_owned()),
-            (_, tool) => tool.map(|t| t.name),
+        let name = match &job {
+            Job::Settle => Some(OWN.to_owned()),
+            Job::Install(n)
+            | Job::Uninstall(n)
+            | Job::Open(n)
+            | Job::Restart(n)
+            | Job::Auto(n, _) => Some(n.clone()),
+            _ => None,
         };
         let mut state = self.lock();
         if let Some(name) = name {
-            if matches!(job, Job::Install(_) | Job::Uninstall(_)) {
+            if matches!(job, Job::Install(_) | Job::Uninstall(_) | Job::Settle) {
                 state.work.remove(&name);
             }
             if let Err(problem) = done {
@@ -351,9 +372,17 @@ impl Shared {
                         rest.is_empty() || rest.starts_with(".old-")
                     })
             };
+            let installed = programs::version(&self.places.program(t)).map(Version);
+            // A previous installer may have swapped a companion without updating the GUI.
+            let incomplete = match installed {
+                Some(v) => t.files.iter().skip(1).any(|f| {
+                    programs::version(&self.places.folder.join(&f.name)).map(Version) != Some(v)
+                }),
+                None => t.files.iter().any(|f| self.places.folder.join(&f.name).exists()),
+            };
             let here = Here {
-                installed: programs::version(&self.places.program(t)).map(Version),
-                incomplete: !t.files.iter().all(|f| self.places.folder.join(&f.name).exists()),
+                installed,
+                incomplete,
                 running: running.iter().filter(is).cloned().collect(),
                 auto: self.auto(t),
             };
@@ -415,8 +444,10 @@ impl Shared {
     fn put(&self, tool: &Tool, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
         let before = self.here(tool);
         let folder = &self.places.folder;
-        place::clean(folder);
         let placed = place::place(folder, files).map_err(|e| format!("It cannot be saved: {e}"))?;
+        if tool.stop == Stop::Own {
+            return self.handoff(placed);
+        }
         // The folder is part of its path, so this has to be asked for again after the renaming.
         let after = self.here(tool);
         let old = after.to_replace(tool, folder);
@@ -428,17 +459,17 @@ impl Shared {
             let quiet: Vec<&str> = quiet.into_iter().collect();
             if let Err(why) = programs::start_well(&self.places.program(tool), &quiet) {
                 // Better an old one than none.
-                placed.undo();
+                placed.undo().map_err(|e| format!("{why} Recovery needs a retry: {e}"))?;
                 let back = elsewhere.unwrap_or_else(|| self.places.program(tool));
                 let _ = programs::start(&back, &quiet);
                 return Err(format!("{why} The version from before is back."));
             }
         }
+        placed.commit().map_err(|e| e.to_string())?;
         let auto = match before.auto {
             Auto::Elsewhere(_) => self.set_auto(tool, true),
             _ => Ok(()),
         };
-        place::clean(folder);
         let link = self.places.link(tool);
         auto.and(shortcut::create(&link, &self.places.program(tool), &tool.about))
     }
@@ -448,32 +479,100 @@ impl Shared {
         let data = std::fs::read(me).map_err(|e| e.to_string())?;
         let name = format!("{OWN}.exe");
         let folder = &self.places.folder;
-        place::place(folder, &[(&name, data)])
-            .map(drop)
+        let placed = place::place(folder, &[(&name, data)])
             .map_err(|e| format!("It cannot be saved: {e}"))?;
-        let link = self.places.menu.join(format!("{}.lnk", OWN.replace('-', " ")));
-        shortcut::create(&link, &folder.join(name), "Installs the vocs tools")?;
+        self.handoff(placed)?;
         self.close();
         Ok(())
     }
 
+    fn handoff(&self, placed: place::Placed) -> Result<(), String> {
+        let program = self.places.folder.join(format!("{OWN}.exe"));
+        let link = self.places.menu.join(format!("{}.lnk", OWN.replace('-', " ")));
+        let mut child = match programs::successor(&program) {
+            Ok(child) => child,
+            Err(why) => {
+                placed.undo().map_err(|e| format!("{why} Recovery needs a retry: {e}"))?;
+                return Err(why);
+            }
+        };
+        let link_existed = link.exists();
+        let ready =
+            shortcut::create(&link, &program, "Installs the vocs tools").and_then(|()| match child
+                .try_wait()
+            {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => Err("The replacement closed during startup.".into()),
+                Err(error) => Err(error.to_string()),
+            });
+        let result = match ready {
+            Ok(()) => placed.commit().map_err(|e| e.to_string()),
+            Err(why) => placed.undo().map_err(|e| e.to_string()).and(Err(why)),
+        };
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if !link_existed {
+                let _ = std::fs::remove_file(link);
+            }
+        }
+        result
+    }
+
     fn uninstall(&self, tool: &Tool) -> Result<(), String> {
+        if tool.name == "vocs-taskmgr" {
+            let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+            let command = registry::checked_string(HKEY_LOCAL_MACHINE, key, "Debugger")
+                .map_err(|e| format!("Could not check the system Task Manager replacement: {e}"))?;
+            if command.is_some_and(|cmd| points_to(&cmd, &self.places.program(tool))) {
+                return Err("Restore Windows Task Manager in vocs Task Manager settings before uninstalling.".into());
+            }
+        }
+        let companions: Vec<_> = tool.files.iter().skip(1).map(|f| f.name.as_str()).collect();
+        if programs::running(&companions).iter().any(|r| {
+            is_ours(r, &self.places.folder)
+                && companions.iter().any(|name| {
+                    Path::new(&r.path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(name))
+                })
+        }) {
+            return Err("Close the command-line tool before uninstalling.".into());
+        }
         let here = self.here(tool);
         let ours: Vec<_> =
             here.running.iter().filter(|r| is_ours(r, &self.places.folder)).collect();
         if tool.stop == Stop::Ask && !ours.is_empty() {
             return Err("Close it first".into());
         }
-        ours.iter().for_each(|r| {
-            programs::end(r);
-        });
-        if here.auto == Auto::On {
-            self.set_auto(tool, false)?;
+        if !ours.iter().all(|r| programs::end(r)) {
+            return Err("Close the running copy first".into());
         }
         let names: Vec<&str> = tool.files.iter().map(|f| f.name.as_str()).collect();
-        place::remove(&self.places.folder, &names).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(self.places.link(tool));
-        Ok(())
+        let removed = place::remove(&self.places.folder, &names).map_err(|e| e.to_string())?;
+        let link = self.places.link(tool);
+        let had_link = link.exists();
+        let auto = here.auto == Auto::On;
+        let change = (|| {
+            if had_link {
+                std::fs::remove_file(&link).map_err(|e| e.to_string())?;
+            }
+            if auto {
+                self.set_auto(tool, false)?;
+            }
+            Ok(())
+        })();
+        let result = match change {
+            Ok(()) => removed.commit().map_err(|e| e.to_string()),
+            Err(why) => removed.undo().map_err(|e| e.to_string()).and(Err(why)),
+        };
+        if result.is_err() {
+            if had_link && !link.exists() {
+                shortcut::create(&link, &self.places.program(tool), &tool.about)?;
+            }
+            if auto && self.auto(tool) == Auto::Off {
+                self.set_auto(tool, true)?;
+            }
+        }
+        result
     }
 
     /// Closes the old version like a person would, and opens the new one.
@@ -486,7 +585,7 @@ impl Shared {
                 return Err("It did not close. It may be asking you something.".into());
             }
         }
-        place::clean(&self.places.folder);
+        place::clean(&self.places.folder).map_err(|e| e.to_string())?;
         programs::start(&self.places.program(tool), &[])
     }
 
@@ -607,6 +706,46 @@ pub mod tests {
 
         fn program(&self) -> PathBuf {
             self.scratch.0.join("programs").join(format!("{}.exe", self.name))
+        }
+    }
+
+    #[test]
+    fn handoff_is_last_even_for_a_manual_install() {
+        for job in [Job::Settle, Job::Install(OWN.into())] {
+            let s = Scratch::new("handoff-queue");
+            let manager = Manager::still(Places::within(&s.0, None), State::default());
+            let first = Job::Install("first".into());
+            manager.ask(first.clone());
+            manager.ask(job.clone());
+            manager.ask(Job::Install("late".into()));
+            assert_eq!(*manager.asked.lock().unwrap(), [first, job]);
+            assert!(!manager.state().work.contains_key("late"));
+        }
+    }
+
+    #[test]
+    fn only_our_task_manager_blocks_removal() {
+        let own = Path::new(r"C:\My Tools\vocs-taskmgr.exe");
+        assert!(points_to(r#""c:\my tools\vocs-taskmgr.exe""#, own));
+        assert!(!points_to(r#""C:\Other\vocs-taskmgr.exe""#, own));
+    }
+
+    #[test]
+    fn self_update_restores_the_old_program_on_early_exit() {
+        let s = Scratch::new("early-exit");
+        let places = Places::within(&s.0, None);
+        let folder = &places.folder;
+        std::fs::create_dir_all(folder).unwrap();
+        let name = "vocs-win-tools.exe";
+        let program = folder.join(name);
+        std::fs::write(&program, b"original").unwrap();
+        let manager = Manager::still(places.clone(), State::default());
+        for data in [b"invalid".to_vec(), std::fs::read(r"C:\Windows\System32\whoami.exe").unwrap()]
+        {
+            let placed = place::place(folder, &[(name, data)]).unwrap();
+            assert!(manager.shared.handoff(placed).is_err());
+            assert_eq!(std::fs::read(&program).unwrap(), b"original");
+            assert!(!manager.state().closing);
         }
     }
 

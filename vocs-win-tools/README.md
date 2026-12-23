@@ -17,7 +17,8 @@ If Windows says it "protected your PC", choose **More info**, then **Run anyway*
 - **Without getting in the way.** Tools in the background restart by themselves. An open vocs-explorer stays open until you say so, as you may be in the middle of something.
 - **Start with Windows**, for the tools that work in the background.
 - **Tell me about updates**, in Settings: looks a few times a day and shows a note. Nothing is installed by itself.
-- **Uninstall** removes a tool, but keeps its settings.
+- **Uninstall** keeps your settings. Close running command-line companions first. If vocs Task Manager handles the Windows shortcut, restore the Windows default in its settings before uninstalling.
+- **Recovery.** The installer records all executables in a pending change together. Reopening it restores the previous set after an interruption. A partial installation offers **Repair**. During a self-update, new requests pause until the new window is ready.
 
 Tools also get an entry in the Start menu, so Windows and vocs-spotlight find them.
 
@@ -30,9 +31,9 @@ Tools also get an entry in the Start menu, so Windows and vocs-spotlight find th
 
 ## For developers
 
-**Merging is publishing.** When a change to a tool is merged into `main`, GitHub builds it and publishes a release. A few minutes later it shows up here as an update.
+**Merging is publishing.** When a change to a tool is merged into `main`, GitHub tests all four tools and publishes the changed builds only after the checks pass. A few minutes later it shows up here as an update.
 
-- The version is the first two numbers in the tool's `Cargo.toml`, then how many commits changed it. You never have to raise it.
+- The version is the first two numbers in the tool's `Cargo.toml`, then how many commits changed it, including the icons it embeds. You never have to raise it.
 - What it says under "What's new" is the first line of those commits, so write it for people.
 - Tools that didn't change are carried over as the very same files.
 - Changes to only a README, `docs` or UI tests don't publish anything.

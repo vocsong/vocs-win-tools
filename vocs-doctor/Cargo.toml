@@ -1,0 +1,111 @@
+[package]
+name = "vocs-doctor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Checks everything in a Windows PC, and says what is wrong and what to do about it"
+publish = false
+default-run = "vocs-doctor"
+
+[lib]
+name = "doctor"
+path = "src/lib.rs"
+
+# The desktop app.
+[[bin]]
+name = "vocs-doctor"
+path = "src/main.rs"
+
+# The same checks for terminals and scripts.
+[[bin]]
+name = "vdr"
+path = "src/bin/vdr.rs"
+
+[dependencies]
+# The same set-up as vocs-taskmgr, where glow measured fastest and smallest.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "system_fonts",
+] }
+# To reach the native window. Same version eframe uses.
+raw-window-handle = "0.6.2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+# Same version eframe already pulls in, so it is compiled once.
+windows = { version = "0.62.2", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SecurityCenter",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_TpmBaseServices",
+    "Win32_System_UpdateAgent",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Runs the real pages without a window, for tests.
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot"] }
+# The fonts eframe adds in the real app.
+egui_system_font_provider = "0.38.1"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

@@ -7,7 +7,7 @@ The Windows tools you use all day, rebuilt to be simple and fast. Written in Rus
 1. Download **[vocs-win-tools.exe](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-win-tools.exe)** and double-click it.
 2. Choose **Install** next to the tools you want. From then on, it also shows what's new and updates them.
 
-Only want one? Every tool is a single `.exe` that also works by itself: [vocs-taskmgr](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-taskmgr.exe), [vocs-explorer](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-explorer.exe), [vocs-spotlight](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-spotlight.exe). There's no account and nothing else to set up.
+Only want one? Every tool is a single `.exe` that also works by itself: [vocs-taskmgr](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-taskmgr.exe), [vocs-explorer](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-explorer.exe), [vocs-spotlight](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-spotlight.exe), [vocs-doctor](https://github.com/vocsong/vocs-win-tools/releases/latest/download/vocs-doctor.exe). There's no account and nothing else to set up.
 
 > [!NOTE]
 > The programs aren't code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
@@ -21,6 +21,7 @@ Only want one? Every tool is a single `.exe` that also works by itself: [vocs-ta
 | [**vocs-taskmgr**](vocs-taskmgr/) | A task manager that shows more and tells you what's wrong | Ready |
 | [**vocs-explorer**](vocs-explorer/) | A file explorer that previews nearly everything | Ready |
 | [**vocs-spotlight**](vocs-spotlight/) | Press Win+Space to find apps, files and settings | Ready |
+| [**vocs-doctor**](vocs-doctor/) | A check-up for the whole PC: what's wrong, why, and what to do | Ready |
 | [**vocs-win-tools**](vocs-win-tools/) | Installs the others and keeps them up to date | Ready |
 
 Each one stands alone. Take only what you want.

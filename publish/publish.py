@@ -34,7 +34,8 @@ def where(tool: str) -> list[str]:
     paths = [tool, *(f":(exclude){tool}/{quiet}" for quiet in QUIET)]
     if tool == "vocs-win-tools":
         # The dashboard embeds these files with include_bytes! at compile time.
-        paths.extend(f"vocs-{name}/assets/icon.png" for name in ("explorer", "spotlight", "taskmgr"))
+        icons = ("doctor", "explorer", "spotlight", "taskmgr")
+        paths.extend(f"vocs-{name}/assets/icon.png" for name in icons)
     return paths
 
 

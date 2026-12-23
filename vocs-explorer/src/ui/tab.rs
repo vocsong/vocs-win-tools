@@ -429,7 +429,9 @@ impl Tab {
         let (before, now) = (names(&self.entries), names(entries));
         if !self.gone.is_empty() {
             // Not those that are there again.
-            now.iter().for_each(|n| drop(self.gone.remove(&small(&folder.join(n)))));
+            for name in &now {
+                self.gone.remove(&small(&folder.join(name)));
+            }
         }
         let gone: Vec<PathBuf> = before.difference(&now).map(|n| folder.join(n)).collect();
         self.forget(&gone);
@@ -837,6 +839,10 @@ mod tests {
         find(&mut tab, &hits(&["dir"]), false);
         tab.look_again();
         assert!(tab.seeking.is_none() && tab.again, "nobody has seen this one, so it begins anew");
+        // What is not found any more is not selected any more.
+        assert_eq!(tab.selected.len(), 1);
+        find(&mut tab, &[], true);
+        assert!(tab.selected.is_empty() && tab.focus.is_none());
     }
 
     #[test]

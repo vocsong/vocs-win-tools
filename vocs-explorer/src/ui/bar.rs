@@ -267,7 +267,8 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
     }
     let from = tab.folder.clone().unwrap_or_else(|| "C:\\".into());
     offers(ui, &mut t, &from, tab, s);
-    let count = t.offers.len();
+    // Those for the path before are not to choose from.
+    let count = if t.asked.is_none() { t.offers.len() } else { 0 };
     let by_name = is_name(&t.text) && !t.text.trim().is_empty();
     if down && count > 0 {
         // The first one is marked already.
@@ -340,12 +341,14 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
         if ui.input(|i| i.key_pressed(Key::Enter)) {
             // Always what is marked. If that is gone by now, `Open` says so.
             let named = || t.offers.first().filter(|_| by_name).cloned();
-            let path = typed(&t.text, &from);
-            go = match (t.chosen.and_then(|c| t.offers.get(c)), path) {
-                (Some(offer), _) => Some(offer.clone()),
-                (None, path) => named()
+            go = match t.chosen.and_then(|c| t.offers.get(c)) {
+                Some(offer) => Some(offer.clone()),
+                None => named()
                     // Asking for something on the network can take long, so that is left to `Open`.
-                    .or(path.filter(|p| p.to_string_lossy().starts_with(r"\\") || p.exists()))
+                    .or_else(|| {
+                        typed(&t.text, &from)
+                            .filter(|p| p.to_string_lossy().starts_with(r"\\") || p.exists())
+                    })
                     // Not while those for the path before are still shown.
                     .or_else(|| {
                         t.offers.first().filter(|_| !by_name && t.asked.is_none()).cloned()
@@ -375,7 +378,8 @@ const AGAIN: Duration = Duration::from_millis(400);
 fn is_name(text: &str) -> bool {
     let text = text.trim();
     // `%TEMP%`, but not a folder that is called like that.
-    let variable = text.split('%').nth(1).is_some_and(|name| std::env::var(name).is_ok());
+    let variable = text.matches('%').count() > 1
+        && text.split('%').nth(1).is_some_and(|name| std::env::var(name).is_ok());
     let special = text == "~" || variable;
     let up = !text.is_empty() && text.chars().all(|c| c == '.');
     !text.contains(['\\', '/', ':']) && !special && !up
@@ -391,6 +395,7 @@ fn offers(ui: &Ui, t: &mut Typing, from: &Path, tab: &Tab, s: &Shared) {
         t.asked = None;
         if text == t.text {
             t.offers = found;
+            t.chosen = None;
         }
     }
     let same = t.made_for.as_ref() == Some(&t.text);
@@ -424,7 +429,9 @@ fn offers(ui: &Ui, t: &mut Typing, from: &Path, tab: &Tab, s: &Shared) {
         // A folder that is right here is meant before all others.
         let low = name.to_lowercase();
         let here = |e: &&Entry| e.is_folder() && e.below.is_none() && e.name.to_lowercase() == low;
-        if let Some(here) = tab.all().find(here).map(|e| tab.path(e)) {
+        if let Some(here) = tab.all().find(here).map(|e| tab.path(e))
+            && !s.folders.is_gone(&here)
+        {
             t.offers.retain(|o| *o != here);
             t.offers.insert(0, here);
             t.offers.truncate(MOST);

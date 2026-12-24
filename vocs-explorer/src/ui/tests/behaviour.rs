@@ -298,20 +298,19 @@ fn a_folder_that_is_gone_is_passed_over_and_none_at_all_is_said() {
     stage.key(Key::Enter);
     assert_eq!(stage.tab().folder.as_ref(), Some(&there));
     // Before that was found out: it says so, and does not open another one.
-    stage.app().s.folders = crate::model::folders::Folders::still(&[&gone]);
+    let mut stage = with_folders(s.path(), &[&gone, &there]);
     stage.press(CTRL, Key::L);
     stage.0.event(Event::Text("project".into()));
-    stage.step();
-    if is_offered(stage.app(), &gone) {
-        stage.key(Key::Enter);
-        assert!(stage.says(&format!("{} is not there.", gone.display())));
-        assert_eq!(stage.tab().folder.as_ref(), Some(&there));
-    }
+    stage.0.key_press(Key::Enter);
+    stage.settle();
+    assert!(stage.says(&format!("{} is not there.", gone.display())));
+    assert_eq!(stage.tab().folder.as_deref(), Some(s.path()));
+    stage.app().s.folders = crate::model::folders::Folders::still(&[]);
     stage.press(CTRL, Key::L);
     stage.type_text("nothing like it");
     stage.key(Key::Enter);
     assert!(stage.says("There is no nothing like it"));
-    assert_eq!(stage.tab().folder, Some(there), "and one stays where one is");
+    assert_eq!(stage.tab().folder.as_deref(), Some(s.path()), "and one stays where one is");
 }
 
 #[test]

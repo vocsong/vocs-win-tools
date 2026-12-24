@@ -177,7 +177,9 @@ impl Index {
                 let name = self.small(id);
                 let name = if is_drive { name.trim_end_matches(':') } else { name };
                 let fit = fit(name, above, words)?;
-                Some((fit + i32::from(self.weights[id as usize]), id))
+                // Nothing makes the very name worth less than a similar one.
+                let least = if fit == EXACT { NOBODY } else { i8::MIN };
+                Some((fit + i32::from(self.weights[id as usize].max(least)), id))
             })
             .collect();
         // Among equals the one that was found first, which is seldom the deeper one.
@@ -217,8 +219,12 @@ impl Index {
         }
         let mut names = std::str::from_utf8(names).ok()?.split_terminator('\n');
         let mut out = Self::default();
+        let mut depths: Vec<u16> = Vec::with_capacity(n);
         for (id, parent) in parents.enumerate() {
-            let known = parent == TOP || (parent as usize) < id;
+            let depth = if parent == TOP { 0 } else { depths.get(parent as usize)? + 1 };
+            depths.push(depth);
+            // A path has no room for more than that.
+            let known = (parent == TOP || (parent as usize) < id) && depth < 16_384;
             out.add(parent, names.next().filter(|_| known)?)?;
         }
         names.next().is_none().then_some(out)
@@ -349,7 +355,9 @@ pub struct Folders {
     revision: AtomicU64,
     read_at: Mutex<Option<Instant>>,
     /// In small letters. They are in the list, but not on the drive any more.
-    gone: Mutex<HashSet<String>>,
+    gone: Mutex<HashMap<String, Instant>>,
+    /// Whether somebody checks, and which ones are next.
+    to_check: Mutex<(bool, Option<Vec<PathBuf>>)>,
 }
 
 fn small(path: &Path) -> String {
@@ -457,21 +465,46 @@ impl Folders {
     }
 
     /// Takes those out that are not there any more. In the background, as a drive may have to wake up
-    /// for that.
+    /// for that. One after the other, and those that nobody waits for any more not at all.
     pub fn check(self: &Arc<Self>, paths: Vec<PathBuf>, wake: impl Fn() + Send + 'static) {
+        {
+            let mut next = self.to_check.lock().unwrap_or_else(PoisonError::into_inner);
+            next.1 = Some(paths);
+            if std::mem::replace(&mut next.0, true) {
+                return;
+            }
+        }
+        // It stops under the same lock, so that nothing is asked for in between and forgotten.
+        let next = |f: &Self| {
+            let mut next = f.to_check.lock().unwrap_or_else(PoisonError::into_inner);
+            next.0 = next.1.is_some();
+            next.1.take()
+        };
         let folders = self.clone();
         std::thread::spawn(move || {
             // Without its drive or server, nobody knows.
-            let is_gone = |p: &PathBuf| {
-                !p.is_dir() && p.ancestors().last().is_some_and(|root| root != p && root.is_dir())
+            let is_gone = |p: &&PathBuf| {
+                !p.is_dir() && p.ancestors().last().is_some_and(|root| root != *p && root.is_dir())
             };
-            let gone: Vec<String> = paths.iter().filter(|p| is_gone(p)).map(|p| small(p)).collect();
-            if !gone.is_empty() {
-                folders.gone.lock().unwrap_or_else(PoisonError::into_inner).extend(gone);
-                folders.revision.fetch_add(1, Relaxed);
-                wake();
+            while let Some(paths) = next(&folders) {
+                let mut new = false;
+                for path in paths.iter().filter(is_gone) {
+                    new |= !folders.is_gone(path);
+                    let mut gone = folders.gone.lock().unwrap_or_else(PoisonError::into_inner);
+                    gone.insert(small(path), Instant::now());
+                }
+                if new {
+                    folders.revision.fetch_add(1, Relaxed);
+                    wake();
+                }
             }
         });
+    }
+
+    /// Only for a while, as it may come back.
+    pub fn is_gone(&self, path: &Path) -> bool {
+        let gone = self.gone.lock().unwrap_or_else(PoisonError::into_inner);
+        gone.get(&small(path)).is_some_and(|at| at.elapsed() < JUST_NOW)
     }
 
     /// They are read for the very first time, so many are still missing.
@@ -513,9 +546,9 @@ impl Folders {
         hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         // With letters left out, only among those that were opened before.
         let loose = visits::find(visits, typed, now).into_iter().map(Path::to_owned);
-        let mut known = self.gone.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut known = HashSet::new();
         let mut all = hits.into_iter().map(|(_, path)| path).chain(loose);
-        let mut new = || all.find(|path| known.insert(small(path)));
+        let mut new = || all.find(|path| !self.is_gone(path) && known.insert(small(path)));
         // Copies of a project have the same folders in them. A few of those are enough, or there is
         // no room for others.
         let (mut out, mut rest) = (Vec::new(), Vec::new());
@@ -618,6 +651,8 @@ mod tests {
         assert_eq!(first(&f, "e"), r"E:\");
         let deep = of(&[r"C:\a\b\c\d\e\f\g\h\Target", r"D:\Target2"]);
         assert!(first(&deep, "target").ends_with(r"h\Target"), "however deep it is");
+        let odd = of(&[r"C:\Windows\Temp\Target", r"D:\Target2"]);
+        assert!(first(&odd, "target").ends_with(r"Temp\Target"), "wherever it is");
         let offered = |visits: &[Visit]| f.find("game", visits, 0, 8);
         let game = PathBuf::from(r"G:\Vocs Game Dev");
         assert_eq!(offered(&[]).iter().position(|p| *p == game), Some(SAME));
@@ -686,6 +721,34 @@ mod tests {
         wrong[12..16].copy_from_slice(&7u32.to_le_bytes());
         assert!(Index::from_bytes(&wrong).is_none(), "a folder in one that comes later");
         assert!(Index::from_bytes(b"something else").is_none());
+    }
+
+    #[test]
+    fn what_is_gone_is_left_out_until_it_is_back() {
+        let s = Scratch::new("gone and back");
+        let folder = s.path().join("project");
+        let f = Folders::still(&[&folder]);
+        let wait = |f: &Folders| {
+            while f.to_check.lock().unwrap().0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let found = || !f.find("project", &[], 0, 8).is_empty();
+        let before = f.revision();
+        for _ in 0..3 {
+            f.check(vec![folder.clone()], || {});
+            wait(&f);
+        }
+        assert!(!found());
+        assert_eq!(f.revision(), before + 1, "said once, or the window would never rest");
+        std::fs::create_dir(&folder).unwrap();
+        // As if half a minute had gone by.
+        let long_ago = Instant::now().checked_sub(JUST_NOW).unwrap();
+        f.gone.lock().unwrap().values_mut().for_each(|at| *at = long_ago);
+        assert!(found());
+        f.check(vec![folder, r"Q:\no such drive\x".into()], || {});
+        wait(&f);
+        assert!(found() && !f.is_gone(Path::new(r"Q:\no such drive\x")));
     }
 
     #[test]

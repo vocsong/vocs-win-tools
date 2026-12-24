@@ -3,6 +3,7 @@
 pub mod act;
 pub mod appx;
 pub mod autostart;
+pub mod clean;
 pub mod conns;
 pub mod cpu;
 pub mod devices;
@@ -26,6 +27,8 @@ pub mod services;
 pub mod signature;
 pub mod smbios;
 pub mod space;
+pub mod spots;
+pub mod sweep;
 pub mod upkeep;
 pub mod version;
 pub mod wmi;

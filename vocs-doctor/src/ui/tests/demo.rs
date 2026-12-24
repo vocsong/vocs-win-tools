@@ -3,10 +3,11 @@
 use crate::model::changes::Change;
 use crate::model::checks;
 use crate::model::checkup::CheckUp;
+use crate::model::cleanup::{Large, Other, Row, Seen};
 use crate::model::doctor::{Doctor, Wake};
 use crate::model::facts::testing::{GB, ago, healthy, now, signed};
 use crate::model::facts::{Facts, File};
-use crate::model::fix::{Action, Trial};
+use crate::model::fix::{Action, Fix, Page, Trial};
 use crate::model::happenings::{Trouble, What};
 use crate::model::trial::connection::{Connection, Hop, Server, Web};
 use crate::model::trial::drive::DriveTest;
@@ -21,7 +22,10 @@ use crate::sys::dump::Dump;
 use crate::sys::dump::testing::module;
 use crate::sys::power::{Plan, SAVER};
 use crate::sys::space::{Kind, Place};
+use crate::sys::spots::Spot;
+use crate::sys::sweep::Measured;
 use crate::sys::{DAY, Missing};
+use crate::ui::cleanup::CleanUp;
 use crate::ui::dialogs::Dialog;
 use crate::ui::trials::Trials;
 use std::collections::HashMap;
@@ -289,6 +293,87 @@ pub fn drive() -> DriveTest {
         finished: true,
         ..DriveTest::default()
     }
+}
+
+/// What there is to clean up on the made-up PC. Edge is open, and nobody can look into one place.
+pub fn seen() -> Seen {
+    const MB: u64 = 1 << 20;
+    let size = |spot: Spot| match spot {
+        Spot::Temporary => 21 * GB,
+        Spot::Updates => 6 * GB,
+        Spot::Graphics => 3 * GB,
+        Spot::Chrome => 1300 * MB,
+        Spot::Edge => 900 * MB,
+        Spot::Crashes => 420 * MB,
+        Spot::Npm => 7 * GB,
+        Spot::NuGet => 4 * GB,
+        Spot::RecycleBin => 9 * GB,
+        Spot::WindowsCrashes => 2 * GB,
+        _ => 0,
+    };
+    let row = |spot: Spot| {
+        let (bytes, hidden) = (size(spot), spot == Spot::WindowsTemporary);
+        let measured = Measured { bytes, hidden, ..Measured::default() };
+        Row { spot, size: Some(measured), so_far: bytes, here: bytes, busy: spot == Spot::Edge }
+    };
+    let file = |path: &str, mb: u64, days: i64| {
+        let (path, bytes) = (format!(r"C:\Users\sam\{path}"), mb * MB);
+        Large { path, bytes, size: bytes, at: ago(days) }
+    };
+    let films = (1..=9).map(|i| file(&format!(r"Videos\Holiday {i}.mp4"), 1900 - i * 100, 400));
+    let mut files = vec![
+        file(r"Downloads\windows-11.iso", 6300, 210),
+        file(r"Documents\Virtual machines\test.vhdx", 4100, 95),
+    ];
+    files.extend(films);
+    Seen {
+        rows: Spot::ALL.map(row).into(),
+        files: Some(files),
+        others: vec![
+            Other {
+                name: "Hibernation",
+                bytes: 13 * GB,
+                how: "Holds what is open while the PC is off".into(),
+                fix: Fix::settings("powersleep"),
+            },
+            Other {
+                name: "Disks of Docker",
+                bytes: 11 * GB,
+                how: "\"docker system prune\" removes what no container uses".into(),
+                fix: Fix::Open(Page::Folder(r"C:\no\such\folder".into())),
+            },
+        ],
+        volume: Some(Volume {
+            letter: "C:".into(),
+            label: "Windows".into(),
+            file_system: "NTFS".into(),
+            total: 931 * GB,
+            free: 61 * GB,
+        }),
+        done: true,
+    }
+}
+
+/// The page Clean up in one of its states.
+pub fn cleanup(which: &str) -> CleanUp {
+    let mut seen = seen();
+    match which {
+        "looking" => {
+            for row in seen.rows.iter_mut().skip(9) {
+                (row.size, row.so_far) = (None, 0);
+            }
+            (seen.rows[0].size, seen.rows[0].so_far) = (None, 14 * GB);
+            (seen.files, seen.others, seen.done) = (None, Vec::new(), false);
+        }
+        "clean" => {
+            for row in &mut seen.rows {
+                (row.size, row.so_far) = (Some(Measured::default()), 0);
+            }
+            (seen.files, seen.others) = (Some(Vec::new()), Vec::new());
+        }
+        _ => {}
+    }
+    CleanUp::given(seen)
 }
 
 /// A dialog in one of its stages.

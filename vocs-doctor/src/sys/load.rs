@@ -3,7 +3,7 @@
 use super::nt::{self, QueryBuf, SystemProcessInformation};
 use super::pdh::Pdh;
 use super::{Got, Handle, Missing, from_wide};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::Threading::{
@@ -110,6 +110,12 @@ fn processes(buf: &mut QueryBuf) -> Got<Vec<Raw>> {
     Ok(out)
 }
 
+/// The programs that run, such as `chrome.exe`, in small letters.
+pub fn names() -> HashSet<String> {
+    let all = processes(&mut QueryBuf::with_capacity(2 << 20));
+    all.into_iter().flatten().map(|p| p.name.to_lowercase()).collect()
+}
+
 fn path_of(pid: u32) -> Option<String> {
     unsafe {
         let process = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
@@ -158,6 +164,8 @@ mod tests {
         assert!(me.cpu > 0.0 && me.memory > 1 << 20, "{me:?}");
         let path = std::env::current_exe().unwrap();
         assert_eq!(me.path.as_deref(), path.to_str());
+        let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+        assert!(names().contains(&name), "{name}");
         assert!(load.cpu >= me.cpu && load.cpu <= 100.0);
         assert!(load.memory.available < load.memory.total);
         assert!(load.memory.commit < load.memory.commit_limit);

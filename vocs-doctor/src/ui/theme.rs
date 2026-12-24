@@ -361,6 +361,7 @@ pub mod glyph {
     pub const HEALTH: &str = "\u{E95E}";
     pub const TIMELINE: &str = "\u{E81C}";
     pub const TESTS: &str = "\u{E9D9}";
+    pub const CLEAN_UP: &str = "\u{EA99}";
     pub const CHECKS: &str = "\u{E9D5}";
     pub const PC: &str = "\u{E977}";
     pub const SETTINGS: &str = "\u{E713}";
@@ -386,6 +387,8 @@ pub mod glyph {
     pub const PROCESSOR: &str = "\u{EEA1}";
     pub const GLOBE: &str = "\u{E12B}";
     pub const ROUTER: &str = "\u{E968}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const SOME: &str = "\u{E738}";
 }
 
 pub fn bold() -> FontFamily {

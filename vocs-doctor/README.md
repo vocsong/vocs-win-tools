@@ -53,9 +53,28 @@ It can also start what Windows has itself: scans of the antivirus, checking and 
 
 ![The way from this PC to a website, with data getting lost behind the router](docs/tests.png)
 
+## Clean up
+
+![What can go, with a tick in front of it, and how much room that gives](docs/clean-up.png)
+
+The page **Clean up** finds what takes up room. Tick what can go, and the bar at the top shows at once how much room that gives. Before anything is removed, you see once more which folders it is about, and which of your files.
+
+| Group | What's in it | Ticked at first |
+| --- | --- | --- |
+| **Safe to remove** | Temporary files, downloaded updates, the caches of browsers and of the graphics driver | Yes |
+| **Has to be downloaded again** | Packages of npm, Yarn, pip, NuGet, Gradle, Cargo, Go and Playwright | No |
+| **Only you know** | The recycle bin, crash dumps, error reports, models of Hugging Face | No |
+| **Your largest files** | Files of 500 MB and more in Downloads, Desktop, Documents, Pictures, Music and Videos | No |
+| **Also large** | New temporary files, the previous version of Windows, hibernation, the disks of Docker. It says how they go, but doesn't remove them | |
+
+- **Temporary files stay for a week.** If anything in a folder changed since then, or a program runs from it, all of that folder stays.
+- **Your own files only go to the recycle bin.** If one doesn't fit in there, it stays where it is.
+- **Everything else is deleted for good.** There's no undo for that.
+- **A browser has to be closed first.** You stay signed in, and bookmarks, passwords and the history stay.
+
 ## It changes nothing without asking
 
-Looking changes nothing. Where it can fix something, it first shows exactly what it will run or change. What can be undone is listed in **Settings** with an **Undo** button.
+Looking changes nothing. Where it can fix something, it first shows exactly what it will run or change. What can be undone is listed in **Settings** with an **Undo** button. Cleaning up is the one thing that can't be.
 
 There's no registry cleaning, no "booster" and no score.
 

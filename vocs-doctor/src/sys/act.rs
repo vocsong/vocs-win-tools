@@ -3,7 +3,8 @@
 //! What needs administrator rights runs in a second copy of this program, which does that one thing
 //! and ends. It only takes the actions this app knows, and checks them before it does anything.
 
-use super::{Handle, Wide, autostart, is_elevated, registry, services};
+use super::{Handle, Wide, autostart, clean, is_elevated, registry, services};
+use crate::model::cleanup::{Freed, Plan};
 use crate::model::fix::Action;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,7 +12,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::Foundation::{
@@ -20,7 +21,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND,
 };
-use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -97,6 +98,10 @@ struct Inner {
     passing: AtomicBool,
     stop: AtomicBool,
     done: Mutex<Option<Result<String, String>>>,
+    /// How much room it gave, in bytes.
+    freed: AtomicU64,
+    /// Files that are in the recycle bin now.
+    moved: Mutex<Vec<String>>,
 }
 
 impl Watched {
@@ -114,6 +119,13 @@ impl Watched {
         *self.0.done.lock().unwrap() = Some(result);
     }
 
+    /// The same, after it gave this much room.
+    #[cfg(test)]
+    pub fn end_with(&self, freed: u64, result: Result<String, String>) {
+        self.0.freed.store(freed, Ordering::Relaxed);
+        self.end(result);
+    }
+
     pub fn lines(&self) -> Vec<String> {
         self.0.lines.lock().unwrap().clone()
     }
@@ -129,6 +141,14 @@ impl Watched {
     /// How it ended, once it has.
     pub fn done(&self) -> Option<Result<String, String>> {
         self.0.done.lock().unwrap().clone()
+    }
+
+    pub fn has_moved(&self, file: &str) -> bool {
+        self.0.moved.lock().unwrap().iter().any(|f| f == file)
+    }
+
+    pub fn freed(&self) -> u64 {
+        self.0.freed.load(Ordering::Relaxed)
     }
 
     fn say(&self, line: &str, passing: bool) {
@@ -167,7 +187,9 @@ pub fn start(action: Action, wake: impl Fn() + Send + Sync + 'static) -> Watched
         // A scan can take hours.
         let _awake = action.takes_long().then(super::power::Awake::keep);
         let work = std::panic::AssertUnwindSafe(|| {
-            if action.needs_admin() && !is_elevated() {
+            if let Action::CleanUp(plan) = &action {
+                clean_up(plan, &own, &wake)
+            } else if action.needs_admin() && !is_elevated() {
                 through_helper(&action, &own, &wake)
             } else {
                 perform(&action, &|line, passing| {
@@ -183,6 +205,35 @@ pub fn start(action: Action, wake: impl Fn() + Send + Sync + 'static) -> Watched
         wake();
     });
     watched
+}
+
+/// What belongs to the PC goes through a copy with administrator rights, and everything else does
+/// not. Whoever says no to that copy keeps all of it.
+fn clean_up(plan: &Plan, watched: &Watched, wake: &(dyn Fn() + Sync)) -> Result<String, String> {
+    if !plan.is_sound() {
+        return Err("This is not something this app would do.".into());
+    }
+    let (machine, own) = plan.split();
+    let (first, rest) = match machine.spots.is_empty() || is_elevated() {
+        true => (Freed::default(), plan),
+        false => {
+            let code = through_helper(&Action::CleanUp(machine), watched, wake)?;
+            (Freed::from_code(&code).unwrap_or_default(), &own)
+        }
+    };
+    let mut freed = first;
+    if !first.stopped && rest.is_sound() {
+        let tell = |line: &str, passing: bool| {
+            watched.say(line, passing);
+            wake();
+            !watched.is_stopping()
+        };
+        let mut moved = Vec::new();
+        freed = first.plus(clean::run(rest, first.bytes, &tell, &mut moved));
+        *watched.0.moved.lock().unwrap() = moved;
+    }
+    watched.0.freed.store(freed.bytes, Ordering::Relaxed);
+    Ok(freed.sentence())
 }
 
 /// Hands over a line of output, and whether the next one replaces it. Says whether to go on.
@@ -202,6 +253,13 @@ fn perform(action: &Action, tell: Tell<'_>) -> Result<String, String> {
             registry::write_u32(registry::USER, path, "ProxyEnable", u32::from(*on))?;
         }
         Action::StartService { name, .. } => services::start(name)?,
+        // Only the helper comes here, and only for what belongs to the PC.
+        Action::CleanUp(plan) => {
+            if !plan.only_for_everyone() {
+                return Err("This is not something this app would do.".into());
+            }
+            return Ok(clean::run(plan, 0, tell, &mut Vec::new()).code());
+        }
         _ => {
             for (program, args) in action.commands() {
                 run(&program, &args, tell)?;
@@ -492,7 +550,14 @@ fn wait_for_helper(pipe: &Handle, helper: &Handle) -> Result<(), String> {
         }
         // Whichever comes first: it reports, or it is gone.
         let first = WaitForMultipleObjects(&[event.0, helper.0], false, INFINITE);
-        if first == WAIT_OBJECT_0 { Ok(()) } else { Err(failed()) }
+        if first == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        // Windows writes into `overlapped` until it has let go of it.
+        let _ = CancelIoEx(pipe.0, Some(&overlapped));
+        let mut none = 0;
+        let _ = GetOverlappedResult(pipe.0, &overlapped, &mut none, true);
+        Err(failed())
     }
 }
 
@@ -569,6 +634,8 @@ pub fn restart_as_admin(flag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::cleanup::Large;
+    use crate::sys::spots::Spot;
 
     #[test]
     fn progress_in_the_words_of_different_tools() {
@@ -697,6 +764,17 @@ mod tests {
         assert!(Line::named(&ok).is_some());
         let bad = Action::CheckVolume("C: /f".into());
         assert!(perform(&bad, &|_, _| true).is_err());
+        // It has no business with files of people, whoever asks.
+        let film = Large { path: r"C:\no\film.mkv".into(), ..Large::default() };
+        for plan in [
+            Plan { files: vec![film], ..Plan::default() },
+            Plan { spots: vec![Spot::Updates, Spot::RecycleBin], ..Plan::default() },
+            Plan { spots: vec![Spot::Temporary], ..Plan::default() },
+            Plan::default(),
+        ] {
+            let tell = |line: &str, _| panic!("it began with {line}");
+            assert!(perform(&Action::CleanUp(plan), &tell).is_err());
+        }
     }
 
     #[test]

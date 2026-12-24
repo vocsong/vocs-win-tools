@@ -14,6 +14,8 @@ use eframe::egui::{
 /// One thing to do, from the question until it is over.
 pub struct Dialog {
     action: Action,
+    /// What it does in detail. Asked once, as it has to look at folders for that.
+    exactly: Vec<String>,
     stage: Stage,
     /// It goes on while somebody looks at the pages.
     hidden: bool,
@@ -38,20 +40,29 @@ enum Answer {
 const MARGIN: f32 = 20.0;
 
 impl Dialog {
+    fn at(action: Action, stage: Stage) -> Self {
+        Self { exactly: action.exactly(), action, stage, hidden: false }
+    }
+
     pub fn ask(action: Action) -> Self {
-        Self { action, stage: Stage::Asking(None), hidden: false }
+        Self::at(action, Stage::Asking(None))
     }
 
     /// One that runs with nothing behind it, and the other end of it.
     #[cfg(test)]
     pub fn running(action: Action, lines: &[&str]) -> (Self, Watched) {
         let watched = Watched::saying(lines);
-        (Self { action, stage: Stage::Running(watched.clone()), hidden: false }, watched)
+        (Self::at(action, Stage::Running(watched.clone())), watched)
     }
 
     #[cfg(test)]
     pub fn over(action: Action, result: Result<String, String>, lines: Vec<String>) -> Self {
-        Self { action, stage: Stage::Over(result, lines), hidden: false }
+        Self::at(action, Stage::Over(result, lines))
+    }
+
+    #[cfg(test)]
+    pub fn exactly(&self) -> &[String] {
+        &self.exactly
     }
 
     /// What goes on behind the pages, and how far it is.
@@ -95,7 +106,16 @@ impl Dialog {
         let Stage::Running(w) = &self.stage else { return true };
         let Some(result) = w.done() else { return true };
         let lines = w.lines();
-        if result.is_ok() {
+        let mut nothing = false;
+        if let Action::CleanUp(plan) = &mut self.action {
+            // From here on it says what was done, and no longer what was asked for.
+            plan.bytes = w.freed();
+            plan.files.retain(|f| w.has_moved(&f.path));
+            nothing = plan.bytes == 0 && plan.files.is_empty();
+            // Also after a no, as some of it may be gone.
+            shell.cleaned = Some(result.is_ok());
+        }
+        if result.is_ok() && !nothing {
             shell.doctor.changed(self.action.clone());
             // What this was about should be gone now.
             shell.doctor.check();
@@ -161,11 +181,8 @@ impl Dialog {
         ui.add(Label::new(self.action.explain()).wrap());
         ui.add_space(2.0);
         ui.label(RichText::new("Exactly this").font(theme::small()).color(p.dim));
-        console(ui, |ui| {
-            for line in self.action.exactly() {
-                ui.add(Label::new(RichText::new(line).monospace()).wrap());
-            }
-        });
+        // Many files may have been chosen, and the buttons have to stay in view.
+        output(ui, &self.exactly, false);
         if self.action.needs_admin() && !is_elevated() {
             sign(ui, glyph::SHIELD, p.accent, "Windows will ask for administrator rights.");
         }
@@ -209,7 +226,7 @@ impl Dialog {
             let share = w.percent().unwrap_or(0.0) / 100.0;
             meter(ui, share, p.accent, ui.available_width(), "Progress");
         });
-        output(ui, &w.lines());
+        output(ui, &w.lines(), true);
         buttons(ui, |ui| {
             let aside = ui.button("Go on in the background").clicked();
             ui.add_enabled_ui(!w.is_stopping(), |ui| {
@@ -229,7 +246,7 @@ impl Dialog {
             Err(text) => sign(ui, glyph::WARNING, p.serious, text),
         }
         if !lines.is_empty() {
-            output(ui, lines);
+            output(ui, lines, true);
         }
         // Whether something is damaged only stands in the lines above, in the language of Windows.
         let next = (self.action == Action::CheckWindows).then_some(Action::RepairWindows);
@@ -275,10 +292,10 @@ fn console(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn output(ui: &mut Ui, lines: &[String]) {
+fn output(ui: &mut Ui, lines: &[String], last_first: bool) {
     let room = (ui.ctx().viewport_rect().height() - 300.0).clamp(80.0, 260.0);
     console(ui, |ui| {
-        let area = ScrollArea::vertical().max_height(room).stick_to_bottom(true);
+        let area = ScrollArea::vertical().max_height(room).stick_to_bottom(last_first);
         area.auto_shrink([false, true]).show(ui, |ui| {
             for line in lines {
                 ui.add(Label::new(RichText::new(line).monospace()).wrap().selectable(true));

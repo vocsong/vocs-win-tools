@@ -700,6 +700,19 @@ pub mod tests {
             self.manager.state().problems.get(&self.name).cloned()
         }
 
+        /// Looks again and again, as the window does. A program that has only just been started may
+        /// be missed the first time.
+        fn wait_until_it_runs(&self) {
+            let mut asked: Option<Instant> = None;
+            wait_for("it is seen", || {
+                if asked.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                    asked = Some(Instant::now());
+                    self.manager.ask(Job::Look);
+                }
+                self.here().running.len() == 1
+            });
+        }
+
         fn here(&self) -> Here {
             self.manager.state().here.get(&self.name).cloned().unwrap_or_default()
         }
@@ -779,8 +792,7 @@ pub mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        t.manager.ask(Job::Look);
-        wait_for("it is seen", || t.here().running.len() == 1);
+        t.wait_until_it_runs();
         let problem = t.run(Job::Install).unwrap();
         assert!(problem.contains("from before is back"), "{problem}");
         assert_eq!(std::fs::read(t.program()).unwrap(), ping);
@@ -849,8 +861,7 @@ pub mod tests {
         let run = &t.manager.places().run;
         let command = format!("\"{}\" --quiet", built.display());
         registry::write_string(HKEY_CURRENT_USER, run, &t.name, &command).unwrap();
-        t.manager.ask(Job::Look);
-        wait_for("it is seen", || t.here().running.len() == 1);
+        t.wait_until_it_runs();
         assert_eq!(t.here().auto, Auto::Elsewhere(built.display().to_string()));
         assert_eq!(t.run(Job::Install), None);
         assert!(child.wait().is_ok(), "the old one was ended");

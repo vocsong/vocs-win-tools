@@ -360,7 +360,8 @@ mod tests {
         doctor.check();
         let begin = Instant::now();
         while doctor.progress().is_some() {
-            assert!(begin.elapsed() < Duration::from_secs(60), "{:?}", doctor.progress());
+            // A server that has just started may need more than a minute to look at all signatures.
+            assert!(begin.elapsed() < Duration::from_secs(300), "{:?}", doctor.progress());
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(doctor.take_problem(), None);

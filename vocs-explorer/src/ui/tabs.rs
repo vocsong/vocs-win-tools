@@ -4,7 +4,7 @@ use super::theme::{self, Palette, glyph};
 use super::widgets::{glyph_at, icon_button, line, named};
 use super::{App, Do, frame};
 use eframe::egui::{
-    Color32, CornerRadius, Id, Rect, Response, Sense, Ui, UiBuilder, ViewportCommand, WidgetInfo,
+    Color32, CornerRadius, Id, Rect, Sense, Ui, UiBuilder, ViewportCommand, WidgetInfo,
     accesskit::Role, pos2, vec2,
 };
 use std::path::Path;
@@ -75,17 +75,21 @@ impl App {
             let r = ui.interact(at, Id::unique(("tab", tab.id)), Sense::click());
             let title = tab.title();
             r.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, &title));
-            background(ui, p, at, on, place == 0 && at.left() <= panel, &r);
+            let cross = Id::unique(("close", tab.id));
+            // Also while the mouse is on the cross. Only the uppermost of the two counts as hovered,
+            // so the cross would go away as soon as one gets to it.
+            let lit = r.contains_pointer() || r.has_focus() || ui.memory(|m| m.has_focus(cross));
+            background(ui, p, at, on, place == 0 && at.left() <= panel, lit);
             let ink = match on {
                 true => p.text,
-                false if r.hovered() => p.text,
+                false if lit => p.text,
                 false => p.dim.lerp_to_gamma(p.text, 0.25),
             };
             let sign = sign(tab.folder.as_deref());
             let middle = at.center().y + if on { 1.0 } else { -1.0 };
             let tint = if on { p.accent } else { ink };
             glyph_at(ui.painter(), pos2(at.left() + 18.0, middle), sign, 13.0, tint);
-            let closable = count > 1 && (on || r.hovered() || r.has_focus());
+            let closable = count > 1 && (on || lit);
             let end = at.right() - if closable { 28.0 } else { 10.0 };
             let text =
                 Rect::from_min_max(pos2(at.left() + 32.0, middle - 10.0), pos2(end, middle + 10.0));
@@ -93,7 +97,7 @@ impl App {
             line(ui.painter(), text, &title, font, ink, false);
             if closable {
                 let x = Rect::from_center_size(pos2(at.right() - 16.0, middle), vec2(20.0, 20.0));
-                let c = ui.interact(x, Id::unique(("close", tab.id)), Sense::click());
+                let c = ui.interact(x, cross, Sense::click());
                 let c = named(c, Role::Button, "Close tab");
                 if c.hovered() || c.has_focus() {
                     ui.painter().rect_filled(x, 6.0, p.text.gamma_multiply(0.12));
@@ -171,11 +175,11 @@ impl App {
 }
 
 /// The active tab is one piece with the panel below. The others lie beside it.
-fn background(ui: &Ui, p: &Palette, at: Rect, on: bool, at_edge: bool, r: &Response) {
+fn background(ui: &Ui, p: &Palette, at: Rect, on: bool, at_edge: bool, lit: bool) {
     let painter = ui.painter();
     if !on {
         let rest = Rect::from_min_max(at.min + vec2(0.0, 1.0), at.max - vec2(0.0, 5.0));
-        let part = if r.hovered() || r.has_focus() { 0.11 } else { 0.05 };
+        let part = if lit { 0.11 } else { 0.05 };
         painter.rect_filled(rest, 8.0, p.text.gamma_multiply(part));
         return;
     }

@@ -322,6 +322,38 @@ fn tabs_come_and_go() {
 }
 
 #[test]
+fn a_tab_in_the_background_closes_with_its_cross() {
+    let s = small("cross");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let ctx = stage.0.ctx.clone();
+    stage.app().new_tab(&ctx, Some(s.path().join("dir")));
+    stage.settle();
+    let first = stage.0.query_all_by_role(Role::Tab).next().unwrap().rect();
+    let crosses = |stage: &Stage| stage.0.query_all_by_label("Close tab").count();
+    assert_eq!(crosses(&stage), 1, "only the active one has it");
+    // The way a hand does it: onto the tab, over to the cross, and a moment later the click.
+    let cross = pos2(first.right() - 16.0, first.center().y);
+    for at in [first.center(), cross] {
+        stage.0.hover_at(at);
+        for _ in 0..4 {
+            stage.step();
+        }
+        for _ in 0..4 {
+            stage.step();
+            assert_eq!(crosses(&stage), 2, "it stays, and does not flicker, at {at:?}");
+        }
+    }
+    for pressed in [true, false] {
+        let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+        stage.0.event(Event::PointerButton { pos: cross, button, pressed, modifiers });
+        stage.step();
+        stage.step();
+    }
+    stage.settle();
+    assert_eq!((stage.app().tabs.len(), stage.tab().title().as_str()), (1, "dir"));
+}
+
+#[test]
 fn changes_from_outside_show_up_by_themselves() {
     let s = small("outside");
     let mut stage = Stage::new(SIZE, s.path(), |_| {});

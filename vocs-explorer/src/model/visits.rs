@@ -28,7 +28,7 @@ pub fn add(visits: &mut Vec<Visit>, path: &Path, now: i64) {
 }
 
 /// Often and lately both count.
-fn score(v: &Visit, now: i64) -> f64 {
+pub fn score(v: &Visit, now: i64) -> f64 {
     let days = (now - v.last).max(0) as f64 / crate::sys::time::DAY as f64;
     f64::from(v.times) / (1.0 + days / 3.0)
 }

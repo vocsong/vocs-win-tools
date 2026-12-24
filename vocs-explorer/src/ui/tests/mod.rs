@@ -289,6 +289,13 @@ fn look_at() {
                 };
                 s.press(m, Key::from_name(k).expect("a key"));
             }
+            // Folders on the drives, with a `|` between them.
+            "folders" => {
+                let all: Vec<&Path> = rest.split('|').map(Path::new).collect();
+                s.app().s.folders = crate::model::folders::Folders::still(&all);
+            }
+            // As if the drives were still being read.
+            "reading" => s.app().s.folders.pretend_to_read(Some(numbers[0] as usize)),
             // A made-up bin with this many files in it.
             "bin" => {
                 let bin = crate::sys::bin::tests::pretend(&scratch);

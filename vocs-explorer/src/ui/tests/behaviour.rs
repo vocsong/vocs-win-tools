@@ -231,6 +231,118 @@ fn a_typed_path_is_completed() {
     assert!(stage.app().s.typing.is_none());
 }
 
+/// A stage in `at`, where the drives have these folders and nobody has been to any of them.
+fn with_folders(at: &Path, folders: &[&Path]) -> Stage {
+    let mut stage = Stage::new(SIZE, at, |_| {});
+    stage.app().s.folders = crate::model::folders::Folders::still(folders);
+    stage
+}
+
+#[test]
+fn a_name_and_enter_lead_to_a_folder_anywhere() {
+    let (s, away) = (small("go"), Scratch::new("far away"));
+    let (game, sound) = (away.path().join("Vocs Game Dev"), away.path().join("deep/Sound Effects"));
+    let sound = PathBuf::from(sound.to_string_lossy().replace('/', "\\"));
+    for folder in [&game, &sound] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let mut stage = with_folders(s.path(), &[&game, &sound]);
+    for (typed, folder) in [("game", &game), ("effects SOUND", &sound), ("vocs game dev", &game)] {
+        stage.press(CTRL, Key::L);
+        stage.type_text(typed);
+        assert!(stage.says(&folder.to_string_lossy()), "{typed} is offered at once");
+        stage.key(Key::Enter);
+        assert_eq!(stage.tab().folder.as_ref(), Some(folder), "{typed}");
+    }
+    // As quickly as somebody can type.
+    stage.press(CTRL, Key::L);
+    stage.0.event(Event::Text("effects".into()));
+    stage.0.key_press(Key::Enter);
+    stage.settle();
+    assert_eq!(stage.tab().folder, Some(sound));
+}
+
+#[test]
+fn a_folder_that_is_right_here_comes_first() {
+    let (s, away) = (small("here"), Scratch::new("elsewhere"));
+    let other = away.path().join("dir");
+    std::fs::create_dir(&other).unwrap();
+    let mut stage = with_folders(s.path(), &[&other]);
+    stage.press(CTRL, Key::L);
+    stage.type_text("DIR");
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder, Some(s.path().join("dir")), "written as on the drive");
+    let ctx = stage.0.ctx.clone();
+    stage.app().go(&ctx, Some(s.path().to_owned()));
+    stage.settle();
+    stage.press(CTRL, Key::L);
+    stage.type_text("dir");
+    stage.key(Key::ArrowDown);
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder, Some(other), "one step down from the one that is marked");
+}
+
+#[test]
+fn a_folder_that_is_gone_is_passed_over_and_none_at_all_is_said() {
+    let (s, away) = (small("gone"), Scratch::new("still there"));
+    let there = away.path().join("a project of mine");
+    std::fs::create_dir(&there).unwrap();
+    let mut stage = with_folders(s.path(), &[Path::new(r"C:\no such\project"), &there]);
+    stage.press(CTRL, Key::L);
+    stage.type_text("project");
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder.as_ref(), Some(&there));
+    stage.press(CTRL, Key::L);
+    stage.type_text("nothing like it");
+    stage.key(Key::Enter);
+    assert!(stage.says("There is no nothing like it"));
+    assert_eq!(stage.tab().folder, Some(there), "and one stays where one is");
+}
+
+#[test]
+fn enter_does_what_is_marked_and_files_and_paths_still_work() {
+    let (s, away) = (small("marked"), Scratch::new("same name"));
+    let folder = away.path().join("alpha.md files");
+    std::fs::create_dir(&folder).unwrap();
+    let mut stage = with_folders(s.path(), &[&folder]);
+    let ctx = stage.0.ctx.clone();
+    stage.press(CTRL, Key::L);
+    stage.type_text("Alpha.md");
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder, Some(folder), "it was marked, and the file was not");
+    for (typed, to) in [("..", s.path().parent().unwrap()), ("~", Path::new("")), (".", s.path())] {
+        stage.app().go(&ctx, Some(s.path().to_owned()));
+        stage.settle();
+        stage.press(CTRL, Key::L);
+        stage.type_text(typed);
+        stage.key(Key::Enter);
+        let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+        let to = if typed == "~" { &home } else { to };
+        assert_eq!(stage.tab().folder.as_deref(), Some(to), "{typed}");
+    }
+    stage.press(CTRL, Key::L);
+    stage.type_text("b2.txt");
+    stage.key(Key::Enter);
+    assert_eq!(stage.app().opened, [s.path().join("b2.txt")], "a file that is right here");
+}
+
+#[test]
+fn says_that_the_drives_are_still_being_read() {
+    let s = small("reading");
+    let mut stage = with_folders(s.path(), &[s.path()]);
+    stage.app().s.folders.pretend_to_read(Some(12_345));
+    stage.press(CTRL, Key::L);
+    assert!(!stage.says("Still reading your drives, 12,345 folders so far"), "nobody asked yet");
+    stage.type_text("zzz");
+    assert!(stage.says("Still reading your drives, 12,345 folders so far"));
+    stage.key(Key::Enter);
+    assert!(stage.says("There is no zzz so far"));
+    stage.app().s.folders.pretend_to_read(None);
+    stage.press(CTRL, Key::L);
+    stage.type_text("zzz");
+    assert!(!stage.says("Still reading your drives, 12,345 folders so far"));
+}
+
 #[test]
 fn what_other_programs_ask_for_opens_as_a_tab() {
     let s = small("arrive");

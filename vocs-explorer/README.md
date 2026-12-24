@@ -13,6 +13,7 @@ If Windows says it "protected your PC", choose **More info**, then **Run anyway*
 1. Select a file. Its contents appear beside the list.
 2. Press **Space** to fill the window with it.
 3. Start typing to find something, here and in every folder below.
+4. Press **Ctrl+L**, type the name of any folder you remember, and press **Enter**. You're there.
 
 ## What it previews
 
@@ -51,6 +52,14 @@ There's one box, and you don't need to click it. Words match names in any order.
 
 Names in the open folder keep up with every change. What was found in the folders below or with `text:` is as it was when you searched, and `F5` looks again.
 
+## Go to any folder
+
+Click the path at the top or press `Ctrl+L`, and type a name instead of a path. It finds folders on all built-in drives, with words in any order: `game dev` or `dev game` both lead to `G:\Vocs Game Dev`. `Enter` opens the first one, the arrows choose another, and `Tab` goes on from there.
+
+A folder with that name right where you are comes first. Then those you've been to, then the best names.
+
+The very first time it reads the names of all folders, which took 20 seconds for 250,000 of them. It keeps them in `%LOCALAPPDATA%\vocs-explorer\folders.bin` and brings them up to date while you type. What's inside `node_modules`, `.git` and caches is left out, and so are network and USB drives, except for folders you've been to.
+
 ## Keys
 
 | Key | Does |
@@ -58,7 +67,7 @@ Names in the open folder keep up with every change. What was found in the folder
 | `Tab` or `Down` | From the search to the files that were found |
 | `Space` | Look at a file in the whole window. Arrows go on to the next |
 | `Backspace`, `Alt+Left`, `Alt+Right` | Up, back, forward |
-| `Ctrl+L` | Type a path, or part of the name of a folder you were in |
+| `Ctrl+L` | Type the name of any folder, or a path |
 | `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab` | Open, close and switch tabs. They are in the title bar |
 | `Ctrl+Z` | Undo copying, moving, renaming and deleting |
 | `F2` | Rename. With several files selected, all at once |

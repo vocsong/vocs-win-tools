@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod entry;
+pub mod folders;
 pub mod format;
 pub mod query;
 pub mod rename;

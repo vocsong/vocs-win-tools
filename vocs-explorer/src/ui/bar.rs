@@ -27,7 +27,7 @@ const MOST: usize = 9;
 pub struct Typing {
     text: String,
     fresh: bool,
-    offers: Vec<PathBuf>,
+    pub(super) offers: Vec<PathBuf>,
     /// Which text the offers are for.
     made_for: Option<String>,
     asked: Option<Receiver<(String, Vec<PathBuf>)>>,
@@ -338,16 +338,18 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
     }
     if go.is_none() && r.lost_focus() {
         if ui.input(|i| i.key_pressed(Key::Enter)) {
-            // What was found by name may be gone since the drives were read.
-            let there = |o: &&PathBuf| o.to_string_lossy().starts_with(r"\\") || o.is_dir();
-            let named = || t.offers.iter().filter(|_| by_name).find(there).cloned();
+            // Always what is marked. If that is gone by now, `Open` says so.
+            let named = || t.offers.first().filter(|_| by_name).cloned();
             let path = typed(&t.text, &from);
             go = match (t.chosen.and_then(|c| t.offers.get(c)), path) {
                 (Some(offer), _) => Some(offer.clone()),
                 (None, path) => named()
                     // Asking for something on the network can take long, so that is left to `Open`.
                     .or(path.filter(|p| p.to_string_lossy().starts_with(r"\\") || p.exists()))
-                    .or_else(|| t.offers.first().filter(|_| !by_name).cloned()),
+                    // Not while those for the path before are still shown.
+                    .or_else(|| {
+                        t.offers.first().filter(|_| !by_name && t.asked.is_none()).cloned()
+                    }),
             };
             if go.is_none() {
                 let so_far = if reading.is_some() { " so far" } else { "" };
@@ -372,7 +374,9 @@ const AGAIN: Duration = Duration::from_millis(400);
 /// Not a path, which is completed step by step.
 fn is_name(text: &str) -> bool {
     let text = text.trim();
-    let special = text == "~" || text.matches('%').count() > 1;
+    // `%TEMP%`, but not a folder that is called like that.
+    let variable = text.split('%').nth(1).is_some_and(|name| std::env::var(name).is_ok());
+    let special = text == "~" || variable;
     let up = !text.is_empty() && text.chars().all(|c| c == '.');
     !text.contains(['\\', '/', ':']) && !special && !up
 }
@@ -393,12 +397,18 @@ fn offers(ui: &Ui, t: &mut Typing, from: &Path, tab: &Tab, s: &Shared) {
     // More may be found by now. Not under the eyes of somebody who is about to choose.
     let more = t.revision != s.folders.revision()
         || s.folders.reading().is_some() && t.asked_at.elapsed() >= AGAIN;
-    let again = more && t.chosen.is_none() && is_name(&t.text) && !t.text.trim().is_empty();
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let settled = t.chosen.is_some() || enter;
+    let again = more && !settled && is_name(&t.text) && !t.text.trim().is_empty();
     if same && !again {
         return;
     }
+    let was_name = t.made_for.as_ref().is_some_and(|text| is_name(text));
     t.made_for = Some(t.text.clone());
     t.chosen = None;
+    if was_name && !is_name(&t.text) {
+        t.offers.clear();
+    }
     if is_name(&t.text) {
         (t.revision, t.asked_at) = (s.folders.revision(), Instant::now());
         let name = t.text.trim();
@@ -419,6 +429,7 @@ fn offers(ui: &Ui, t: &mut Typing, from: &Path, tab: &Tab, s: &Shared) {
             t.offers.insert(0, here);
             t.offers.truncate(MOST);
         }
+        s.folders.check(t.offers.clone(), super::wake(ui.ctx()));
         if t.offers.is_empty() && name.chars().count() > 1 {
             s.folders.look_again(super::wake(ui.ctx()));
         }

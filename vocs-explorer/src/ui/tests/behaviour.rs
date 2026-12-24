@@ -287,11 +287,26 @@ fn a_folder_that_is_gone_is_passed_over_and_none_at_all_is_said() {
     let (s, away) = (small("gone"), Scratch::new("still there"));
     let there = away.path().join("a project of mine");
     std::fs::create_dir(&there).unwrap();
-    let mut stage = with_folders(s.path(), &[Path::new(r"C:\no such\project"), &there]);
+    let gone = away.path().join("project");
+    let mut stage = with_folders(s.path(), &[&gone, &there]);
     stage.press(CTRL, Key::L);
     stage.type_text("project");
+    let is_offered = |app: &mut App, path: &Path| {
+        app.s.typing.as_ref().is_some_and(|t| t.offers.first().is_some_and(|o| o == path))
+    };
+    stage.wait_for("the one that is gone leaves", |app| is_offered(app, &there));
     stage.key(Key::Enter);
     assert_eq!(stage.tab().folder.as_ref(), Some(&there));
+    // Before that was found out: it says so, and does not open another one.
+    stage.app().s.folders = crate::model::folders::Folders::still(&[&gone]);
+    stage.press(CTRL, Key::L);
+    stage.0.event(Event::Text("project".into()));
+    stage.step();
+    if is_offered(stage.app(), &gone) {
+        stage.key(Key::Enter);
+        assert!(stage.says(&format!("{} is not there.", gone.display())));
+        assert_eq!(stage.tab().folder.as_ref(), Some(&there));
+    }
     stage.press(CTRL, Key::L);
     stage.type_text("nothing like it");
     stage.key(Key::Enter);
@@ -324,6 +339,21 @@ fn enter_does_what_is_marked_and_files_and_paths_still_work() {
     stage.type_text("b2.txt");
     stage.key(Key::Enter);
     assert_eq!(stage.app().opened, [s.path().join("b2.txt")], "a file that is right here");
+}
+
+#[test]
+fn what_was_found_by_name_does_not_count_for_a_path() {
+    let (s, away) = (small("switch"), Scratch::new("by name"));
+    let mut stage = with_folders(s.path(), &[away.path()]);
+    stage.press(CTRL, Key::L);
+    stage.type_text("by name");
+    assert!(stage.says(&away.path().to_string_lossy()));
+    // Both at once, before anybody could look what is there.
+    stage.press(CTRL, Key::A);
+    stage.0.event(Event::Text(r"C:\no such folder\x".into()));
+    stage.0.key_press(Key::Enter);
+    stage.settle();
+    assert_eq!(stage.tab().folder.as_deref(), Some(s.path()));
 }
 
 #[test]

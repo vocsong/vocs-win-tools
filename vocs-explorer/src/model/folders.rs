@@ -52,6 +52,8 @@ const CACHES: [&str; 10] = [
     "crashdumps",
 ];
 
+/// Being deep down costs no more than this.
+const DEEPEST: i8 = -75;
 /// For those of nobody.
 const NOBODY: i8 = -60;
 
@@ -87,7 +89,7 @@ impl Index {
 
     fn add(&mut self, parent: u32, name: &str) -> Option<u32> {
         // Windows allows no such names. In the file, a line is a name.
-        if name.is_empty() || name.contains(|c: char| c.is_control()) {
+        if name.is_empty() || name.contains(|c| c < ' ') {
             return None;
         }
         let id = u32::try_from(self.len()).ok().filter(|&id| id != TOP)?;
@@ -107,7 +109,9 @@ impl Index {
             return 12;
         }
         // Deeper is less likely.
-        let deeper = self.weights[parent as usize].saturating_sub(15).max(-120);
+        // But not without end, or the only one with this very name would lose to a similar one.
+        let above = self.weights[parent as usize];
+        let deeper = above.min((above - 15).max(DEEPEST));
         if self.parents[parent as usize] == TOP {
             return match small {
                 "windows" => -110,
@@ -137,7 +141,8 @@ impl Index {
         let users = self.parents[id as usize];
         users != TOP
             && self.small(users) == "users"
-            && self.above(users).count() == 1
+            && self.parents[users as usize] != TOP
+            && self.parents[self.parents[users as usize] as usize] == TOP
             && self.weights[id as usize] > NOBODY
     }
 
@@ -206,6 +211,10 @@ impl Index {
         let n = u32::from_le_bytes(*n) as usize;
         let (parents, names) = rest.split_at_checked(n.checked_mul(4)?)?;
         let parents = parents.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p));
+        // Without its last end of a line, something is missing.
+        if n > 0 && !names.ends_with(b"\n") {
+            return None;
+        }
         let mut names = std::str::from_utf8(names).ok()?.split_terminator('\n');
         let mut out = Self::default();
         for (id, parent) in parents.enumerate() {
@@ -339,6 +348,12 @@ pub struct Folders {
     /// Goes up when there is something new to find.
     revision: AtomicU64,
     read_at: Mutex<Option<Instant>>,
+    /// In small letters. They are in the list, but not on the drive any more.
+    gone: Mutex<HashSet<String>>,
+}
+
+fn small(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 impl Folders {
@@ -356,7 +371,10 @@ impl Folders {
     /// Where the list is kept: with the settings if those are kept elsewhere.
     pub fn path() -> Option<PathBuf> {
         if let Some(config) = std::env::var_os("VOCS_EXPLORER_CONFIG") {
-            return Some(Path::new(&config).with_file_name("folders.bin"));
+            // Added to the whole name, so that it is never the settings themselves.
+            let mut path = config;
+            path.push(".folders");
+            return Some(path.into());
         }
         let folder = std::env::var_os("LOCALAPPDATA")?;
         Some(Path::new(&folder).join("vocs-explorer").join("folders.bin"))
@@ -412,6 +430,8 @@ impl Folders {
             &mut *self.index.write().unwrap_or_else(PoisonError::into_inner),
             index,
         );
+        // Those are not in the new one. What was opened once is asked again.
+        self.gone.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.revision.fetch_add(1, Relaxed);
         drop(old);
     }
@@ -434,6 +454,24 @@ impl Folders {
 
     fn count(&self) -> usize {
         self.index.read().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Takes those out that are not there any more. In the background, as a drive may have to wake up
+    /// for that.
+    pub fn check(self: &Arc<Self>, paths: Vec<PathBuf>, wake: impl Fn() + Send + 'static) {
+        let folders = self.clone();
+        std::thread::spawn(move || {
+            // Without its drive or server, nobody knows.
+            let is_gone = |p: &PathBuf| {
+                !p.is_dir() && p.ancestors().last().is_some_and(|root| root != p && root.is_dir())
+            };
+            let gone: Vec<String> = paths.iter().filter(|p| is_gone(p)).map(|p| small(p)).collect();
+            if !gone.is_empty() {
+                folders.gone.lock().unwrap_or_else(PoisonError::into_inner).extend(gone);
+                folders.revision.fetch_add(1, Relaxed);
+                wake();
+            }
+        });
     }
 
     /// They are read for the very first time, so many are still missing.
@@ -475,9 +513,9 @@ impl Folders {
         hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         // With letters left out, only among those that were opened before.
         let loose = visits::find(visits, typed, now).into_iter().map(Path::to_owned);
-        let mut known = HashSet::new();
+        let mut known = self.gone.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut all = hits.into_iter().map(|(_, path)| path).chain(loose);
-        let mut new = || all.find(|path| known.insert(path.to_string_lossy().to_lowercase()));
+        let mut new = || all.find(|path| known.insert(small(path)));
         // Copies of a project have the same folders in them. A few of those are enough, or there is
         // no room for others.
         let (mut out, mut rest) = (Vec::new(), Vec::new());
@@ -578,6 +616,8 @@ mod tests {
         assert_eq!(first(&f, "downloads"), r"C:\Users\vocs\Downloads");
         assert_eq!(first(&f, "win tools"), r"G:\vocs-win-tools");
         assert_eq!(first(&f, "e"), r"E:\");
+        let deep = of(&[r"C:\a\b\c\d\e\f\g\h\Target", r"D:\Target2"]);
+        assert!(first(&deep, "target").ends_with(r"h\Target"), "however deep it is");
         let offered = |visits: &[Visit]| f.find("game", visits, 0, 8);
         let game = PathBuf::from(r"G:\Vocs Game Dev");
         assert_eq!(offered(&[]).iter().position(|p| *p == game), Some(SAME));
@@ -640,7 +680,7 @@ mod tests {
         let paths = |i: &Index| (0..i.len() as u32).map(|id| i.path(id)).collect::<Vec<_>>();
         assert_eq!(paths(&again), paths(&index));
         for end in 0..data.len() {
-            assert!(Index::from_bytes(&data[..end]).is_none_or(|i| i.len() <= index.len()));
+            assert!(Index::from_bytes(&data[..end]).is_none(), "{end} bytes of it");
         }
         let mut wrong = data.clone();
         wrong[12..16].copy_from_slice(&7u32.to_le_bytes());
@@ -654,10 +694,16 @@ mod tests {
         std::fs::create_dir_all(s.path().join(r"tree\here")).unwrap();
         // A function cannot hold a path, so this is where it is.
         static ROOT: Mutex<String> = Mutex::new(String::new());
+        static HOLD: AtomicBool = AtomicBool::new(false);
         *ROOT.lock().unwrap() = s.path().join("tree").to_string_lossy().into_owned();
         let saved = s.path().join(r"new\folders.bin");
         let make = || {
-            let roots: Option<fn() -> Vec<String>> = Some(|| vec![ROOT.lock().unwrap().clone()]);
+            let roots: Option<fn() -> Vec<String>> = Some(|| {
+                while HOLD.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                vec![ROOT.lock().unwrap().clone()]
+            });
             Arc::new(Folders { saved: Some(saved.clone()), roots, ..Folders::default() })
         };
         let wait = |f: &Folders| {
@@ -680,8 +726,17 @@ mod tests {
         f.look_again(|| {});
         wait(&f);
         assert_eq!(f.find("later", &[], 0, 8).len(), 1);
+        // The next time it is there at once, before the drives have been read.
+        HOLD.store(true, Relaxed);
         let next = make();
         next.look(|| {});
+        let begin = Instant::now();
+        while next.find("later", &[], 0, 8).is_empty() {
+            assert!(begin.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(next.reading().is_some());
+        HOLD.store(false, Relaxed);
         wait(&next);
         assert_eq!(next.find("later", &[], 0, 8).len(), 1);
         assert_eq!(std::fs::read_dir(saved.parent().unwrap()).unwrap().count(), 1);

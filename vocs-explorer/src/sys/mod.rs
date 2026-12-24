@@ -61,6 +61,16 @@ impl Wide {
     }
 }
 
+/// Lets everybody else go first. For work that nobody waits for.
+pub fn stay_behind() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+}
+
 /// Decodes UTF-16 up to the first NUL.
 pub fn from_wide(units: &[u16]) -> String {
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());

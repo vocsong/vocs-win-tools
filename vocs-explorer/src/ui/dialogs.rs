@@ -288,7 +288,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Enter", "Open"),
     ("Alt+↑ or Backspace", "One folder up"),
     ("Alt+← and Alt+→", "Back and forward"),
-    ("Ctrl+L", "Type a path, or part of the name of a folder you were in"),
+    ("Ctrl+L", "Type the name of any folder, or a path"),
     ("Ctrl+T, Ctrl+W, Ctrl+Tab", "New tab, close it, go to the next"),
     ("Ctrl+C, Ctrl+X, Ctrl+V", "Copy, cut, paste. Also with other programs"),
     ("Ctrl+Z", "Undo copying, moving, renaming and deleting"),

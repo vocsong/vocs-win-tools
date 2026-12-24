@@ -74,6 +74,17 @@ impl Drive {
     }
 }
 
+/// `C:`, `D:` and so on. Only drives that are always there.
+pub fn fixed_drives() -> Vec<String> {
+    const FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:", (b'A' + i) as char))
+        .filter(|d| unsafe { GetDriveTypeW(Wide::new(format!("{d}\\")).as_pcwstr()) } == FIXED)
+        .collect()
+}
+
 /// Can take seconds when a network drive is away, so never call it while drawing.
 pub fn drives() -> Vec<Drive> {
     let mask = unsafe { GetLogicalDrives() };

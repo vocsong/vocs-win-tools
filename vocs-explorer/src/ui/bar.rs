@@ -5,6 +5,8 @@ use super::theme::{self, Palette, glyph};
 use super::widgets::{glyph_at, icon, icon_button, line, named};
 use super::{Do, Shared};
 use crate::model::config::View;
+use crate::model::entry::Entry;
+use crate::model::format::count;
 use crate::model::visits;
 use crate::sys::list;
 use crate::sys::places::typed;
@@ -14,19 +16,26 @@ use eframe::egui::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 pub const HEIGHT: f32 = 46.0;
 pub const SEARCH: &str = "search";
+/// How many folders are offered.
+const MOST: usize = 9;
 
 /// The path while it is being typed.
 pub struct Typing {
     text: String,
     fresh: bool,
-    offers: Vec<PathBuf>,
+    pub(super) offers: Vec<PathBuf>,
     /// Which text the offers are for.
     made_for: Option<String>,
     asked: Option<Receiver<(String, Vec<PathBuf>)>>,
     chosen: Option<usize>,
+    /// How new the list of folders was.
+    revision: u64,
+    /// When what is found was last asked for, while that list is still being made.
+    asked_at: Instant,
 }
 
 impl Typing {
@@ -38,6 +47,8 @@ impl Typing {
             made_for: None,
             asked: None,
             chosen: None,
+            revision: 0,
+            asked_at: Instant::now(),
         }
     }
 }
@@ -236,9 +247,7 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
     });
     let edit = TextEdit::singleline(&mut t.text)
         .id(id)
-        .hint_text(
-            RichText::new("A path, or part of the name of a folder you were in").color(p.faint),
-        )
+        .hint_text(RichText::new("The name of any folder, or a path").color(p.faint))
         .margin(Margin::symmetric(9, 5))
         .lock_focus(true)
         .desired_width(rect.width());
@@ -257,10 +266,14 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
         return;
     }
     let from = tab.folder.clone().unwrap_or_else(|| "C:\\".into());
-    offers(ui, &mut t, &from, s);
-    let count = t.offers.len();
+    offers(ui, &mut t, &from, tab, s);
+    // Those for the path before are not to choose from.
+    let count = if t.asked.is_none() { t.offers.len() } else { 0 };
+    let by_name = is_name(&t.text) && !t.text.trim().is_empty();
     if down && count > 0 {
-        t.chosen = Some(t.chosen.map_or(0, |c| (c + 1) % count));
+        // The first one is marked already.
+        let marked = t.chosen.or(by_name.then_some(0));
+        t.chosen = Some(marked.map_or(0, |c| (c + 1) % count));
     }
     if up && count > 0 {
         t.chosen = Some(t.chosen.map_or(count - 1, |c| (c + count - 1) % count));
@@ -270,24 +283,27 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
         super::widgets::cursor_to_end(ui.ctx(), id, &t.text);
     }
     let mut go = None;
-    if !t.offers.is_empty() {
+    let missing = t.offers.is_empty() || s.folders.is_new();
+    let reading = s.folders.reading().filter(|_| by_name && missing);
+    if !t.offers.is_empty() || reading.is_some() {
         Area::new(Id::unique("offers"))
             .order(Order::Foreground)
             .fixed_pos(rect.left_bottom() + vec2(0.0, 4.0))
             .show(ui.ctx(), |ui| {
                 Frame::menu(ui.style()).show(ui, |ui| {
-                    ui.set_width(rect.width() - 14.0);
+                    // In a small window the box has hardly any room.
+                    let most = ui.ctx().viewport_rect().right() - rect.left() - 24.0;
+                    ui.set_width((rect.width() - 14.0).max(most.min(340.0)));
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, offer) in t.offers.iter().enumerate() {
                         let (at, r) = ui
                             .allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::click());
                         let r = named(r, Role::ListBoxOption, &offer.to_string_lossy());
-                        if t.chosen == Some(i) || r.hovered() {
-                            ui.painter().rect_filled(
-                                at,
-                                6.0,
-                                if t.chosen == Some(i) { p.selected } else { p.hover },
-                            );
+                        // This is where Enter leads to.
+                        let next = t.chosen.or(by_name.then_some(0)) == Some(i);
+                        if next || r.hovered() {
+                            let fill = if next { p.selected } else { p.hover };
+                            ui.painter().rect_filled(at, 6.0, fill);
                         }
                         let inner = at.shrink2(vec2(8.0, 0.0));
                         let end = line(
@@ -309,26 +325,39 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
                             go = Some(offer.clone());
                         }
                     }
+                    if let Some(seen) = reading {
+                        let (at, r) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::hover());
+                        let text = format!("Still reading your drives, {} so far", folders(seen));
+                        let r = named(r, Role::Label, &text);
+                        let inner = r.rect.intersect(at).shrink2(vec2(8.0, 0.0));
+                        line(ui.painter(), inner, &text, theme::small(), p.faint, false);
+                        ui.ctx().request_repaint_after(AGAIN);
+                    }
                 });
             });
     }
     if go.is_none() && r.lost_focus() {
         if ui.input(|i| i.key_pressed(Key::Enter)) {
-            let path = typed(&t.text, &from);
-            go = match (t.chosen.and_then(|c| t.offers.get(c)), path) {
-                (Some(offer), _) => Some(offer.clone()),
-                // Asking for something on the network can take long, so that is left to `Open`.
-                (None, Some(path))
-                    if path.to_string_lossy().starts_with(r"\\") || path.exists() =>
-                {
-                    Some(path)
-                }
-                _ if t.offers.is_empty() => {
-                    s.jobs.problem(format!("There is no {}", t.text.trim()));
-                    None
-                }
-                _ => t.offers.first().cloned(),
+            // Always what is marked. If that is gone by now, `Open` says so.
+            let named = || t.offers.first().filter(|_| by_name).cloned();
+            go = match t.chosen.and_then(|c| t.offers.get(c)) {
+                Some(offer) => Some(offer.clone()),
+                None => named()
+                    // Asking for something on the network can take long, so that is left to `Open`.
+                    .or_else(|| {
+                        typed(&t.text, &from)
+                            .filter(|p| p.to_string_lossy().starts_with(r"\\") || p.exists())
+                    })
+                    // Not while those for the path before are still shown.
+                    .or_else(|| {
+                        t.offers.first().filter(|_| !by_name && t.asked.is_none()).cloned()
+                    }),
             };
+            if go.is_none() {
+                let so_far = if reading.is_some() { " so far" } else { "" };
+                s.jobs.problem(format!("There is no {}{so_far}", t.text.trim()));
+            }
         } else {
             // Clicked elsewhere, or escape.
             return;
@@ -343,25 +372,74 @@ fn path_box(ui: &mut Ui, p: &Palette, rect: Rect, tab: &Tab, s: &mut Shared) {
     }
 }
 
-/// Folders that begin with what is typed, or that were visited before.
-fn offers(ui: &Ui, t: &mut Typing, from: &Path, s: &Shared) {
+const AGAIN: Duration = Duration::from_millis(400);
+
+/// Not a path, which is completed step by step.
+fn is_name(text: &str) -> bool {
+    let text = text.trim();
+    // `%TEMP%`, but not a folder that is called like that.
+    let variable = text.matches('%').count() > 1
+        && text.split('%').nth(1).is_some_and(|name| std::env::var(name).is_ok());
+    let special = text == "~" || variable;
+    let up = !text.is_empty() && text.chars().all(|c| c == '.');
+    !text.contains(['\\', '/', ':']) && !special && !up
+}
+
+fn folders(n: usize) -> String {
+    format!("{} {}", count(n as u64), if n == 1 { "folder" } else { "folders" })
+}
+
+/// Folders with this name, wherever they are, or those that a path can go on with.
+fn offers(ui: &Ui, t: &mut Typing, from: &Path, tab: &Tab, s: &Shared) {
     if let Some((text, found)) = t.asked.as_ref().and_then(|a| a.try_recv().ok()) {
         t.asked = None;
         if text == t.text {
             t.offers = found;
+            t.chosen = None;
         }
     }
-    if t.made_for.as_ref() == Some(&t.text) {
+    let same = t.made_for.as_ref() == Some(&t.text);
+    // More may be found by now. Not under the eyes of somebody who is about to choose.
+    let more = t.revision != s.folders.revision()
+        || s.folders.reading().is_some() && t.asked_at.elapsed() >= AGAIN;
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let settled = t.chosen.is_some() || enter;
+    let again = more && !settled && is_name(&t.text) && !t.text.trim().is_empty();
+    if same && !again {
         return;
     }
+    let was_name = t.made_for.as_ref().is_some_and(|text| is_name(text));
     t.made_for = Some(t.text.clone());
     t.chosen = None;
-    if !t.text.contains(['\\', '/', ':']) {
-        t.offers = visits::find(&s.config.visits, &t.text, s.now)
-            .into_iter()
-            .take(8)
-            .map(Path::to_owned)
-            .collect();
+    if was_name && !is_name(&t.text) {
+        t.offers.clear();
+    }
+    if is_name(&t.text) {
+        (t.revision, t.asked_at) = (s.folders.revision(), Instant::now());
+        let name = t.text.trim();
+        if name.is_empty() {
+            t.offers = visits::find(&s.config.visits, "", s.now)
+                .into_iter()
+                .take(MOST)
+                .map(Path::to_owned)
+                .collect();
+            return;
+        }
+        t.offers = s.folders.find(name, &s.config.visits, s.now, MOST);
+        // A folder that is right here is meant before all others.
+        let low = name.to_lowercase();
+        let here = |e: &&Entry| e.is_folder() && e.below.is_none() && e.name.to_lowercase() == low;
+        if let Some(here) = tab.all().find(here).map(|e| tab.path(e))
+            && !s.folders.is_gone(&here)
+        {
+            t.offers.retain(|o| *o != here);
+            t.offers.insert(0, here);
+            t.offers.truncate(MOST);
+        }
+        s.folders.check(t.offers.clone(), super::wake(ui.ctx()));
+        if t.offers.is_empty() && name.chars().count() > 1 {
+            s.folders.look_again(super::wake(ui.ctx()));
+        }
         return;
     }
     let text = t.text.clone();

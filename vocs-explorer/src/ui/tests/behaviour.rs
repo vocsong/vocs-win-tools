@@ -231,6 +231,147 @@ fn a_typed_path_is_completed() {
     assert!(stage.app().s.typing.is_none());
 }
 
+/// A stage in `at`, where the drives have these folders and nobody has been to any of them.
+fn with_folders(at: &Path, folders: &[&Path]) -> Stage {
+    let mut stage = Stage::new(SIZE, at, |_| {});
+    stage.app().s.folders = crate::model::folders::Folders::still(folders);
+    stage
+}
+
+#[test]
+fn a_name_and_enter_lead_to_a_folder_anywhere() {
+    let (s, away) = (small("go"), Scratch::new("far away"));
+    let (game, sound) = (away.path().join("Vocs Game Dev"), away.path().join("deep/Sound Effects"));
+    let sound = PathBuf::from(sound.to_string_lossy().replace('/', "\\"));
+    for folder in [&game, &sound] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let mut stage = with_folders(s.path(), &[&game, &sound]);
+    for (typed, folder) in [("game", &game), ("effects SOUND", &sound), ("vocs game dev", &game)] {
+        stage.press(CTRL, Key::L);
+        stage.type_text(typed);
+        assert!(stage.says(&folder.to_string_lossy()), "{typed} is offered at once");
+        stage.key(Key::Enter);
+        assert_eq!(stage.tab().folder.as_ref(), Some(folder), "{typed}");
+    }
+    // As quickly as somebody can type.
+    stage.press(CTRL, Key::L);
+    stage.0.event(Event::Text("effects".into()));
+    stage.0.key_press(Key::Enter);
+    stage.settle();
+    assert_eq!(stage.tab().folder, Some(sound));
+}
+
+#[test]
+fn a_folder_that_is_right_here_comes_first() {
+    let (s, away) = (small("here"), Scratch::new("elsewhere"));
+    let other = away.path().join("dir");
+    std::fs::create_dir(&other).unwrap();
+    let mut stage = with_folders(s.path(), &[&other]);
+    stage.press(CTRL, Key::L);
+    stage.type_text("DIR");
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder, Some(s.path().join("dir")), "written as on the drive");
+    let ctx = stage.0.ctx.clone();
+    stage.app().go(&ctx, Some(s.path().to_owned()));
+    stage.settle();
+    stage.press(CTRL, Key::L);
+    stage.type_text("dir");
+    stage.key(Key::ArrowDown);
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder, Some(other), "one step down from the one that is marked");
+}
+
+#[test]
+fn a_folder_that_is_gone_is_passed_over_and_none_at_all_is_said() {
+    let (s, away) = (small("gone"), Scratch::new("still there"));
+    let there = away.path().join("a project of mine");
+    std::fs::create_dir(&there).unwrap();
+    let gone = away.path().join("project");
+    let mut stage = with_folders(s.path(), &[&gone, &there]);
+    stage.press(CTRL, Key::L);
+    stage.type_text("project");
+    let is_offered = |app: &mut App, path: &Path| {
+        app.s.typing.as_ref().is_some_and(|t| t.offers.first().is_some_and(|o| o == path))
+    };
+    stage.wait_for("the one that is gone leaves", |app| is_offered(app, &there));
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder.as_ref(), Some(&there));
+    // Before that was found out: it says so, and does not open another one.
+    let mut stage = with_folders(s.path(), &[&gone, &there]);
+    stage.press(CTRL, Key::L);
+    stage.0.event(Event::Text("project".into()));
+    stage.0.key_press(Key::Enter);
+    stage.settle();
+    assert!(stage.says(&format!("{} is not there.", gone.display())));
+    assert_eq!(stage.tab().folder.as_deref(), Some(s.path()));
+    stage.app().s.folders = crate::model::folders::Folders::still(&[]);
+    stage.press(CTRL, Key::L);
+    stage.type_text("nothing like it");
+    stage.key(Key::Enter);
+    assert!(stage.says("There is no nothing like it"));
+    assert_eq!(stage.tab().folder.as_deref(), Some(s.path()), "and one stays where one is");
+}
+
+#[test]
+fn enter_does_what_is_marked_and_files_and_paths_still_work() {
+    let (s, away) = (small("marked"), Scratch::new("same name"));
+    let folder = away.path().join("alpha.md files");
+    std::fs::create_dir(&folder).unwrap();
+    let mut stage = with_folders(s.path(), &[&folder]);
+    let ctx = stage.0.ctx.clone();
+    stage.press(CTRL, Key::L);
+    stage.type_text("Alpha.md");
+    stage.key(Key::Enter);
+    assert_eq!(stage.tab().folder, Some(folder), "it was marked, and the file was not");
+    for (typed, to) in [("..", s.path().parent().unwrap()), ("~", Path::new("")), (".", s.path())] {
+        stage.app().go(&ctx, Some(s.path().to_owned()));
+        stage.settle();
+        stage.press(CTRL, Key::L);
+        stage.type_text(typed);
+        stage.key(Key::Enter);
+        let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+        let to = if typed == "~" { &home } else { to };
+        assert_eq!(stage.tab().folder.as_deref(), Some(to), "{typed}");
+    }
+    stage.press(CTRL, Key::L);
+    stage.type_text("b2.txt");
+    stage.key(Key::Enter);
+    assert_eq!(stage.app().opened, [s.path().join("b2.txt")], "a file that is right here");
+}
+
+#[test]
+fn what_was_found_by_name_does_not_count_for_a_path() {
+    let (s, away) = (small("switch"), Scratch::new("by name"));
+    let mut stage = with_folders(s.path(), &[away.path()]);
+    stage.press(CTRL, Key::L);
+    stage.type_text("by name");
+    assert!(stage.says(&away.path().to_string_lossy()));
+    // Both at once, before anybody could look what is there.
+    stage.press(CTRL, Key::A);
+    stage.0.event(Event::Text(r"C:\no such folder\x".into()));
+    stage.0.key_press(Key::Enter);
+    stage.settle();
+    assert_eq!(stage.tab().folder.as_deref(), Some(s.path()));
+}
+
+#[test]
+fn says_that_the_drives_are_still_being_read() {
+    let s = small("reading");
+    let mut stage = with_folders(s.path(), &[s.path()]);
+    stage.app().s.folders.pretend_to_read(Some(12_345));
+    stage.press(CTRL, Key::L);
+    assert!(!stage.says("Still reading your drives, 12,345 folders so far"), "nobody asked yet");
+    stage.type_text("zzz");
+    assert!(stage.says("Still reading your drives, 12,345 folders so far"));
+    stage.key(Key::Enter);
+    assert!(stage.says("There is no zzz so far"));
+    stage.app().s.folders.pretend_to_read(None);
+    stage.press(CTRL, Key::L);
+    stage.type_text("zzz");
+    assert!(!stage.says("Still reading your drives, 12,345 folders so far"));
+}
+
 #[test]
 fn what_other_programs_ask_for_opens_as_a_tab() {
     let s = small("arrive");
@@ -319,6 +460,38 @@ fn tabs_come_and_go() {
     assert_eq!(stage.app().tabs.len(), 1);
     stage.press(CTRL | SHIFT, Key::T);
     assert_eq!(stage.tab().title(), "dir", "a closed one comes back");
+}
+
+#[test]
+fn a_tab_in_the_background_closes_with_its_cross() {
+    let s = small("cross");
+    let mut stage = Stage::new(SIZE, s.path(), |_| {});
+    let ctx = stage.0.ctx.clone();
+    stage.app().new_tab(&ctx, Some(s.path().join("dir")));
+    stage.settle();
+    let first = stage.0.query_all_by_role(Role::Tab).next().unwrap().rect();
+    let crosses = |stage: &Stage| stage.0.query_all_by_label("Close tab").count();
+    assert_eq!(crosses(&stage), 1, "only the active one has it");
+    // The way a hand does it: onto the tab, over to the cross, and a moment later the click.
+    let cross = pos2(first.right() - 16.0, first.center().y);
+    for at in [first.center(), cross] {
+        stage.0.hover_at(at);
+        for _ in 0..4 {
+            stage.step();
+        }
+        for _ in 0..4 {
+            stage.step();
+            assert_eq!(crosses(&stage), 2, "it stays, and does not flicker, at {at:?}");
+        }
+    }
+    for pressed in [true, false] {
+        let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+        stage.0.event(Event::PointerButton { pos: cross, button, pressed, modifiers });
+        stage.step();
+        stage.step();
+    }
+    stage.settle();
+    assert_eq!((stage.app().tabs.len(), stage.tab().title().as_str()), (1, "dir"));
 }
 
 #[test]

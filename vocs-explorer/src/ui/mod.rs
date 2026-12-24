@@ -21,6 +21,7 @@ mod tests;
 
 use crate::model::config::{Config, Theme, View};
 use crate::model::entry::Entry;
+use crate::model::folders::Folders;
 use crate::model::format::{bytes, count, many};
 use crate::model::rename::{self, Rule};
 use crate::model::sort::{By, Sort};
@@ -104,6 +105,7 @@ pub struct Shared {
     pub dialog: Option<Dialog>,
     pub renaming: Option<Renaming>,
     pub typing: Option<Typing>,
+    pub folders: Arc<Folders>,
     pub todo: Vec<Do>,
     /// Cut, but not pasted yet.
     cut: Vec<PathBuf>,
@@ -188,6 +190,11 @@ impl App {
             dialog: None,
             renaming: None,
             typing: None,
+            // Tests bring their own ones, and never read all of this PC.
+            #[cfg(not(test))]
+            folders: Folders::of_this_pc(Folders::path(), wake(ctx)),
+            #[cfg(test)]
+            folders: Arc::default(),
             todo: Vec::new(),
             cut: Vec::new(),
             drops: Vec::new(),
@@ -298,6 +305,11 @@ impl App {
             visits::add(&mut self.s.config.visits, folder, self.s.now);
         }
     }
+}
+
+fn wake(ctx: &Context) -> impl Fn() + Send + 'static {
+    let ctx = ctx.clone();
+    move || ctx.request_repaint()
 }
 
 /// Whether dropped files are moved instead of copied. `None` if it would change nothing. The same
@@ -716,7 +728,10 @@ impl App {
                     self.go(ctx, folder.parent().map(Path::to_owned));
                 }
             }
-            Do::TypePath => self.s.typing = Some(Typing::new(folder.as_deref())),
+            Do::TypePath => {
+                self.s.typing = Some(Typing::new(folder.as_deref()));
+                self.s.folders.look(wake(ctx));
+            }
             Do::Sort(by, descending) => {
                 let sort = Sort { by, descending };
                 if let Some(folder) = folder {
